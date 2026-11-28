@@ -58,7 +58,7 @@ The pure-Python protocol implementation has completed authentication, query, dis
 - The Informix CDC API installed by an administrator. Run `$INFORMIXDIR/etc/syscdcv1.sql` (commonly with `dbaccess sysadmin`) to create the `syscdcv1` database and `cdc_*` routines.
 - A normal username/password account that can read source catalog metadata and selected tables, use the required `syscdcv1` routines, and enable full-row logging. The validated reference setup grants DBA-level access to `syscdcv1`.
 - The connector's message text deployed with its source. It is kept in `informix_messages.json`, next to `informix.py` and the merged `_generated_informix_python_source.py`, rather than in the code Spark ships to each worker, and each worker reads it from there. A deployment of this folder (a Git folder or the connector's wheel) includes it, and so does a zip of the sources imported from the archive; one that copies only the merged file must copy it too, or messages are reported by number, with the path where the file was looked for.
-- One of two ways of registering the connector with Spark. `register(spark, "informix")` loads the merged single file, which Spark ships to every process whole. `spark.dataSource.register(InformixDataSource)`, with the connector's wheel installed, ships only the class's name: each process imports the connector from the wheel, and the pipeline's identity and the workspace credentials, which only the driver has, travel with the class and its readers. Both behave alike; the second has no limit on the connector's size.
+- The connector's wheel, and the framework's, installed in the pipeline's environment (its `environment.dependencies`): `wheelhouse/_framework/lakeflow_community_connectors-<version>-py3-none-any.whl` and `wheelhouse/informix/lakeflow_community_connectors_informix-<version>-py3-none-any.whl`. The pipeline's source registers the class, `spark.dataSource.register(InformixDataSource)` (from `databricks.labs.community_connector.sources.informix`), in place of `register(spark, "informix")`, and then calls `ingest(spark, pipeline_spec)` as usual. Spark ships only the class's name: each process imports the connector from the wheel, and the pipeline's identity and the workspace credentials, which only the driver has, travel with the class and its readers. Leave the pipeline's `root_path` off any folder holding the connector's source, or some processes import that code and the rest the wheel's. `register(spark, "informix")` loads the merged single file instead, which Spark ships to every process whole: pickled, it is over the 1 MiB a serverless pipeline accepts, and the pipeline fails to load it (a `NoSuchFileException` in its Python worker).
 - The exact `INFORMIXSERVER` value, and the database's locale: `DB_LOCALE` defaults to `en_US.819` and must name the database's codeset, which the connector checks when it connects (`SELECT dbs_collate FROM sysmaster:sysdbslocale WHERE dbs_dbsname = '<database>'` shows it). `CLIENT_LOCALE` (default `en_US.utf8`) names only the codeset of `snapshot.source` extract files.
 
 The connector enables full-row logging for captured tables and leaves it enabled when a finite poll ends, avoiding capture gaps between polls. Ensure this operational change is acceptable on the source system.
@@ -2326,15 +2326,12 @@ Requirements and caveats:
 
 - A Postgres driver — `psycopg2` **or** `psycopg` (v3) — must be importable on the
   compute that runs the connector, plus permission to create Lakebase projects.
-  The connector wheel depends on `psycopg[binary]`, so a pipeline that installs it has
-  one. `psycopg2` is preinstalled on classic Databricks runtimes, but **serverless
-  pipeline compute may have neither**, which matters to a pipeline that loads the merged
-  single-file source instead of the wheel. Add a **prebuilt binary wheel** to its
-  environment dependencies: `psycopg2-binary` (matches the
-  connector's first-choice import) or `psycopg[binary]`. Do **not** use plain
-  `psycopg` — it is a source distribution that compiles against `libpq` and needs
-  `pg_config` at install time, which pipeline clusters lack, so the install fails
-  with `ENVIRONMENT_PIP_INSTALL_ERROR` and the connector then raises
+  The connector wheel depends on `psycopg[binary]`, a prebuilt binary wheel, so a
+  pipeline that installs the connector's wheel has one; `psycopg2` is preinstalled on
+  classic Databricks runtimes. Serverless pipeline compute may have neither without the
+  wheel. Don't add plain `psycopg` there: it is a source distribution that compiles
+  against `libpq` and needs `pg_config` at install time, which pipeline compute lacks, so
+  the install fails with `ENVIRONMENT_PIP_INSTALL_ERROR` and the connector then raises
   `LakebaseStateError: needs psycopg2 or psycopg installed on the runtime`.
 - `snapshot.staging.location` is now required and has no default, because the
   shared-state location it used to fall back on no longer exists.

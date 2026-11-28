@@ -1,11 +1,8 @@
-"""Pipeline registration: reader hooks, replay ranges, the driver's captured context, and the
-merged file's pickle trimming.
-"""
+"""Pipeline registration: reader hooks, replay ranges and the driver's captured context."""
 
 from __future__ import annotations
 
 import contextlib
-import dis
 import itertools
 import json
 import logging
@@ -13,10 +10,8 @@ import operator
 import os
 import random
 import secrets
-import sys
 import threading
 import time
-import types
 from dataclasses import dataclass
 from typing import Any
 
@@ -1090,171 +1085,10 @@ def _informix_available_now_base(base: type, spark_session: Any | None = None) -
     return InformixAvailableNowBase
 
 
-def _lines_only(code: types.CodeType) -> types.CodeType:
-    # Docstring: ``code`` with a location table that keeps each instruction's line and
-    # drops its columns, as ``python -X no_debug_ranges`` compiles it.
-    #
-    # Python 3.11 and later record a column range for nearly every instruction, about one
-    # byte of table per two of bytecode, and a pickled function carries it. A traceback
-    # uses the columns only to underline part of a source line. The table is rebuilt from
-    # ``co_lines()`` as runs of up to eight instructions, each a "no column" entry (code
-    # 13, or 15 for an instruction without a line) with its line's distance from the one
-    # before. The result is kept only if it reads back to the same lines. The format is
-    # CPython's own and may change in a later release: a table the replace refuses, or one
-    # that fails to read back, leaves the code as it was.
-    if not hasattr(code, "co_positions"):  # Python 3.10: its table has lines only
-        return code
-    try:
-        table = bytearray()
-        previous = code.co_firstlineno
-        for start, end, line in code.co_lines():
-            units = (end - start) // 2
-            while units > 0:
-                run = min(units, 8)
-                units -= run
-                if line is None:
-                    table.append(0xF8 | (run - 1))
-                    continue
-                table.append(0xE8 | (run - 1))
-                delta, previous = line - previous, line
-                value = (-delta << 1) | 1 if delta < 0 else delta << 1
-                while value >= 64:
-                    table.append(0x40 | (value & 63))
-                    value >>= 6
-                table.append(value)
-        plain = code.replace(co_linetable=bytes(table))
-        return plain if list(plain.co_lines()) == list(code.co_lines()) else code
-    except (ValueError, TypeError, SystemError):
-        return code
-
-
-def _shorten_merged_definitions(namespace: dict[str, Any]) -> None:
-    # Docstring: In the merged single file, strip ``register_lakeflow_source.<locals>.``
-    # from every class's qualname, give each function and code object its name as its
-    # qualname, drop function annotations and docstrings, and keep lines but not columns
-    # in each code object's location table (see _lines_only).
-    #
-    # The merge nests the whole connector inside register_lakeflow_source, so Spark
-    # pickles every function and class by value. Each function carries that prefix twice
-    # (on the function and on its code object, nested code included) and an annotations
-    # dict nothing reads at run time: about 67 KB of the 1 MiB the planner accepts. A
-    # function's docstring goes along as its __doc__ beside the copy in its code, and a
-    # class's (a dataclass's is its whole signature) in its dict: some 11 KB more.
-    # Tracebacks still show each function's name, file and line. Imported as a module,
-    # nothing carries the prefix, so this changes nothing.
-    prefix = "register_lakeflow_source.<locals>."
-    seen: set[int] = set()
-    codes: dict[int, types.CodeType] = {}
-
-    def shorten(code: types.CodeType) -> types.CodeType:
-        if id(code) not in codes:
-            consts = tuple(
-                shorten(c) if isinstance(c, types.CodeType) else c for c in code.co_consts
-            )
-            if not hasattr(code, "co_qualname"):  # Python 3.10: only the function carries one
-                codes[id(code)] = code.replace(co_consts=consts)
-            else:
-                # Its qualname as its name: nothing a reader sees shows it (a traceback names
-                # co_name), and as one interned string the pickle writes it once for both,
-                # where the class and enclosing names of every method, lambda and
-                # comprehension came to some 32 KB.
-                codes[id(code)] = _lines_only(
-                    code.replace(co_consts=consts, co_qualname=sys.intern(code.co_name))
-                )
-        return codes[id(code)]
-
-    def visit(value: Any) -> None:
-        if id(value) in seen:
-            return
-        seen.add(id(value))
-        if isinstance(value, (staticmethod, classmethod)):
-            visit(value.__func__)
-        elif isinstance(value, property):
-            for accessor in (value.fget, value.fset, value.fdel):
-                visit(accessor)
-        elif isinstance(value, types.FunctionType):
-            if prefix in value.__qualname__ or prefix in getattr(value.__code__, "co_qualname", ""):
-                code = shorten(value.__code__)
-                # The docstring's other copy, the code's first constant, unless the body
-                # loads that constant itself. Replaced after shorten, which keys its cache by
-                # the id of a code object the merged source keeps: a copy made before it was
-                # freed at once, and its id, reused, handed another function's code back.
-                if (
-                    value.__doc__ is not None
-                    and code.co_consts
-                    and code.co_consts[0] == value.__doc__
-                    and not any(
-                        ins.opcode in dis.hasconst and ins.arg == 0
-                        for ins in dis.get_instructions(code)
-                    )
-                ):
-                    code = code.replace(co_consts=(None, *code.co_consts[1:]))
-                value.__code__ = code
-                # Its name alone: cloudpickle writes a function's own copy of it, beside its
-                # code's (which tracebacks and the code keep whole), and the class prefix of
-                # every method came to some 13 KB. Pickling by reference looks a function up
-                # by it and checks that the object found is this one, so it can't mistake it.
-                value.__qualname__ = value.__name__
-                value.__annotations__ = {}
-                value.__doc__ = None
-            # Shortened or not: a hook made from code already shortened (a reader's
-            # wrapped __init__) closes over a definition that was not.
-            for cell in value.__closure__ or ():
-                with contextlib.suppress(ValueError):  # an unfilled cell
-                    visit(cell.cell_contents)
-        elif isinstance(value, type):
-            if value.__qualname__.startswith(prefix):
-                value.__qualname__ = value.__qualname__.removeprefix(prefix)
-                with contextlib.suppress(AttributeError, TypeError):
-                    value.__doc__ = None
-                # Its bases too: the connector's methods are spread over mixins.
-                for member in [*vars(value).values(), *value.__bases__]:
-                    visit(member)
-        elif isinstance(value, dict):
-            for member in list(value.values()):
-                visit(member)
-        elif isinstance(value, (list, tuple, set, frozenset)):
-            for member in list(value):
-                visit(member)
-
-    for value in list(namespace.values()):
-        visit(value)
-
-
 # In the deployable merged module the shared trigger base has already been
 # defined and the shared reader is defined after this connector. Shadow its base
 # with an Informix-owned wrapper that installs the callback at class creation.
 # In normal package imports that global is absent, so this block is inert.
-class _ShortenedRegistrations:
-    # Docstring: The Spark session the merged source registers its data source with, whose
-    # dataSource.register shortens the data source first (_shorten_merged_definitions).
-    #
-    # The shortening at the end of informix.py runs before the definitions merged after it,
-    # the framework's data source and readers, exist; they kept their prefixes,
-    # annotations, docstrings and columns, some 5 KB of the planner's limit. Everything
-    # else is the session's.
-
-    def __init__(self, session: Any) -> None:
-        self._session = session
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._session, name)
-
-    @property
-    def dataSource(self) -> Any:  # noqa: N802  # pylint: disable=invalid-name
-        registration = self._session.dataSource
-
-        class Registration:
-            def __getattr__(self, name: str) -> Any:
-                return getattr(registration, name)
-
-            def register(self, data_source: Any) -> Any:
-                _shorten_merged_definitions({"data_source": data_source})
-                return registration.register(data_source)
-
-        return Registration()
-
-
 try:
     # This name is local to register_lakeflow_source() after merging; globals()
     # cannot see it. In a normal package import it is intentionally undefined.
@@ -1263,12 +1097,7 @@ except NameError:
     _generated_trigger_base = None
 else:
     # A second registration in one process (a driver kept between updates) finds the
-    # wrapper the first one installed: take the base it wraps. Kept, the first one's
-    # wrapper went into the pickle with its hooks and what they close over, and passed
-    # the planner's limit (~13 KB).
-    _generated_trigger_base = getattr(
-        _generated_trigger_base, "_informix_original_base", _generated_trigger_base
-    )
+    # wrapper the first one installed; _informix_available_now_base wraps the base it wraps.
     # Avoid assigning this name in register_lakeflow_source(): doing so would
     # make the imported PySpark base an uninitialized local throughout that
     # function. Replace the generated module global instead.
@@ -1285,10 +1114,6 @@ else:
     # When and where, so that the driver captures again as a package's does (see
     # _driver_registration): it was never, and the token lasts about two days.
     _CREDENTIAL_CAPTURED.update(at=time.monotonic(), pid=os.getpid())
-    # The merged source's own parameter: the framework's data source, merged after this
-    # file, registers through it and is shortened then (_ShortenedRegistrations).
-    if locals().get("spark") is not None:
-        spark = _ShortenedRegistrations(locals()["spark"])
 
 
 class ConnectionCapacityUnavailable(InformixError):

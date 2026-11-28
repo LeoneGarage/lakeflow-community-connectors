@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lakeflow-community-connectors-informix"
-version = "0.1.1"
+version = "0.1.2"
 description = "Informix connector for Lakeflow Community Connectors"
 requires-python = ">=3.10"
 dependencies = [
@@ -12,8 +12,7 @@ dependencies = [
     # Postgres driver for Lakebase state. The binary wheel bundles libpq so it
     # installs without a compiler/pg_config (absent on serverless pipeline
     # compute); the connector prefers a preinstalled psycopg2 and only falls back
-    # to this. Deployments that load the merged single-file source instead of this
-    # wheel must add psycopg2-binary or psycopg[binary] to the pipeline environment.
+    # to this.
     "psycopg[binary]>=3.1,<4.0",
 ]
 

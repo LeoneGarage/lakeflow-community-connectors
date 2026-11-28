@@ -1,24 +1,16 @@
 """Tests of informix_registration.py.
 
-Pipeline registration: reader hooks, replay ranges, the driver's captured context and pickle
-trimming.
+Pipeline registration: reader hooks, replay ranges and the driver's captured context.
 """
 
 from __future__ import annotations
 
-import contextlib
 import errno
 import importlib
-import io
 import json
-import os
 import pickle
-import sys
 import tempfile
-import traceback
 import types
-import urllib.error
-import urllib.request
 import uuid
 from unittest import mock
 
@@ -255,143 +247,6 @@ class RegistrationContractTests(LakeflowContractCase):
 
         cloudpickle.loads(cloudpickle.dumps(source_class))
 
-    def test_generated_source_class_pickles_under_the_broadcast_threshold(self):
-        # Spark pickles the merged data source by value. Above 1 MiB PySpark ships
-        # the pickle as a broadcast file, which serverless pipelines fail to load
-        # (NoSuchFileException in the sandboxed Python worker). The connector keeps
-        # its docstrings as "# Docstring:" comments, which are not pickled, to stay
-        # under it; new docstrings or enough new code fail here instead of in a
-        # pipeline.
-        try:
-            from pyspark import cloudpickle
-        except ImportError:
-            try:
-                import cloudpickle
-            except ImportError:
-                self.skipTest("cloudpickle is not installed in the unit environment")
-        generated = importlib.import_module(
-            "databricks.labs.community_connector.sources.informix."
-            "_generated_informix_python_source"
-        )
-        # Registered again in the same process too, as a driver kept between updates does:
-        # the second registration's pickle carried the first one's reader wrapper, its
-        # hooks and what they close over, ~13 KB more, and passed the limit. And as a
-        # serverless driver registers: under a pipeline and update, with the workspace
-        # credential it captures, which the pickle carries (an OAuth token of 1-2 KB). A
-        # bare registration measured without them, and passed by 643 bytes.
-        conf = {
-            "spark.pipelines.pipelineId": str(uuid.UUID(int=1)),
-            "spark.pipelines.updateId": str(uuid.UUID(int=2)),
-        }
-
-        class Config:
-            host = "https://dbc-00000000-0000.cloud.databricks.invalid"
-
-            @staticmethod
-            def authenticate():
-                return {"Authorization": "Bearer " + "e" * 2048}
-
-        def no_such_update(*_, **__):
-            # The update lookup the registration makes, answered at once.
-            raise urllib.error.HTTPError("update", 404, "Not Found", {}, io.BytesIO(b""))
-
-        sdk = types.ModuleType("databricks.sdk")
-        sdk.WorkspaceClient = lambda *_, **__: types.SimpleNamespace(config=Config())
-        sizes = []
-        with (
-            mock.patch.dict(os.environ, {"DATABRICKS_RUNTIME_VERSION": "16.4"}),
-            mock.patch.dict(sys.modules, {"databricks.sdk": sdk}),
-            mock.patch.object(urllib.request, "urlopen", no_such_update),
-        ):
-            for _ in range(2):
-                registry = mock.Mock()
-                session = types.SimpleNamespace(
-                    dataSource=registry,
-                    conf=types.SimpleNamespace(
-                        get=lambda key, default=None: conf.get(key, default)
-                    ),
-                )
-                generated.register_lakeflow_source(session)
-                sizes.append(len(cloudpickle.dumps(registry.register.call_args.args[0])))
-
-        # Room for a longer token or host than these, and the next change. A later
-        # registration may not grow (the first one carries a little more).
-        self.assertLess(max(sizes), (1 << 20) - 4096)
-        self.assertLess(sizes[1] - sizes[0], 1024)
-
-    def test_generated_source_drops_the_merge_prefix_and_annotations(self):
-        # The merge nests the connector inside register_lakeflow_source, and the end of
-        # informix.py strips that prefix from every qualname and drops annotations, about
-        # 80 KB of the pickle. Reach the connector's code the way cloudpickle does: through
-        # the source class's members and closures.
-        generated = importlib.import_module(
-            "databricks.labs.community_connector.sources.informix."
-            "_generated_informix_python_source"
-        )
-        registry = mock.Mock()
-        generated.register_lakeflow_source(types.SimpleNamespace(dataSource=registry))
-        source_class = registry.register.call_args.args[0]
-        reached: dict[str, object] = {}
-        seen: set[int] = set()
-        pending: list[object] = [source_class]
-        while pending:
-            value = pending.pop()
-            if id(value) in seen:
-                continue
-            seen.add(id(value))
-            if isinstance(value, type):
-                reached.setdefault(value.__name__, value)
-                # and its bases, as cloudpickle does: the connector's mixins
-                pending.extend([*vars(value).values(), *value.__bases__])
-            elif isinstance(value, (staticmethod, classmethod)):
-                pending.append(value.__func__)
-            elif isinstance(value, property):
-                pending.extend(f for f in (value.fget, value.fset, value.fdel) if f)
-            elif isinstance(value, types.FunctionType):
-                reached.setdefault(value.__name__, value)
-                for cell in value.__closure__ or ():
-                    with contextlib.suppress(ValueError):
-                        pending.append(cell.cell_contents)
-        shape_delete, table = reached["_shape_delete"], reached["Table"]
-        self.assertEqual(shape_delete.__qualname__, "_shape_delete")
-        if sys.version_info >= (3, 11):  # a Python 3.10 code object carries no qualname
-            self.assertEqual(shape_delete.__code__.co_qualname, "_shape_delete")
-        self.assertEqual(shape_delete.__annotations__, {})
-        self.assertEqual(table.__qualname__, "Table")
-        # A function's own qualname is its name, which cloudpickle writes a copy of for each
-        # (the class prefixes came to some 13 KB), and so is its code's, which nothing a
-        # reader sees shows: a traceback names co_name (some 32 KB more).
-        self.assertEqual(table.parse.__qualname__, "parse")
-        if sys.version_info >= (3, 11):
-            self.assertEqual(table.parse.__code__.co_qualname, "parse")
-            self.assertIs(table.parse.__code__.co_qualname, table.parse.__code__.co_name)
-        # A docstring has two copies, the function's __doc__ and its code's first constant;
-        # both go (the framework's interface methods held some 15 KB of them).
-        interface = next(
-            base
-            for base in reached["InformixLakeflowConnect"].__mro__
-            if base.__name__ == "LakeflowConnect"
-        )
-        read_table = vars(interface)["read_table"]
-        self.assertIsNone(read_table.__doc__)
-        self.assertIsNone(read_table.__code__.co_consts[0])
-        # The Spark data source wrapper, merged after informix.py, too: it is shortened as it
-        # registers (_ShortenedRegistrations), where it kept its prefixes and docstrings.
-        source = reached["LakeflowSource"]
-        self.assertEqual(source.__qualname__, "LakeflowSource")
-        self.assertIsNone(vars(source)["reader"].__doc__)
-        if sys.version_info < (3, 11):
-            # No co_qualname, and a function made at run time (the reader hooks
-            # __init_subclass__ installs) takes its qualname from a string constant.
-            return
-        prefixed = sorted(
-            name
-            for name, value in reached.items()
-            if isinstance(value, types.FunctionType)
-            and "register_lakeflow_source.<locals>." in value.__code__.co_qualname
-        )
-        self.assertEqual(prefixed, [])
-
     def test_generated_state_op_reconnect_resolves_connection_lost_types(self):
         # Regression: connection_lost_error_types cached via a `global` rebind
         # crashed with NameError in the single-file merged deployment, where the
@@ -464,6 +319,9 @@ class RegistrationContractTests(LakeflowContractCase):
             mock.patch.object(module, "capture_workspace_credentials", side_effect=capture),
         ):
             data = CloudPickleSerializer().dumps(package.InformixDataSource)
+            # By name, with none of the connector's code: by value, as the merged single
+            # file ships it, it is past the 1 MiB the serverless planner accepts.
+            self.assertLess(len(data), 4096)
             asked.assert_called_once_with(*scope.split("_@_"))
             reset.assert_called_once_with(scope.split("_@_")[0])
             # Another process: nothing gathered yet.
@@ -639,45 +497,6 @@ class RegistrationContractTests(LakeflowContractCase):
                     self.assertEqual(cursors, [None, [2], [4], [6]])
                     self.assertEqual(offset["pipeline_scope"], scopes[1])
                 self.assertTrue(any(reason in line for line in logs.output))
-
-    def test_a_location_table_without_columns_keeps_every_line(self):
-        # The merged file drops the column ranges Python 3.11+ records per instruction: a
-        # pickled function carries them, and the planner caps the pickle's size.
-        checked = 0
-        pending = [
-            value.__code__
-            for cls in informix_module.InformixLakeflowConnect.__mro__
-            for value in vars(cls).values()
-            if isinstance(value, types.FunctionType)
-        ]
-        while pending:
-            code = pending.pop()
-            pending.extend(c for c in code.co_consts if isinstance(c, types.CodeType))
-            plain = informix_module._lines_only(code)
-            self.assertEqual(list(plain.co_lines()), list(code.co_lines()))
-            self.assertEqual(plain.co_code, code.co_code)
-            if hasattr(code, "co_positions"):
-                self.assertLessEqual(len(plain.co_linetable), len(code.co_linetable))
-                self.assertTrue(all(p[2] is None for p in plain.co_positions()))
-                self.assertEqual(
-                    [p[0] for p in plain.co_positions()], [p[0] for p in code.co_positions()]
-                )
-            checked += 1
-        self.assertGreater(checked, 200)
-
-        # A function still runs, and its traceback still names the failing line.
-        def fails():
-            value = 1
-            return value / 0
-
-        fails.__code__ = informix_module._lines_only(fails.__code__)
-        frame = None
-        try:
-            fails()
-        except ZeroDivisionError as error:
-            frame = traceback.extract_tb(error.__traceback__)[-1]
-        self.assertIsNotNone(frame)
-        self.assertEqual(frame.lineno, fails.__code__.co_firstlineno + 2)
 
     def test_initial_lsn_validation_activates_without_reading_lodata(self):
         class ActivationTransport:

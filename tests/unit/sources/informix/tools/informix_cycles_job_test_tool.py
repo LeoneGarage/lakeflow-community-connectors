@@ -58,6 +58,11 @@
 # stopped short shows no stall, as the sessions find nothing to read or read on, and ends
 # MISMATCH without a restart. restart_on_stall=false records a stall and does not restart.
 #
+# Before anything else the notebook points informix-pipeline's environment at the connector
+# and framework wheels in the wheelhouse/ of the repository copy its source file is in (the
+# Git folder on demo1): the pipeline installs the connector from them, and a version bump
+# renames the connector's wheel. Smoke runs do it too.
+#
 # Parameters: cycles, triggered_minutes (default 35, counted from the workload's start; the
 # workload runs 30), pipeline_name (default informix-pipeline), silver_pipeline_name (default
 # informix-silver-pipeline), stop_on_mismatch (default true), restart_on_stall (default true),
@@ -290,6 +295,41 @@ def set_continuous(cycle, continuous, p=None):
     spec["continuous"] = continuous
     _call("PUT", p["base"], body=spec)
     event(cycle, "pipeline", f"pipeline {p['name']} set to continuous={str(continuous).lower()}")
+
+
+# Bronze's source file, by its path in a copy of this repository (the Git folder on demo1).
+_INGEST_SUFFIX = "/tests/unit/sources/informix/tools/cycles/informix_pipeline_test_ingest.py"
+
+
+def install_built_wheels():
+    # Bronze installs the connector and the framework from the wheels built into the
+    # wheelhouse/ of the repository copy its source file is in, and each change to the
+    # connector bumps its version, which renames its wheel: a dependency on the wheel it
+    # replaced would fail the next update's environment install. Point the pipeline's
+    # environment at the wheels there now, before any update installs it.
+    spec = pipeline_state()["spec"]
+    sources = [lib["file"]["path"] for lib in spec.get("libraries") or () if "file" in lib]
+    roots = [path[: -len(_INGEST_SUFFIX)] for path in sources if path.endswith(_INGEST_SUFFIX)]
+    if len(roots) != 1:
+        raise RuntimeError(f"pipeline {PIPELINE_NAME} runs {sources}, not {_INGEST_SUFFIX[1:]}")
+    root = roots[0].removeprefix("/Workspace")
+    wheels = []
+    for folder in ("_framework", "informix"):
+        found = sorted(
+            entry.path
+            for entry in WORKSPACE.workspace.list(f"{root}/wheelhouse/{folder}")
+            if entry.path.endswith(".whl")
+        )
+        if len(found) != 1:
+            raise RuntimeError(f"expected one wheel in {root}/wheelhouse/{folder}, found {found}")
+        wheels.append("/Workspace" + found[0].removeprefix("/Workspace"))
+    names = ", ".join(wheel.rsplit("/", 1)[1] for wheel in wheels)
+    if (spec.get("environment") or {}).get("dependencies") == wheels:
+        event(0, "pipeline", f"pipeline {PIPELINE_NAME} installs {names}")
+        return
+    spec["environment"] = {**(spec.get("environment") or {}), "dependencies": wheels}
+    _call("PUT", BASE, body=spec)
+    event(0, "pipeline", f"pipeline {PIPELINE_NAME} set to install {names}")
 
 
 def stop_and_wait(timeout=1200, p=None):
@@ -888,6 +928,7 @@ def data_compare(cycle):
 
 
 # COMMAND ----------
+install_built_wheels()
 if SMOKE:
     event(0, "smoke", f"SSM: {ssm('echo ok').strip()}")
     for each in (BRONZE, SILVER):

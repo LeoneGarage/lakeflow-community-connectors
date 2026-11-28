@@ -6,7 +6,12 @@
   "continuous": false,
   "development": false,
   "channel": "CURRENT",
-  "root_path": "<workspace path of this repository's Git folder>/src",
   "libraries": [{"file": {"path": "<workspace path of informix_pipeline_test_ingest.py>"}}],
+  "environment": {
+    "dependencies": [
+      "/Workspace<workspace path of this repository's Git folder>/wheelhouse/_framework/<the framework's wheel>",
+      "/Workspace<workspace path of this repository's Git folder>/wheelhouse/informix/<the connector's wheel>"
+    ]
+  },
   "configuration": {"pipelines.enableTypeWidening": "true"}
 }
