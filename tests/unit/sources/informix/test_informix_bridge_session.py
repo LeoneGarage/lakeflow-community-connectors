@@ -1910,6 +1910,39 @@ class BatchedCatalogReadTests(unittest.TestCase):
         bridge.transport = _CatalogTransport(self.TABLES)
         return bridge
 
+    def test_listed_tables_carry_no_char_padding(self):
+        # systables.owner is CHAR(32). Through a transport that keeps CHAR padding,
+        # list_tables named its tables with the blanks, which the targeted lookups strip:
+        # a table discovered by the listing was not the one a lookup described.
+        class Padded(_CatalogTransport):
+            def _matching(self, sql, parameters):
+                if parameters:
+                    return super()._matching(sql, parameters)
+                return list(self.tables.items())
+
+            def execute(self, sql, parameters=(), max_result_bytes=None):
+                return [
+                    {**row, "owner": row["owner"].ljust(32), "tabname": row["tabname"].ljust(18)}
+                    if "owner" in row
+                    else row
+                    for row in super().execute(sql, parameters, max_result_bytes)
+                ]
+
+        bridge = self.bridge()
+        bridge.transport = Padded(
+            {key: self.TABLES[key] for key in [("app", "keyed"), ("app", "indexed")]}
+        )
+        bridge._connected = True
+        bridge._connect_lock = threading.RLock()
+        bridge._operation_lock = threading.RLock()
+
+        listed = {(table["owner"], table["name"]): table for table in bridge.list_tables()}
+
+        self.assertEqual(sorted(listed), [("app", "indexed"), ("app", "keyed")])
+        # The key from the primary key and from the unique index, matched by the same names.
+        self.assertEqual(listed[("app", "keyed")]["primary_keys"], ["id"])
+        self.assertEqual(listed[("app", "indexed")]["primary_keys"], ["code"])
+
     def test_get_tables_describes_each_table_as_get_table_does(self):
         bridge = self.bridge()
         identities = ["demo.app.keyed", "demo.app.indexed"]

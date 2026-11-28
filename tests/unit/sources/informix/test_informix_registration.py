@@ -1711,6 +1711,30 @@ class RegistrationContractTests(LakeflowContractCase):
             hasattr(packaged.InformixPartitionedStreamReader, "partitions")
         )
 
+    def test_a_partition_carrying_rows_prints_their_count(self):
+        # An embedded batch's descriptor carries source rows, up to 16 MiB of them, and
+        # Spark prints a partition in a failed task's diagnostics: the log got the rows.
+        from pyspark.sql.datasource import InputPartition
+
+        batch = {
+            "kind": "embedded",
+            "rows": [{"id": 1, "ssn": "123-45-6789"}] * 3,
+            "transformed": True,
+        }
+        page = {"kind": "staged_page", "page": 3}
+
+        redacted, untouched = informix_module._redacted_partitions(
+            [InputPartition(json.dumps(batch)), InputPartition(json.dumps(page))]
+        )
+
+        for shown in (repr(redacted), str(redacted)):
+            self.assertNotIn("123-45-6789", shown)
+            self.assertIn("<3 rows redacted>", shown)
+            self.assertIn("embedded", shown)
+        self.assertEqual(json.loads(redacted.value), batch)  # the executor still reads them
+        self.assertEqual(json.loads(pickle.loads(pickle.dumps(redacted)).value), batch)
+        self.assertIs(type(untouched), InputPartition)
+
     def test_a_bounded_replay_reproduces_the_committed_range(self):
         """The fix: the replay reads to `end` and stops, ignoring the row budget.
 

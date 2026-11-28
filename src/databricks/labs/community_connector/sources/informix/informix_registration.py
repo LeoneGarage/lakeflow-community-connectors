@@ -429,17 +429,21 @@ _WRAPPED_STREAM_READER_NAMES = frozenset(
 
 class _RedactedPartition(InputPartition):
     # Docstring: A partition whose descriptor carries a staging bearer token (a .unl
-    # split's, for its executor's ranged reads). Printed, as Spark prints a partition in a
-    # failed task's diagnostics and its debug logs, it shows the token as <redacted>; its
-    # value, which the executor reads, keeps it.
+    # split's, for its executor's ranged reads) or source rows (an embedded batch's, up to
+    # _MAX_EMBEDDED_PARTITION_BYTES of them). Printed, as Spark prints a partition in a
+    # failed task's diagnostics and its debug logs, it shows the token as <redacted> and
+    # the rows as their count; its value, which the executor reads, keeps both.
 
     def __repr__(self) -> str:
         try:
             shown = json.loads(self.value)
         except (TypeError, ValueError):
             shown = None
-        if isinstance(shown, dict) and "token" in shown:
-            shown["token"] = "<redacted>"
+        if isinstance(shown, dict) and ("token" in shown or "rows" in shown):
+            if "token" in shown:
+                shown["token"] = "<redacted>"
+            if isinstance(shown.get("rows"), list):
+                shown["rows"] = f"<{len(shown['rows'])} rows redacted>"
             return f"InputPartition(value={json.dumps(shown)!r})"
         return "InputPartition(value=<redacted>)"
 
@@ -447,10 +451,12 @@ class _RedactedPartition(InputPartition):
 
 
 def _redacted_partitions(partitions: list) -> list:
-    # Docstring: ``partitions``, each one whose descriptor carries a token printed redacted.
+    # Docstring: ``partitions``, each one whose descriptor carries a token or rows printed
+    # redacted.
     return [
         _RedactedPartition(partition.value)
-        if isinstance(getattr(partition, "value", None), str) and '"token"' in partition.value
+        if isinstance(getattr(partition, "value", None), str)
+        and ('"token"' in partition.value or '"rows"' in partition.value)
         else partition
         for partition in partitions
     ]

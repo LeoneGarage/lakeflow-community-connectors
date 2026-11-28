@@ -4273,17 +4273,21 @@ def register_lakeflow_source(spark):
 
     class _RedactedPartition(InputPartition):
         # Docstring: A partition whose descriptor carries a staging bearer token (a .unl
-        # split's, for its executor's ranged reads). Printed, as Spark prints a partition in a
-        # failed task's diagnostics and its debug logs, it shows the token as <redacted>; its
-        # value, which the executor reads, keeps it.
+        # split's, for its executor's ranged reads) or source rows (an embedded batch's, up to
+        # _MAX_EMBEDDED_PARTITION_BYTES of them). Printed, as Spark prints a partition in a
+        # failed task's diagnostics and its debug logs, it shows the token as <redacted> and
+        # the rows as their count; its value, which the executor reads, keeps both.
 
         def __repr__(self) -> str:
             try:
                 shown = json.loads(self.value)
             except (TypeError, ValueError):
                 shown = None
-            if isinstance(shown, dict) and "token" in shown:
-                shown["token"] = "<redacted>"
+            if isinstance(shown, dict) and ("token" in shown or "rows" in shown):
+                if "token" in shown:
+                    shown["token"] = "<redacted>"
+                if isinstance(shown.get("rows"), list):
+                    shown["rows"] = f"<{len(shown['rows'])} rows redacted>"
                 return f"InputPartition(value={json.dumps(shown)!r})"
             return "InputPartition(value=<redacted>)"
 
@@ -4291,10 +4295,12 @@ def register_lakeflow_source(spark):
 
 
     def _redacted_partitions(partitions: list) -> list:
-        # Docstring: ``partitions``, each one whose descriptor carries a token printed redacted.
+        # Docstring: ``partitions``, each one whose descriptor carries a token or rows printed
+        # redacted.
         return [
             _RedactedPartition(partition.value)
-            if isinstance(getattr(partition, "value", None), str) and '"token"' in partition.value
+            if isinstance(getattr(partition, "value", None), str)
+            and ('"token"' in partition.value or '"rows"' in partition.value)
             else partition
             for partition in partitions
         ]
@@ -18168,13 +18174,20 @@ def register_lakeflow_source(spark):
             )
             columns_by_table: dict[tuple[str, str], list[Any]] = {}
             for row in columns:
+                # Without trailing blanks, as the targeted lookups key them (_describe_tables):
+                # systables.owner is CHAR(32), so a transport that keeps CHAR padding listed
+                # identities those lookups never matched.
                 identity = (
-                    str(_field(row, "owner", 8)),
-                    str(_field(row, "tabname", 9)),
+                    str(_field(row, "owner", 8)).rstrip(" "),
+                    str(_field(row, "tabname", 9)).rstrip(" "),
                 )
                 columns_by_table.setdefault(identity, []).append(row)
             keys_by_table = {
-                (str(_field(row, "owner", 16)), str(_field(row, "tabname", 17))): [row] for row in keys
+                (
+                    str(_field(row, "owner", 16)).rstrip(" "),
+                    str(_field(row, "tabname", 17)).rstrip(" "),
+                ): [row]
+                for row in keys
             }
             # A table without a primary key is keyed by a UNIQUE index here too, as
             # _describe_table keys it: the connector caches these tables, so a later read of
@@ -18187,7 +18200,10 @@ def register_lakeflow_source(spark):
                     _UNIQUE_INDEX_SQL.format(",t.owner,t.tabname") + " ORDER BY t.owner,t.tabname",
                     max_result_bytes=maximum,
                 ):
-                    table = (str(_field(row, "owner", 17)), str(_field(row, "tabname", 18)))
+                    table = (
+                        str(_field(row, "owner", 17)).rstrip(" "),
+                        str(_field(row, "tabname", 18)).rstrip(" "),
+                    )
                     if table not in keys_by_table:
                         unique_by_table.setdefault(table, []).append(row)
             result = []

@@ -1062,13 +1062,20 @@ class _BridgeSessionMixin:
         )
         columns_by_table: dict[tuple[str, str], list[Any]] = {}
         for row in columns:
+            # Without trailing blanks, as the targeted lookups key them (_describe_tables):
+            # systables.owner is CHAR(32), so a transport that keeps CHAR padding listed
+            # identities those lookups never matched.
             identity = (
-                str(_field(row, "owner", 8)),
-                str(_field(row, "tabname", 9)),
+                str(_field(row, "owner", 8)).rstrip(" "),
+                str(_field(row, "tabname", 9)).rstrip(" "),
             )
             columns_by_table.setdefault(identity, []).append(row)
         keys_by_table = {
-            (str(_field(row, "owner", 16)), str(_field(row, "tabname", 17))): [row] for row in keys
+            (
+                str(_field(row, "owner", 16)).rstrip(" "),
+                str(_field(row, "tabname", 17)).rstrip(" "),
+            ): [row]
+            for row in keys
         }
         # A table without a primary key is keyed by a UNIQUE index here too, as
         # _describe_table keys it: the connector caches these tables, so a later read of
@@ -1081,7 +1088,10 @@ class _BridgeSessionMixin:
                 _UNIQUE_INDEX_SQL.format(",t.owner,t.tabname") + " ORDER BY t.owner,t.tabname",
                 max_result_bytes=maximum,
             ):
-                table = (str(_field(row, "owner", 17)), str(_field(row, "tabname", 18)))
+                table = (
+                    str(_field(row, "owner", 17)).rstrip(" "),
+                    str(_field(row, "tabname", 18)).rstrip(" "),
+                )
                 if table not in keys_by_table:
                     unique_by_table.setdefault(table, []).append(row)
         result = []

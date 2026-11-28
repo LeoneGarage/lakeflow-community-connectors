@@ -24,9 +24,24 @@ import unittest
 import uuid
 from unittest import mock
 
+
+def _real_pyspark() -> bool:
+    # Whether PySpark with the Python data source API is installed (4.0 on). One without
+    # it (3.5) imports pyspark.sql before failing on its datasource module: that half is
+    # dropped, so the stand-in below replaces all of it rather than meeting it.
+    try:
+        import pyspark.sql.datasource  # noqa: F401
+        import pyspark.sql.streaming.datasource  # noqa: F401
+    except ImportError:
+        for loaded in [m for m in sys.modules if m == "pyspark" or m.startswith("pyspark.")]:
+            del sys.modules[loaded]
+        return False
+    return True
+
+
 # The connector's production API uses PySpark type objects, but protocol/unit
 # environments intentionally do not install the large PySpark distribution.
-if "pyspark.sql.types" not in sys.modules:
+if not _real_pyspark():
     pyspark = types.ModuleType("pyspark")
     sql = types.ModuleType("pyspark.sql")
     datasource = types.ModuleType("pyspark.sql.datasource")
@@ -34,16 +49,73 @@ if "pyspark.sql.types" not in sys.modules:
     streaming_datasource = types.ModuleType("pyspark.sql.streaming.datasource")
     spark_types = types.ModuleType("pyspark.sql.types")
 
+    # PySpark's own simpleString() names, for the types the connector maps to.
+    _SIMPLE_NAMES = {
+        "BinaryType": "binary",
+        "BooleanType": "boolean",
+        "DateType": "date",
+        "DoubleType": "double",
+        "FloatType": "float",
+        "IntegerType": "int",
+        "LongType": "bigint",
+        "ShortType": "smallint",
+        "StringType": "string",
+        "TimestampType": "timestamp",
+        "VariantType": "variant",
+    }
+
     class _Type:
-        pass
+        # Equal by type and parameters, as PySpark's data types are.
+        def simpleString(self):
+            name = type(self).__name__
+            return _SIMPLE_NAMES.get(name, name.removesuffix("Type").lower())
+
+        def __eq__(self, other):
+            return type(self) is type(other) and vars(self) == vars(other)
+
+        def __hash__(self):
+            return hash((type(self).__name__, tuple(sorted(vars(self).items()))))
+
+        def __repr__(self):
+            return f"{type(self).__name__}()"
 
     class StructField:
         def __init__(self, name, data_type, nullable=True):
             self.name, self.dataType, self.nullable = name, data_type, nullable
 
+        def __eq__(self, other):
+            return isinstance(other, StructField) and vars(self) == vars(other)
+
+        def __repr__(self):
+            return f"StructField({self.name!r}, {self.dataType!r}, {self.nullable})"
+
     class StructType:
         def __init__(self, fields=()):
             self.fields = list(fields)
+
+        def fieldNames(self):
+            return [field.name for field in self.fields]
+
+        def __iter__(self):
+            return iter(self.fields)
+
+        def __len__(self):
+            return len(self.fields)
+
+        def __eq__(self, other):
+            return isinstance(other, StructType) and self.fields == other.fields
+
+        def __repr__(self):
+            return f"StructType({self.fields!r})"
+
+    class InputPartition:
+        # As PySpark's: the value an executor reads, shown with the class's name.
+        def __init__(self, value=None):
+            self.value = value
+
+        def __repr__(self):
+            shown = ", ".join(f"{key}={item!r}" for key, item in vars(self).items())
+            return f"{type(self).__name__}({shown})"
 
     class Row(dict):
         def __init__(self, **kwargs):
@@ -63,10 +135,10 @@ if "pyspark.sql.types" not in sys.modules:
         "DataSource",
         "DataSourceReader",
         "DataSourceStreamReader",
-        "InputPartition",
         "SimpleDataSourceStreamReader",
     ):
         setattr(datasource, name, type(name, (_DataSource,), {}))
+    datasource.InputPartition = InputPartition
     streaming_datasource.ReadAllAvailable = type("ReadAllAvailable", (), {})
     streaming_datasource.SupportsTriggerAvailableNow = _SupportsTriggerAvailableNow
 
@@ -92,6 +164,12 @@ if "pyspark.sql.types" not in sys.modules:
     class DecimalType(_Type):
         def __init__(self, precision=10, scale=0):
             self.precision, self.scale = precision, scale
+
+        def simpleString(self):
+            return f"decimal({self.precision},{self.scale})"
+
+        def __repr__(self):
+            return f"DecimalType({self.precision},{self.scale})"
 
     spark_types.DecimalType = DecimalType
     spark_types.StructField = StructField
