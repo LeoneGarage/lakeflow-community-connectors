@@ -35,6 +35,6 @@ import informix_modules  # noqa: E402
 if _REAL_PYSPARK:
     informix_modules.install()
 else:
-    # The contract suite's stub stands in for PySpark: imported first, it installs the
-    # stub and then the namespaces, before anything else imports the connector.
-    import test_informix_lakeflow_connect  # noqa: E402,F401
+    # The shared support module's stub stands in for PySpark: imported first, it installs
+    # the stub and then the namespaces, before anything else imports the connector.
+    import informix_test_support  # noqa: E402,F401

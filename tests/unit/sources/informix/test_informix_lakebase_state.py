@@ -10,18 +10,20 @@ those are exactly what these tests exercise.
 Every behaviour asserted here was first confirmed against a live Lakebase
 endpoint; this module is the offline guard that keeps it from regressing.
 
-Importing ``test_informix_lakeflow_connect`` first installs that module's PySpark stubs, which the
-connector's imports require and which there is no reason to duplicate.
+Importing ``informix_test_support`` first installs its PySpark stubs, which the connector's
+imports require and which there is no reason to duplicate.
 """
 
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import http.client
 import io
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -29,8 +31,17 @@ import unittest
 from unittest import mock
 
 import informix_modules
+import informix_test_support as _pyspark_stubs  # noqa: F401
 from databricks.labs.community_connector.sources.informix import lakebase_state
-import test_informix_lakeflow_connect as _pyspark_stubs  # noqa: F401
+from informix_test_support import (  # noqa: E402
+    FakeBridge,
+    InformixLakeflowConnect,
+    LakeflowContractCase,
+    _drain_snapshots_inline,
+    _OfflineLakebase,
+    _read_cdc_directly,
+    informix_module,
+)
 
 
 class _FakeCursor:
@@ -3930,3 +3941,256 @@ class WorkspaceFilesApiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LakebaseStateContractTests(LakeflowContractCase):
+    """The contract suite's tests of lakebase_state: run against the in-memory bridge."""
+
+    def test_a_failed_state_operation_rolls_its_transaction_back(self):
+        # An error raised after a statement ran (a result that fails to parse, say) left
+        # the transaction open, holding its locks, and the next operation's commit
+        # committed it; a failure on a live connection left it aborted. The thread that ran
+        # the operation rolls it back; a connection lost is reconnected as before.
+        class Connection:
+            closed = False
+
+            def __init__(self):
+                self.rollbacks = 0
+
+            def rollback(self):
+                self.rollbacks += 1
+
+        connector = self.connector(FakeBridge())
+        with mock.patch.object(
+            informix_module, "connection_lost_error_types", return_value=(ConnectionError,)
+        ):
+            for error in (ValueError("unexpected row"), ConnectionError("serialization")):
+                with self.subTest(error=type(error).__name__):
+                    connection = connector._lakebase_conn = Connection()
+
+                    def thunk(error=error):
+                        raise error
+
+                    with self.assertRaises(type(error)):
+                        connector._state_op_with_reconnect(thunk, operation="test")
+                    self.assertEqual(connection.rollbacks, 1)
+
+    def test_an_initial_snapshot_replay_in_a_new_update_keeps_the_logged_manifest(self):
+        # The first batch of a staged snapshot is replayed after a restart. A replay starts
+        # from no offset, so it looks like a fresh read and would clean up the earlier
+        # update's state, but Spark goes on from the end it logged, whose pages live there.
+        bridge = FakeBridge()
+        bridge.rows = [{"id": i, "value": f"v{i}"} for i in range(1, 4)]
+        pipeline = "11111111-1111-1111-1111-111111111111"
+
+        def connector(update):
+            reader = self.connector(bridge, **{"snapshot.page.size": "1"})
+            reader.set_registration_scope(f"{pipeline}_@_{update}")
+            return reader
+
+        first = connector("22222222-2222-2222-2222-222222222222")
+        _, end = first.read_table("app.orders", {}, {})
+        self.assertEqual(end["phase"], "snapshot")
+        restarted = connector("33333333-3333-3333-3333-333333333333")
+        replay_options = {}
+        cleanup = informix_module.delete_obsolete_scoped_state_records
+        with mock.patch.object(
+            informix_module, "delete_obsolete_scoped_state_records", wraps=cleanup
+        ) as deletes:
+            list(
+                informix_module._replay_between_offsets(
+                    {},
+                    end,
+                    lambda offset: restarted.read_table("app.orders", offset, replay_options),
+                    replay_options,
+                    restarted.options,
+                )
+            )
+            # Every cleanup keeps the scope Spark's logged end names.
+            for call in deletes.call_args_list:
+                self.assertEqual(call.args[5], end["pipeline_scope"])
+            rows, _ = restarted.read_table("app.orders", end, {})
+
+        self.assertEqual([row["id"] for row in rows], [2])
+
+    def test_table_activity_is_rate_limited_and_runs_gc(self):
+        pipeline_id = "94368468-bc2d-4797-868d-0cb9e19a5610"
+        current = f"{pipeline_id}_@_33333333-3333-4333-8333-333333333333"
+        connector = self.connector(FakeBridge())
+        connector.set_registration_scope(current)
+        table = connector._table("app.orders", {})
+        connection = object()
+        connector._lakebase_connection = lambda: connection
+
+        with (
+            mock.patch.object(informix_module, "touch_table_activity", return_value=True) as touch,
+            mock.patch.object(informix_module, "collect_stale_table_state", return_value=0) as gc,
+            mock.patch.object(informix_module, "claim_staging_sweep", return_value=False) as sweep,
+        ):
+            connector._touch_table_state(table)
+            connector._touch_table_state(table)
+
+        self.assertEqual(touch.call_count, 1)
+        self.assertEqual(gc.call_count, 1)
+        self.assertEqual(gc.call_args.args[-2:], (30, 24.0))
+        self.assertEqual(sweep.call_count, 1)
+        self.assertEqual(sweep.call_args.args[-1], 24 * 3600.0)
+
+
+class LakebaseStateReconnectTests(unittest.TestCase):
+    """A Lakebase (Postgres) state connection reaped while idle is dropped and the
+    identical, idempotent state operation reissued on a fresh connection, rather
+    than surfacing as a stream failure.
+
+    Regression: production tw305 crash-looped on
+    ``psycopg2.OperationalError: SSL SYSCALL error: EOF detected`` from
+    ``publish_minimum_lsn_state_record`` -- the connector held its state
+    connection idle across a long wait for capacity (``backlog_streak`` 4), the
+    server reaped it, psycopg left ``.closed`` False so ``_lakebase_connection``
+    handed the dead handle back, and the state path had no reconnect wrapper
+    (only the Informix SQLI reads did).
+    """
+
+    class _FakeConnLost(Exception):
+        """Stands in for psycopg's OperationalError/InterfaceError."""
+
+    def setUp(self):
+        self._shared_state = tempfile.TemporaryDirectory()
+        self._lakebase = _OfflineLakebase().install(self)
+
+    def tearDown(self):
+        self._shared_state.cleanup()
+
+    def _connector(self):
+        connector = InformixLakeflowConnect(
+            {
+                "database": "demo",
+                "snapshot.staging.location": self._shared_state.name,
+                "lakebase.password": "test-state-password",
+                "stream.partitioned": "false",
+            }
+        )
+        connector.set_registration_scope(hashlib.sha256(b"lakebase-reconnect").hexdigest()[:32])
+        return _drain_snapshots_inline(_read_cdc_directly(connector))
+
+    def _instrument(self, connector, *, closed_after_drop=True):
+        """Wire a counting reset that mimics the real one (drops the handle)."""
+
+        resets = {"n": 0}
+
+        def fake_reset(_owner=None):
+            resets["n"] += 1
+            connector._lakebase_conn = None
+
+        connector._reset_lakebase_connection = fake_reset
+        # The handle the loop inspects after a drop: closed => a genuine reap that
+        # is safe to reconnect; open => a live-connection error left as-is.
+        connector._lakebase_conn = types.SimpleNamespace(closed=closed_after_drop)
+        return resets
+
+    def test_state_op_reconnects_and_retries_after_dropped_connection(self):
+        connector = self._connector()
+        resets = self._instrument(connector)
+        drops = {"n": 0}
+
+        def flaky():
+            if drops["n"] < 2:
+                drops["n"] += 1
+                # A drop leaves the cached handle closed, as psycopg does once a
+                # query fails on a reaped socket.
+                connector._lakebase_conn = types.SimpleNamespace(closed=True)
+                raise self._FakeConnLost("SSL SYSCALL error: EOF detected")
+            return "elected"
+
+        with (
+            mock.patch.object(
+                informix_module,
+                "connection_lost_error_types",
+                return_value=(self._FakeConnLost,),
+            ),
+            mock.patch.object(time, "sleep"),
+        ):
+            result = connector._state_op_with_reconnect(flaky, operation="unit publish")
+
+        self.assertEqual(result, "elected")
+        self.assertEqual(drops["n"], 2)  # two reaps absorbed in place
+        self.assertEqual(resets["n"], 2)  # one reconnect per reap
+
+    def test_state_op_does_not_retry_a_live_connection_error(self):
+        # A failure on a still-open connection (e.g. a serialization conflict,
+        # also an OperationalError subclass) is not a drop: propagate at once,
+        # never reconnect.
+        connector = self._connector()
+        resets = self._instrument(connector, closed_after_drop=False)
+
+        def live_error():
+            connector._lakebase_conn = types.SimpleNamespace(closed=False)
+            raise self._FakeConnLost("could not serialize access")
+
+        with (
+            mock.patch.object(
+                informix_module,
+                "connection_lost_error_types",
+                return_value=(self._FakeConnLost,),
+            ),
+            mock.patch.object(time, "sleep"),
+        ):
+            with self.assertRaisesRegex(self._FakeConnLost, "serialize"):
+                connector._state_op_with_reconnect(live_error, operation="unit publish")
+        self.assertEqual(resets["n"], 0, "a live-connection error must not reconnect")
+
+    def test_state_op_raises_after_reconnect_retries_exhausted(self):
+        connector = self._connector()
+        resets = self._instrument(connector)
+
+        def always_drops():
+            connector._lakebase_conn = types.SimpleNamespace(closed=True)
+            raise self._FakeConnLost("server closed the connection unexpectedly")
+
+        with (
+            mock.patch.object(
+                informix_module,
+                "connection_lost_error_types",
+                return_value=(self._FakeConnLost,),
+            ),
+            mock.patch.object(time, "sleep"),
+        ):
+            with self.assertRaisesRegex(self._FakeConnLost, "server closed"):
+                connector._state_op_with_reconnect(always_drops, operation="unit publish")
+        self.assertEqual(resets["n"], informix_module._LAKEBASE_RECONNECT_MAX_RETRIES)
+
+    def test_state_op_passes_through_when_driver_reports_no_error_types(self):
+        # Neither psycopg2 nor psycopg importable => no types to catch => the
+        # operation runs once and any error propagates unwrapped.
+        connector = self._connector()
+        resets = self._instrument(connector)
+
+        with mock.patch.object(informix_module, "connection_lost_error_types", return_value=()):
+            self.assertEqual(
+                connector._state_op_with_reconnect(lambda: "ok", operation="unit"),
+                "ok",
+            )
+            with self.assertRaises(self._FakeConnLost):
+                connector._state_op_with_reconnect(self._raise_conn_lost, operation="unit")
+        self.assertEqual(resets["n"], 0)
+
+    def _raise_conn_lost(self):
+        raise self._FakeConnLost("boom")
+
+    def test_connection_lost_error_types_are_resolved_from_the_driver(self):
+        from databricks.labs.community_connector.sources.informix import lakebase_state
+
+        lakebase_state._CONNECTION_LOST_ERROR_TYPES.clear()
+        try:
+            types_tuple = lakebase_state.connection_lost_error_types()
+        finally:
+            lakebase_state._CONNECTION_LOST_ERROR_TYPES.clear()
+        self.assertIsInstance(types_tuple, tuple)
+        for error_type in types_tuple:
+            self.assertTrue(issubclass(error_type, BaseException))
+        try:
+            import psycopg2  # noqa: PLC0415
+        except ImportError:
+            self.skipTest("psycopg2 not installed in this environment")
+        self.assertIn(psycopg2.OperationalError, types_tuple)
+        self.assertIn(psycopg2.InterfaceError, types_tuple)
