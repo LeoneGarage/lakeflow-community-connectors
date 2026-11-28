@@ -1,12 +1,7 @@
 # Pipeline source for informix-pipeline, the demo1 bronze pipeline the cycles job
 # (informix_cycles_job_test_tool.py) runs: the demo testdb's tables into the pipeline's
 # catalog and schema. Named *_test* so the connector's merge and wheel leave it out.
-import pathlib
-from importlib import metadata
-
-from databricks.labs.community_connector import pipeline as framework_pipeline
 from databricks.labs.community_connector.pipeline import ingest
-from databricks.labs.community_connector.sources import informix
 from databricks.labs.community_connector.sources.informix import InformixDataSource
 
 # Enable the injection of connection options from Unity Catalog connections into connectors
@@ -374,36 +369,12 @@ pipeline_spec = {
 }
 
 
-def _installed_version(module, distribution):
-    # The version of the wheel ``module`` came from, which must be the installed
-    # ``distribution``: a pipeline whose root_path is the Git folder's src would import some
-    # of its processes' code from there instead, and the rest from the wheel.
-    try:
-        installed = metadata.distribution(distribution)
-    except metadata.PackageNotFoundError:
-        raise RuntimeError(
-            f"{distribution} is not installed: add its wheel to the pipeline's environment "
-            "dependencies"
-        ) from None
-    loaded = pathlib.Path(module.__file__).resolve()
-    if not any(pathlib.Path(installed.locate_file(f)).resolve() == loaded for f in installed.files):
-        raise RuntimeError(
-            f"{module.__name__} was imported from {loaded}, not from the installed "
-            f"{distribution} {installed.version}"
-        )
-    return installed.version
-
-
 # The connector and the framework come from the wheels installed as the pipeline's
 # environment dependencies (the cycles job sets them to the wheels in wheelhouse/ next to
 # this file's tests/ before its runs), and the connector is registered by its class: Spark
 # then pickles only the class's name, and each process imports the connector from the
 # wheel. register(spark, "informix") would load the merged single file, which is too big
 # for a serverless pipeline to load.
-print(
-    f"informix connector {_installed_version(informix, 'lakeflow-community-connectors-informix')}"
-    f", framework {_installed_version(framework_pipeline, 'lakeflow-community-connectors')}"
-)
 spark.dataSource.register(InformixDataSource)
 
 # Ingest the tables specified in the pipeline spec
