@@ -2,7 +2,7 @@
 """Live probe: keyless Informix tables keyed with ``primary.keys: "*"``, end to end.
 
 Creates fresh keyless tables in the demo Informix database, ingests them with a
-throwaway pipeline running this checkout's connector, and drives them through
+throwaway pipeline that installs this checkout's connector wheel, and drives them through
 inserts, updates, deletes, and schema changes, checking after every step that each
 destination holds what the README says it should:
 
@@ -93,15 +93,15 @@ import os
 import pathlib
 import random
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from typing import Any, Callable
 
-# tests/unit/sources/informix/tools/ -> the repo's src/
+# tests/unit/sources/informix/tools/ -> the repo's src/ and wheelhouse/
 REPO_SRC = pathlib.Path(__file__).resolve().parents[5] / "src"
+WHEELHOUSE = REPO_SRC.parent / "wheelhouse"
 sys.path.insert(0, str(REPO_SRC))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -614,6 +614,7 @@ class Probe:
         self.refresh_next = False
         self.replaying = False  # fast_forward: phases change only the model
         self.pipeline: Pipeline | None = None
+        self.wheels: list[str] = []  # the pipeline's dependencies, set by deploy()
         user = self.dbx.cli("current-user", "me")["userName"]
         self.workspace_dir = f"/Users/{user}/keyless_star_probe_{self.run_id}"
         self.schema = f"{cli.catalog}.{cli.schema}"
@@ -621,67 +622,50 @@ class Probe:
     # -- setup / teardown
 
     def deploy(self) -> None:
-        """Upload this checkout's connector and an ingest file naming the probe tables."""
-        src = REPO_SRC / "databricks"
+        """Upload this checkout's framework and connector wheels and an ingest file naming
+        the probe tables. The pipeline installs the wheels (a serverless pipeline cannot load
+        the merged single file): rebuild the connector's (build_wheelhouse.py informix) after
+        changing it."""
+        wheels = []
+        for folder in ("_framework", "informix"):
+            found = sorted((WHEELHOUSE / folder).glob("*.whl"))
+            if len(found) != 1:
+                raise SystemExit(f"expected one wheel in {WHEELHOUSE / folder}, found {found}")
+            wheels.append(found[0])
         with tempfile.TemporaryDirectory() as stage_dir:
-            stage = pathlib.Path(stage_dir) / "src" / "databricks"
-            ignore = shutil.ignore_patterns(
-                "__pycache__", "*.pyc", "*_test.py", "tests", "build", "*.egg-info"
-            )
-            for name in (
-                "__init__.py",
-                "labs/__init__.py",
-                "labs/community_connector/__init__.py",
-                "labs/community_connector/sources/__init__.py",
-            ):
-                (stage / name).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy(src / name, stage / name)
-            for package in ("interface", "libs", "pipeline", "sparkpds"):
-                shutil.copytree(
-                    src / "labs/community_connector" / package,
-                    stage / "labs/community_connector" / package,
-                    ignore=ignore,
-                )
-            # The whole package minus tests, tools and docs, so files the connector reads at
-            # run time (informix_messages.json) are never left behind.
-            shutil.copytree(
-                src / "labs/community_connector/sources/informix",
-                stage / "labs/community_connector/sources/informix",
-                ignore=shutil.ignore_patterns(
-                    ".*",
-                    "__pycache__",
-                    "*.pyc",
-                    "*_test.py",
-                    "*_tool.py",
-                    "tests",
-                    "build",
-                    "*.egg-info",
-                    "*.md",
-                    "*.sh",
-                    "pyproject.toml",
-                ),
-            )
             ingest = pathlib.Path(stage_dir) / "ingest.py"
             ingest.write_text(self.ingest_source())
-            subprocess.run(
-                ["databricks", "workspace", "mkdirs", self.workspace_dir, "-p", self.cli.profile],
-                check=True,
-                capture_output=True,
-            )
-            subprocess.run(
-                [
-                    "databricks",
-                    "workspace",
-                    "import-dir",
-                    str(pathlib.Path(stage_dir) / "src"),
-                    f"{self.workspace_dir}/src",
-                    "--overwrite",
-                    "-p",
-                    self.cli.profile,
-                ],
-                check=True,
-                capture_output=True,
-            )
+            for folder in ("", "/wheels"):
+                subprocess.run(
+                    [
+                        "databricks",
+                        "workspace",
+                        "mkdirs",
+                        self.workspace_dir + folder,
+                        "-p",
+                        self.cli.profile,
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+            for wheel in wheels:
+                subprocess.run(
+                    [
+                        "databricks",
+                        "workspace",
+                        "import",
+                        f"{self.workspace_dir}/wheels/{wheel.name}",
+                        "--file",
+                        str(wheel),
+                        "--format",
+                        "AUTO",
+                        "--overwrite",
+                        "-p",
+                        self.cli.profile,
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
             subprocess.run(
                 [
                     "databricks",
@@ -701,7 +685,11 @@ class Probe:
                 check=True,
                 capture_output=True,
             )
-        log(f"deployed connector and ingest file to {self.workspace_dir}")
+        self.wheels = [f"/Workspace{self.workspace_dir}/wheels/{wheel.name}" for wheel in wheels]
+        log(
+            f"deployed {', '.join(wheel.name for wheel in wheels)} and the ingest file to "
+            f"{self.workspace_dir}"
+        )
 
     def ingest_source(self) -> str:
         star = {"primary.keys": "*", "snapshot.scan": "cursor"}
@@ -730,12 +718,13 @@ class Probe:
         spec = {"connection_name": self.cli.connection, "objects": objects}
         return (
             "from databricks.labs.community_connector.pipeline import ingest\n"
-            "from databricks.labs.community_connector import register\n\n"
+            "from databricks.labs.community_connector.sources.informix import "
+            "InformixDataSource\n\n"
             "spark.conf.set(\n"
             '    "spark.databricks.unityCatalog.connectionDfOptionInjection.enabled", "true"\n'
             ")\n\n"
             f"pipeline_spec = {json.dumps(spec, indent=4)}\n\n"
-            'register(spark, "informix")\n'
+            "spark.dataSource.register(InformixDataSource)\n"
             "ingest(spark, pipeline_spec)\n"
         )
 
@@ -754,8 +743,8 @@ class Probe:
                 "channel": "CURRENT",
                 "continuous": self.cli.mode == "continuous",
                 "development": False,
-                "root_path": f"{self.workspace_dir}/src",
                 "libraries": [{"file": {"path": f"{self.workspace_dir}/ingest.py"}}],
+                "environment": {"dependencies": self.wheels},
                 "configuration": {"pipelines.enableTypeWidening": "true"},
             },
         )

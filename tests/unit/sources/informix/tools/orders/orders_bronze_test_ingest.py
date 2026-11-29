@@ -2,11 +2,9 @@
 # as change logs, named orders_log and order_items_log. Named *_test* so the connector's
 # merge and wheel leave it out.
 from databricks.labs.community_connector.pipeline import ingest
-from databricks.labs.community_connector import register
+from databricks.labs.community_connector.sources.informix import InformixDataSource
 
 spark.conf.set("spark.databricks.unityCatalog.connectionDfOptionInjection.enabled", "true")
-
-source_name = "informix"
 
 pipeline_spec = {
     "connection_name": "informix",
@@ -42,6 +40,9 @@ pipeline_spec = {
     ],
 }
 
-register(spark, source_name)
+# By its class, from the connector's wheel, which the pipeline installs (see
+# informix_pipeline_test_ingest.py): the merged file register(spark, "informix") loads is
+# too big for a serverless pipeline to load.
+spark.dataSource.register(InformixDataSource)
 
 ingest(spark, pipeline_spec)

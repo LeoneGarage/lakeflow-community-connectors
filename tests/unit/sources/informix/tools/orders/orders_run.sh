@@ -31,6 +31,42 @@ update() {  # pipeline, extra flag, label
 pair() {  # flag for both, bronze label, silver label: a bronze run, then a silver run
   update $B "$1" "$2" && update $SV "$1" "$3"
 }
+# Bronze installs the connector from the wheels in the wheelhouse/ of the repository copy
+# its source file is in, and a version bump renames the connector's wheel: point its
+# dependencies at the wheels there first, as the cycles job does.
+python3 - "$B" "$PROFILE" <<'PY' || exit 1
+import json, subprocess, sys
+
+pipeline, profile = sys.argv[1:3]
+
+
+def cli(*args, body=None):
+    command = ["databricks", *args, "--profile", profile, "-o", "json"]
+    if body is not None:
+        command += ["--json", json.dumps(body)]
+    out = subprocess.run(command, capture_output=True, text=True, check=True).stdout
+    return json.loads(out) if out.strip() else None
+
+
+spec = cli("pipelines", "get", pipeline)["spec"]
+suffix = "/tests/unit/sources/informix/tools/orders/orders_bronze_test_ingest.py"
+sources = [lib["file"]["path"] for lib in spec.get("libraries") or () if "file" in lib]
+roots = [path[: -len(suffix)] for path in sources if path.endswith(suffix)]
+if len(roots) != 1:
+    sys.exit(f"pipeline {pipeline} runs {sources}, not {suffix[1:]}")
+root = roots[0].removeprefix("/Workspace")
+wheels = []
+for folder in ("_framework", "informix"):
+    listed = cli("workspace", "list", f"{root}/wheelhouse/{folder}") or []
+    found = sorted(entry["path"] for entry in listed if entry["path"].endswith(".whl"))
+    if len(found) != 1:
+        sys.exit(f"expected one wheel in {root}/wheelhouse/{folder}, found {found}")
+    wheels.append("/Workspace" + found[0].removeprefix("/Workspace"))
+if (spec.get("environment") or {}).get("dependencies") != wheels:
+    spec["environment"] = {**(spec.get("environment") or {}), "dependencies": wheels}
+    cli("api", "put", f"/api/2.0/pipelines/{pipeline}", body=spec)
+print("bronze installs " + ", ".join(wheel.rsplit("/", 1)[1] for wheel in wheels))
+PY
 pair --full-refresh "bronze full refresh" "silver full refresh" || exit 1
 # The end as a moment, not a time of day: the one nearest the clock, so a run that crosses
 # midnight UTC still alternates until the workload ends, and one started just after an
