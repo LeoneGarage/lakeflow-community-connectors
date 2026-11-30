@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import importlib
 import logging
 import math
 import os
@@ -825,33 +824,19 @@ def _options_set(options: Any) -> Any:
 
 
 def _refuse_code_loading_options(options: dict[str, str]) -> None:
-    # Docstring: Fail on ``bridge.factory`` or ``transport.factory``.
+    # Docstring: Fail on ``bridge.factory``, ``transport.factory`` or
+    # ``authentication.provider.factory``.
     #
-    # Both named a module to import and a callable to hand every connection option to, the
-    # passwords among them, and nothing but a test's own wiring ever needed them: whoever
-    # could set a connection option could run code of their choosing on the compute. A
-    # test replaces the bridge with set_bridge_factory, or sets a bridge's transport.
-    for name in ("bridge.factory", "transport.factory"):
+    # Each named a module to import and a callable to hand every connection option to, the
+    # passwords among them: whoever could set a connection option could run code of their
+    # choosing on the compute. A test replaces the bridge with set_bridge_factory, or sets
+    # a bridge's transport; a PAM exchange of one's own is a provider an installed package
+    # registers, which authentication.provider names (see _pam_provider).
+    for name in ("bridge.factory", "transport.factory", "authentication.provider.factory"):
         if options.get(name):
             # 448: Option '{}' is not accepted: a connection option cannot name code to
             # load
             raise ValueError(_m(448, name))
-
-
-def _load_factory(path: str) -> Callable[[dict[str, str]], Any]:
-    # Docstring: The callable ``authentication.provider.factory`` names, an option for an
-    # administrator-reviewed PAM exchange (see the README).
-    module_name, separator, attribute = path.partition(":")
-    if not separator:
-        module_name, separator, attribute = path.rpartition(".")
-    if not module_name or not attribute:
-        # 332: authentication.provider.factory must be 'module:callable'
-        raise ValueError(_m(332))
-    factory = getattr(importlib.import_module(module_name), attribute)
-    if not callable(factory):
-        # 333: Factory {!r} is not callable
-        raise TypeError(_m(333, path))
-    return factory
 
 
 _CATALOG_TYPES = {

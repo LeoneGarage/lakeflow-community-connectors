@@ -177,7 +177,8 @@ other.
 | `encrypt` | No | `true` | Enables TLS. Boolean values must be `1`, `true`, `yes`, `0`, `false`, or `no`, case-insensitively. Setting `false` uses plaintext TCP and exposes credentials, authentication exchanges, queries, and row data to the network; use it only on a trusted private network. |
 | `ssl.ca.file` | No | system CA store | Path to a PEM CA bundle available on the pipeline worker. Hostname verification remains enabled. |
 | `authentication.mode` | No | `password` | `password` or non-interactive `pam`. Other modes fail closed. |
-| `authentication.provider.factory` | No | built-in provider | Trusted Python factory in `module:callable` form. It receives all connection options and returns a non-interactive PAM response provider. Used only with `authentication.mode: pam`; under a password login it is ignored with a warning, and never imported. |
+| `authentication.provider` | No | built-in provider | Name of a non-interactive PAM response provider that an installed package registers (see [Authentication, redirects, and TLS](#authentication-redirects-and-tls)). Used only with `authentication.mode: pam`; under a password login it is ignored with a warning, and never looked up. `authentication.provider.factory`, which named code to import, is refused. |
+| `authentication.provider.option.<name>` | No | none | A setting for the named provider, handed to it as `<name>` (lowercased). Keep secret ones in secret-backed connection properties. `<name>` can't be `username`, `password` or `pam.echo.response`. |
 | `authentication.pam.echo.response` | No | none | Secret response used by the built-in provider for PAM echo-on prompts. Echo-off prompts use `password`. Unset, an echo-on prompt fails the login: `password` is never sent where the server echoes what it gets. |
 | `authentication.pam.max.rounds` | No | `16` | Maximum PAM challenge rounds before login fails. Each encoded response is limited to 512 bytes. |
 | `authentication.login.timeout` | No | `30` | Overall login deadline in seconds, shared by connection, authentication, and all redirect attempts. |
@@ -454,7 +455,33 @@ When enabled, TLS always verifies the hostname. It uses Python's system CA store
 
 PAM never opens an interactive prompt. The built-in provider returns `password` for echo-off challenges and `authentication.pam.echo.response` for echo-on challenges; when the latter is absent, an echo-on challenge fails the login rather than receive `password`. Informational PAM messages require no response. Multi-round conversations are supported up to `authentication.pam.max.rounds`, subject to the single overall login deadline and the 512-byte encoded-response limit. An unexpected message style, missing provider, excessive round count, oversized response, rejection, or timeout fails closed.
 
-For a different non-interactive exchange, `authentication.provider.factory` names an installed, administrator-reviewed Python callable as `module:callable`. The callable receives the complete options mapping and returns the response provider. This imports and executes code in the pipeline, so never point it at unreviewed code. A custom factory supersedes the built-in echo-on/password behavior.
+For a different non-interactive exchange, such as a one-time password or a token from a vault, a package installed in the pipeline's environment can register a provider, and `authentication.provider` names it. A connection option can only pick a provider by name: its code comes from a package someone installed, as the connector's own wheel is, and the connector imports nothing else. (`authentication.provider.factory`, which named any `module:callable` to import, is refused, as `bridge.factory` and `transport.factory` are.)
+
+The package declares the provider in its metadata under the `lakeflow_informix.pam_providers` entry-point group, as a factory that takes the provider's settings and returns an object with `respond(style, challenge)`. `respond` returns the answer to one PAM prompt (style `1` echo-off, `2` echo-on) as text or bytes, and raises to fail the login:
+
+```toml
+# pyproject.toml of the provider's package
+[project.entry-points."lakeflow_informix.pam_providers"]
+acme-otp = "acme_informix_otp:make_provider"
+```
+
+```python
+# acme_informix_otp/__init__.py
+def make_provider(settings):
+    return OtpProvider(settings["password"], settings["otp.seed"])
+```
+
+The factory is handed only `username`, `password`, `pam.echo.response` (when set) and the provider's own `authentication.provider.option.<name>` options, keyed by `<name>`: never the Lakebase password, workspace credentials, hash keys or any other option. Install the package's wheel with the connector's, in the pipeline's environment dependencies, and set:
+
+```json
+{
+  "authentication.mode": "pam",
+  "authentication.provider": "acme-otp",
+  "authentication.provider.option.otp.seed": "<secret-backed property>"
+}
+```
+
+An unknown name fails the login with the names that are installed; a name two installed packages register, a provider option named `username`, `password` or `pam.echo.response`, or a factory that returns no `respond` fails it too. A named provider supersedes the built-in echo-on/password behavior.
 
 Keep `password` and `authentication.pam.echo.response` in secret-backed connection properties. Do not place either in pipeline JSON, source control, logs, provider error messages, or the redirect allowlist. For example, this is a secret-free PAM configuration shape:
 

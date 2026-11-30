@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import secrets
+import threading
 import time
 import weakref
 from typing import Any, Iterator
@@ -87,6 +88,17 @@ from databricks.labs.community_connector.sources.informix.lakebase_workspace imp
 from databricks.labs.community_connector.sources.informix.sqli_codec import (
     datetime_order_preserving_cast,
 )
+
+# Made on first use and held in a dict, as _lakebase_waiter_lock's: a lock alive when
+# Spark pickles the reader fails the pickle, and the merged file can't rebind a global.
+_SNAPSHOT_CLEANUP_LOCK: dict[str, threading.Lock] = {}
+
+
+def _snapshot_cleanup_lock() -> threading.Lock:
+    lock = _SNAPSHOT_CLEANUP_LOCK.get("lock")
+    if lock is None:
+        lock = _SNAPSHOT_CLEANUP_LOCK.setdefault("lock", threading.Lock())
+    return lock
 
 
 class _StagingMixin:
@@ -560,11 +572,16 @@ class _StagingMixin:
 
         executor = self._snapshot_cleanup_executor_instance
         if executor is None:
-            executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=_SNAPSHOT_CLEANUP_THREADS,
-                thread_name_prefix="informix-page-cleanup",
-            )
-            self._snapshot_cleanup_executor_instance = executor
+            # Under a lock: a drain worker and the consumer schedule deletions on one
+            # connector, and the pool the loser of a race made went unclosed.
+            with _snapshot_cleanup_lock():
+                executor = self._snapshot_cleanup_executor_instance
+                if executor is None:
+                    executor = concurrent.futures.ThreadPoolExecutor(
+                        max_workers=_SNAPSHOT_CLEANUP_THREADS,
+                        thread_name_prefix="informix-page-cleanup",
+                    )
+                    self._snapshot_cleanup_executor_instance = executor
         return executor
 
     @staticmethod

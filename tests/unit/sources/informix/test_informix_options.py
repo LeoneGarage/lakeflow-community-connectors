@@ -953,6 +953,7 @@ class OptionsContractTests(LakeflowContractCase):
             ({"padVarchar": "maybe"}, "padVarchar"),
             ({"redirect.allowlist": "host-without-port"}, "host:numeric-port"),
             ({"bridge.factory": "module:make"}, "cannot name code to load"),
+            ({"authentication.provider.factory": "module:make"}, "cannot name code to load"),
             ({"Transport.Factory": "module:make"}, "'transport.factory' is not accepted"),
             ({"state.gc.drop.unused.projects": "maybe"}, "must be true or false"),
             ({"State.GC.Drop.Unused.Projects": "True"}, "no longer deletes Lakebase projects"),

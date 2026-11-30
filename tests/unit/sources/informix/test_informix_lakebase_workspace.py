@@ -112,7 +112,7 @@ class LakebaseWorkspaceContractTests(LakeflowContractCase):
         self.addCleanup(module._CREDENTIAL_CAPTURED.clear)
         module._CREDENTIAL_CAPTURED.update(at=1000.0, pid=os.getpid())
         with (
-            mock.patch.object(module, "_generated_trigger_base", object()),
+            mock.patch.object(module, "_GENERATED_TRIGGER_BASE", object()),
             mock.patch.dict(
                 module._INFORMIX_REGISTRATION_CONTEXT, {"scope": "a" * 32, "request": None}
             ),

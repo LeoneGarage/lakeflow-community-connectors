@@ -146,19 +146,23 @@ connection:
       required: false
       description: >
         Authentication mode: `password` or `pam`. Default `password`. PAM is
-        non-interactive and requires either a provider factory or the configured
-        secret response/password fallback. TLS is strongly recommended because
-        PAM exchanges are plaintext when `encrypt=false`. Other modes fail closed.
+        non-interactive: the built-in provider answers with the configured password
+        and echo-on response, or a provider named by `authentication.provider`
+        answers. TLS is strongly recommended because PAM exchanges are plaintext
+        when `encrypt=false`. Other modes fail closed.
 
-    - name: authentication.provider.factory
+    - name: authentication.provider
       type: string
       required: false
       description: >
-        Optional trusted Python factory in `module:callable` form. The callable
-        receives all connection options and returns the non-interactive PAM
-        response provider. This imports and executes code in the pipeline;
-        configure only an administrator-reviewed, installed module. When
-        absent, the built-in password provider is used.
+        Optional name of a non-interactive PAM response provider that a package
+        installed in the pipeline's environment registers under the
+        `lakeflow_informix.pam_providers` entry-point group. Used only with
+        `authentication.mode` `pam`. The provider is handed the username,
+        `password`, `authentication.pam.echo.response`, and its own
+        `authentication.provider.option.<name>` options, and nothing else. When
+        absent, the built-in password provider is used. The former
+        `authentication.provider.factory`, which named code to import, is refused.
 
     - name: authentication.pam.echo.response
       type: string
@@ -168,7 +172,7 @@ connection:
         Optional secret response for PAM echo-on prompts. The built-in provider
         uses `password` for echo-off prompts and this value for echo-on prompts;
         when absent, an echo-on prompt fails the login rather than receive
-        `password`. Ignored by a custom authentication provider factory.
+        `password`. A named provider receives it as `pam.echo.response`.
 
     - name: authentication.pam.max.rounds
       type: string

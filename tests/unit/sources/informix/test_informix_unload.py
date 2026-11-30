@@ -756,26 +756,27 @@ class UnloadHelperTests(unittest.TestCase):
         self.assertEqual(fallback("12.30", ("fn", "ABS", ("vcol",)), "string"), "12.3")
         self.assertEqual(fallback("12.30", "vcol", "string"), "12.3")
 
-    def test_a_password_login_does_not_run_a_pam_provider_factory(self):
-        # The factory answers PAM challenges only: under a password login it was imported
-        # and run all the same, with every option.
+    def test_a_password_login_does_not_look_up_a_pam_provider(self):
+        # A provider answers PAM challenges only: a password login neither looks one up
+        # nor imports its code.
         options = {
             "hostname": "h",
             "user": "u",
             "password": "p",
             "server": "s",
             "database": "demo",
-            "authentication.provider.factory": "nowhere:factory",
+            "authentication.provider": "acme-otp",
         }
         with (
-            mock.patch.object(informix_module, "_load_factory") as load,
+            mock.patch.object(informix_module, "_pam_provider") as provider,
             self.assertLogs(informix_modules.LOGGER, "WARNING"),
         ):
             PurePythonInformixBridge(options)
-        load.assert_not_called()
-        with mock.patch.object(informix_module, "_load_factory") as load:
+        provider.assert_not_called()
+        with mock.patch.object(informix_module, "_pam_provider") as provider:
             PurePythonInformixBridge({**options, "authentication.mode": "pam"})
-        load.assert_called_once_with("nowhere:factory")
+        provider.assert_called_once()
+        self.assertEqual(provider.call_args.args[0], "acme-otp")
 
     def test_key_text_is_ordered_as_informix_orders_it(self):
         # Informix compares CHAR and VARCHAR as if blank-padded: "a\n" before "a", "a " the

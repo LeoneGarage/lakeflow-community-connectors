@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import unittest
+from unittest import mock
+
 from informix_test_support import (
     InformixError,
     LakeflowContractCase,
@@ -144,3 +147,105 @@ class BridgeContractTests(LakeflowContractCase):
             bridge.transport.commands,
             ["COMMIT WORK", "SET ISOLATION TO REPEATABLE READ", "ROLLBACK WORK"],
         )
+
+
+class _EntryPoint:
+    # As importlib.metadata.EntryPoint: a name, the target it names, and load().
+    def __init__(self, name, value, target):
+        self.name, self.value, self._target = name, value, target
+
+    def load(self):
+        return self._target
+
+
+class NamedPamProviderTests(unittest.TestCase):
+    """authentication.provider names a PAM provider that an installed package registers."""
+
+    BASE = {
+        "hostname": "h",
+        "user": "u",
+        "password": "p",
+        "server": "s",
+        "database": "d",
+        "authentication.mode": "pam",
+    }
+
+    def bridge(self, entries, **options):
+        def entry_points(*, group):
+            return entries if group == "lakeflow_informix.pam_providers" else []
+
+        with mock.patch("importlib.metadata.entry_points", entry_points):
+            return PurePythonInformixBridge({**self.BASE, **options})
+
+    def test_the_named_provider_is_handed_only_what_a_pam_exchange_needs(self):
+        made = []
+
+        class Provider:
+            def respond(self, style, challenge):
+                return "answer"
+
+        def factory(settings):
+            made.append(settings)
+            return Provider()
+
+        bridge = self.bridge(
+            [_EntryPoint("acme-otp", "acme:make", factory)],
+            **{
+                "authentication.provider": "acme-otp",
+                "authentication.pam.echo.response": "e",
+                "authentication.provider.option.OTP.Seed": "s",
+                "lakebase.password": "lp",
+                "transform.hash.key": "k",
+            },
+        )
+        self.assertIsInstance(bridge.transport.authentication_provider, Provider)
+        # Its own option by its name, lowercased as every option name is; no other secret.
+        self.assertEqual(
+            made, [{"username": "u", "password": "p", "pam.echo.response": "e", "otp.seed": "s"}]
+        )
+
+    def test_an_unknown_provider_fails_with_the_installed_names(self):
+        installed = [_EntryPoint("b", "b:make", None), _EntryPoint("acme-otp", "a:make", None)]
+        with self.assertRaisesRegex(
+            InformixError,
+            "'nope' is not an installed PAM provider; installed providers: acme-otp, b",
+        ):
+            self.bridge(installed, **{"authentication.provider": "nope"})
+        with self.assertRaisesRegex(InformixError, "installed providers: none"):
+            self.bridge([], **{"authentication.provider": "nope"})
+
+    def test_a_name_two_packages_register_fails(self):
+        provider = mock.Mock()
+        # One package seen on two import paths registers one target: one provider.
+        twice = [_EntryPoint("otp", "acme:make", lambda settings: provider)] * 2
+        bridge = self.bridge(twice, **{"authentication.provider": "otp"})
+        self.assertIs(bridge.transport.authentication_provider, provider)
+        other = _EntryPoint("otp", "other:make", lambda settings: provider)
+        with self.assertRaisesRegex(
+            InformixError, "more than one installed package: acme:make, other:make"
+        ):
+            self.bridge([twice[0], other], **{"authentication.provider": "otp"})
+
+    def test_a_provider_option_cannot_replace_a_login_setting(self):
+        entries = [_EntryPoint("otp", "acme:make", lambda settings: mock.Mock())]
+        for name in ("password", "username", "pam.echo.response", ""):
+            option = {f"authentication.provider.option.{name}": "x"}
+            with (
+                self.subTest(name=name),
+                self.assertRaisesRegex(ValueError, "needs a name of its own"),
+            ):
+                self.bridge(entries, **{"authentication.provider": "otp", **option})
+
+    def test_a_factory_that_makes_no_responder_fails(self):
+        with self.assertRaisesRegex(TypeError, "'otp' made a str, which has no respond"):
+            self.bridge(
+                [_EntryPoint("otp", "acme:make", lambda settings: "text")],
+                **{"authentication.provider": "otp"},
+            )
+
+    def test_the_provider_factory_option_names_code_and_is_refused(self):
+        # It imported any module:callable and handed it every option, secrets included.
+        with self.assertRaisesRegex(
+            ValueError, "'authentication.provider.factory' is not accepted"
+        ):
+            self.bridge([], **{"authentication.provider.factory": "os:getcwd"})

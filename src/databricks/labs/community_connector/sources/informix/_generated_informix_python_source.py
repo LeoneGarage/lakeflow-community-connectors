@@ -84,6 +84,7 @@ import hashlib
 import hmac
 import http.client
 import importlib
+import importlib.metadata
 import ipaddress
 import logging
 import math
@@ -4940,9 +4941,9 @@ def register_lakeflow_source(spark):
     try:
         # This name is local to register_lakeflow_source() after merging; globals()
         # cannot see it. In a normal package import it is intentionally undefined.
-        _generated_trigger_base = SupportsTriggerAvailableNow  # type: ignore[name-defined] # noqa: F821
+        _GENERATED_TRIGGER_BASE = SupportsTriggerAvailableNow  # type: ignore[name-defined] # noqa: F821
     except NameError:
-        _generated_trigger_base = None
+        _GENERATED_TRIGGER_BASE = None
     else:
         # A second registration in one process (a driver kept between updates) finds the
         # wrapper the first one installed; _informix_available_now_base wraps the base it wraps.
@@ -4950,7 +4951,7 @@ def register_lakeflow_source(spark):
         # make the imported PySpark base an uninitialized local throughout that
         # function. Replace the generated module global instead.
         globals()["SupportsTriggerAvailableNow"] = _informix_available_now_base(
-            _generated_trigger_base, locals().get("spark")
+            _GENERATED_TRIGGER_BASE, locals().get("spark")
         )
         # This block runs while the pipeline module executes on the driver, which is
         # the only place an ambient workspace identity is resolvable. Every process a
@@ -14193,33 +14194,19 @@ def register_lakeflow_source(spark):
 
 
     def _refuse_code_loading_options(options: dict[str, str]) -> None:
-        # Docstring: Fail on ``bridge.factory`` or ``transport.factory``.
+        # Docstring: Fail on ``bridge.factory``, ``transport.factory`` or
+        # ``authentication.provider.factory``.
         #
-        # Both named a module to import and a callable to hand every connection option to, the
-        # passwords among them, and nothing but a test's own wiring ever needed them: whoever
-        # could set a connection option could run code of their choosing on the compute. A
-        # test replaces the bridge with set_bridge_factory, or sets a bridge's transport.
-        for name in ("bridge.factory", "transport.factory"):
+        # Each named a module to import and a callable to hand every connection option to, the
+        # passwords among them: whoever could set a connection option could run code of their
+        # choosing on the compute. A test replaces the bridge with set_bridge_factory, or sets
+        # a bridge's transport; a PAM exchange of one's own is a provider an installed package
+        # registers, which authentication.provider names (see _pam_provider).
+        for name in ("bridge.factory", "transport.factory", "authentication.provider.factory"):
             if options.get(name):
                 # 448: Option '{}' is not accepted: a connection option cannot name code to
                 # load
                 raise ValueError(_m(448, name))
-
-
-    def _load_factory(path: str) -> Callable[[dict[str, str]], Any]:
-        # Docstring: The callable ``authentication.provider.factory`` names, an option for an
-        # administrator-reviewed PAM exchange (see the README).
-        module_name, separator, attribute = path.partition(":")
-        if not separator:
-            module_name, separator, attribute = path.rpartition(".")
-        if not module_name or not attribute:
-            # 332: authentication.provider.factory must be 'module:callable'
-            raise ValueError(_m(332))
-        factory = getattr(importlib.import_module(module_name), attribute)
-        if not callable(factory):
-            # 333: Factory {!r} is not callable
-            raise TypeError(_m(333, path))
-        return factory
 
 
     _CATALOG_TYPES = {
@@ -24052,6 +24039,54 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/informix/informix_bridge.py
     ########################################################
 
+    _PAM_PROVIDER_GROUP = "lakeflow_informix.pam_providers"
+    _PAM_PROVIDER_OPTION_PREFIX = "authentication.provider.option."
+    # What a provider is handed besides its own options, which may not replace these.
+    _PAM_PROVIDER_SETTINGS = ("username", "password", "pam.echo.response")
+
+
+    def _pam_provider(name: str, options: dict[str, str], config: dict[str, Any]) -> Any:
+        # Docstring: The PAM response provider an installed package registers as ``name``.
+        #
+        # A connection option can only pick a provider by name: the code comes from a package
+        # installed in the pipeline's environment, which declares it in its metadata under
+        # _PAM_PROVIDER_GROUP, and nothing else is imported. The provider's factory is handed
+        # what a PAM exchange needs and nothing more: the login's username and password, the
+        # echo-on response if set, and its own authentication.provider.option.<name> options
+        # (keyed by <name>, lowercased as every option name is), never the Lakebase password,
+        # workspace credentials, hash keys or other options.
+        registered = list(importlib.metadata.entry_points(group=_PAM_PROVIDER_GROUP))
+        # One package seen on two import paths registers the same target twice: one provider.
+        found = {entry.value: entry for entry in registered if entry.name == name}
+        if not found:
+            installed = ", ".join(sorted({entry.name for entry in registered})) or "none"
+            # 495: authentication.provider {!r} is not an installed PAM provider; installed
+            # providers: {}
+            raise InformixError(_m(495, name, installed))
+        if len(found) > 1:
+            # 496: authentication.provider {!r} is registered by more than one installed
+            # package: {}
+            raise InformixError(_m(496, name, ", ".join(sorted(found))))
+        settings = {"username": config["user"], "password": config["password"]}
+        echo = options.get("authentication.pam.echo.response")
+        if echo is not None:
+            settings["pam.echo.response"] = echo
+        for option, value in options.items():
+            if isinstance(option, str) and option.startswith(_PAM_PROVIDER_OPTION_PREFIX):
+                setting = option[len(_PAM_PROVIDER_OPTION_PREFIX) :]
+                if not setting or setting in _PAM_PROVIDER_SETTINGS:
+                    # 497: Option {!r} is not accepted: a provider option needs a name of its
+                    # own, not username, password or pam.echo.response
+                    raise ValueError(_m(497, option))
+                settings[setting] = value
+        provider = next(iter(found.values())).load()(settings)
+        if not callable(getattr(provider, "respond", None)):
+            # 498: authentication.provider {!r} made a {}, which has no respond(style,
+            # challenge)
+            raise TypeError(_m(498, name, type(provider).__name__))
+        return provider
+
+
     class PurePythonInformixBridge(
         _BridgeSessionMixin,
         _BridgeReadMixin,
@@ -24074,18 +24109,17 @@ def register_lakeflow_source(spark):
             # (see read_changes) and the snapshot/query decode inside the SQLI client.
             self._null_byte = _null_byte_mode(options)
             _refuse_code_loading_options(options)
-            provider_path = options.get("authentication.provider.factory")
-            if provider_path and authentication != "pam":
-                # The factory answers PAM challenges only, which a password login never gets:
-                # it was imported and run anyway, with every option, secrets included.
-                logging.getLogger(__name__).warning(
-                    "Option 'authentication.provider.factory' is ignored: it is for "
-                    "authentication.mode pam"
-                )
-                provider_path = None
+            provider_name = options.get("authentication.provider")
+            if provider_name and authentication != "pam":
+                # A provider answers PAM challenges only, which a password login never gets:
+                # it is not looked up, and its code not imported.
+                # 499: Option 'authentication.provider' is ignored: it is for authentication.mode
+                # pam
+                logging.getLogger(__name__).warning(_m(499))
+                provider_name = None
             provider = (
-                _load_factory(provider_path)(options)
-                if provider_path
+                _pam_provider(provider_name, options, self.config)
+                if provider_name
                 else PasswordAuthenticationProvider(
                     self.config["password"], options.get("authentication.pam.echo.response")
                 )
@@ -27358,7 +27392,7 @@ def register_lakeflow_source(spark):
             if _INFORMIX_REGISTRATION_CONTEXT["scope"]:
                 # Captured again here when old, on the driver (see _driver_registration).
                 registration = _driver_registration()
-                if _generated_trigger_base is None:
+                if _GENERATED_TRIGGER_BASE is None:
                     # Registered by class from a package: an executor imports this module
                     # afresh and is handed only readers, so what the driver gathered goes with
                     # them. The merged file's globals go with its code.
@@ -29842,6 +29876,16 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/informix/informix_staging.py
     ########################################################
 
+    _SNAPSHOT_CLEANUP_LOCK: dict[str, threading.Lock] = {}
+
+
+    def _snapshot_cleanup_lock() -> threading.Lock:
+        lock = _SNAPSHOT_CLEANUP_LOCK.get("lock")
+        if lock is None:
+            lock = _SNAPSHOT_CLEANUP_LOCK.setdefault("lock", threading.Lock())
+        return lock
+
+
     class _StagingMixin:
         # Docstring: Snapshot staging: pages, manifests and their sweeps, and the start of an
         # incremental snapshot.
@@ -30313,11 +30357,16 @@ def register_lakeflow_source(spark):
 
             executor = self._snapshot_cleanup_executor_instance
             if executor is None:
-                executor = concurrent.futures.ThreadPoolExecutor(
-                    max_workers=_SNAPSHOT_CLEANUP_THREADS,
-                    thread_name_prefix="informix-page-cleanup",
-                )
-                self._snapshot_cleanup_executor_instance = executor
+                # Under a lock: a drain worker and the consumer schedule deletions on one
+                # connector, and the pool the loser of a race made went unclosed.
+                with _snapshot_cleanup_lock():
+                    executor = self._snapshot_cleanup_executor_instance
+                    if executor is None:
+                        executor = concurrent.futures.ThreadPoolExecutor(
+                            max_workers=_SNAPSHOT_CLEANUP_THREADS,
+                            thread_name_prefix="informix-page-cleanup",
+                        )
+                        self._snapshot_cleanup_executor_instance = executor
             return executor
 
         @staticmethod

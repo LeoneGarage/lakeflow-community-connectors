@@ -82,6 +82,7 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _split_identity,
 )
 from databricks.labs.community_connector.sources.informix.informix_registration import (
+    _GENERATED_TRIGGER_BASE,
     _INFORMIX_REGISTRATION_CONTEXT,
     _MAX_REGISTRATION_TABLE_CACHES,
     _STATE_VALIDATION_COORDINATOR,
@@ -89,7 +90,6 @@ from databricks.labs.community_connector.sources.informix.informix_registration 
     SharedStateAccessUnavailable,
     Table,
     _driver_registration,
-    _generated_trigger_base,
     _install_registration,
     _resnapshot_range,
 )
@@ -285,7 +285,7 @@ class _ReaderMixin:
         if _INFORMIX_REGISTRATION_CONTEXT["scope"]:
             # Captured again here when old, on the driver (see _driver_registration).
             registration = _driver_registration()
-            if _generated_trigger_base is None:
+            if _GENERATED_TRIGGER_BASE is None:
                 # Registered by class from a package: an executor imports this module
                 # afresh and is handed only readers, so what the driver gathered goes with
                 # them. The merged file's globals go with its code.

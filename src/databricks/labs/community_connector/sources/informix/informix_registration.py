@@ -1092,9 +1092,9 @@ def _informix_available_now_base(base: type, spark_session: Any | None = None) -
 try:
     # This name is local to register_lakeflow_source() after merging; globals()
     # cannot see it. In a normal package import it is intentionally undefined.
-    _generated_trigger_base = SupportsTriggerAvailableNow  # type: ignore[name-defined] # noqa: F821
+    _GENERATED_TRIGGER_BASE = SupportsTriggerAvailableNow  # type: ignore[name-defined] # noqa: F821
 except NameError:
-    _generated_trigger_base = None
+    _GENERATED_TRIGGER_BASE = None
 else:
     # A second registration in one process (a driver kept between updates) finds the
     # wrapper the first one installed; _informix_available_now_base wraps the base it wraps.
@@ -1102,7 +1102,7 @@ else:
     # make the imported PySpark base an uninitialized local throughout that
     # function. Replace the generated module global instead.
     globals()["SupportsTriggerAvailableNow"] = _informix_available_now_base(
-        _generated_trigger_base, locals().get("spark")
+        _GENERATED_TRIGGER_BASE, locals().get("spark")
     )
     # This block runs while the pipeline module executes on the driver, which is
     # the only place an ambient workspace identity is resolvable. Every process a

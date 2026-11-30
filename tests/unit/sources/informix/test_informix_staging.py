@@ -1077,6 +1077,37 @@ class StagingContractTests(LakeflowContractCase):
             connector._maybe_sweep_stale_snapshot_stages(table)
         executor.assert_not_called()
 
+    def test_concurrent_first_uses_share_one_cleanup_pool(self):
+        # A drain worker and the consumer schedule page deletions on one connector: two
+        # first uses at once each made a pool, and the pool that lost the race was never
+        # shut down.
+        connector = self.connector()
+        made = []
+        barrier = threading.Barrier(4)
+
+        class SlowPool:
+            def __init__(self, **_):
+                made.append(self)
+                time.sleep(0.05)  # holds the race window open
+
+            def shutdown(self, **_):
+                pass
+
+        def first_use(results):
+            barrier.wait()
+            results.append(connector._snapshot_cleanup_executor())
+
+        results = []
+        with mock.patch("concurrent.futures.ThreadPoolExecutor", SlowPool):
+            threads = [threading.Thread(target=first_use, args=(results,)) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(len(made), 1)
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all(pool is made[0] for pool in results))
+
     def test_snapshot_staging_location_can_be_configured_separately(self):
         with tempfile.TemporaryDirectory() as staging:
             connector = self.connector(

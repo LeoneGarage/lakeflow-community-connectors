@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import logging
 import sys
 import threading
@@ -28,7 +29,6 @@ from databricks.labs.community_connector.sources.informix.informix_host_sharing 
     _expect_zero,
     _field,
     _is_timeout_error,
-    _load_factory,
     _options_set,
     _refuse_code_loading_options,
     _transport_closed,
@@ -63,6 +63,55 @@ from databricks.labs.community_connector.sources.informix.sqli_codec import (
     reconnectable_error,
 )
 
+# The entry-point group an installed package registers a PAM response provider in, under
+# the name authentication.provider gives (see _pam_provider and the README).
+_PAM_PROVIDER_GROUP = "lakeflow_informix.pam_providers"
+_PAM_PROVIDER_OPTION_PREFIX = "authentication.provider.option."
+# What a provider is handed besides its own options, which may not replace these.
+_PAM_PROVIDER_SETTINGS = ("username", "password", "pam.echo.response")
+
+
+def _pam_provider(name: str, options: dict[str, str], config: dict[str, Any]) -> Any:
+    # Docstring: The PAM response provider an installed package registers as ``name``.
+    #
+    # A connection option can only pick a provider by name: the code comes from a package
+    # installed in the pipeline's environment, which declares it in its metadata under
+    # _PAM_PROVIDER_GROUP, and nothing else is imported. The provider's factory is handed
+    # what a PAM exchange needs and nothing more: the login's username and password, the
+    # echo-on response if set, and its own authentication.provider.option.<name> options
+    # (keyed by <name>, lowercased as every option name is), never the Lakebase password,
+    # workspace credentials, hash keys or other options.
+    registered = list(importlib.metadata.entry_points(group=_PAM_PROVIDER_GROUP))
+    # One package seen on two import paths registers the same target twice: one provider.
+    found = {entry.value: entry for entry in registered if entry.name == name}
+    if not found:
+        installed = ", ".join(sorted({entry.name for entry in registered})) or "none"
+        # 495: authentication.provider {!r} is not an installed PAM provider; installed
+        # providers: {}
+        raise InformixError(_m(495, name, installed))
+    if len(found) > 1:
+        # 496: authentication.provider {!r} is registered by more than one installed
+        # package: {}
+        raise InformixError(_m(496, name, ", ".join(sorted(found))))
+    settings = {"username": config["user"], "password": config["password"]}
+    echo = options.get("authentication.pam.echo.response")
+    if echo is not None:
+        settings["pam.echo.response"] = echo
+    for option, value in options.items():
+        if isinstance(option, str) and option.startswith(_PAM_PROVIDER_OPTION_PREFIX):
+            setting = option[len(_PAM_PROVIDER_OPTION_PREFIX) :]
+            if not setting or setting in _PAM_PROVIDER_SETTINGS:
+                # 497: Option {!r} is not accepted: a provider option needs a name of its
+                # own, not username, password or pam.echo.response
+                raise ValueError(_m(497, option))
+            settings[setting] = value
+    provider = next(iter(found.values())).load()(settings)
+    if not callable(getattr(provider, "respond", None)):
+        # 498: authentication.provider {!r} made a {}, which has no respond(style,
+        # challenge)
+        raise TypeError(_m(498, name, type(provider).__name__))
+    return provider
+
 
 class PurePythonInformixBridge(
     _BridgeSessionMixin,
@@ -86,18 +135,17 @@ class PurePythonInformixBridge(
         # (see read_changes) and the snapshot/query decode inside the SQLI client.
         self._null_byte = _null_byte_mode(options)
         _refuse_code_loading_options(options)
-        provider_path = options.get("authentication.provider.factory")
-        if provider_path and authentication != "pam":
-            # The factory answers PAM challenges only, which a password login never gets:
-            # it was imported and run anyway, with every option, secrets included.
-            logging.getLogger(__name__).warning(
-                "Option 'authentication.provider.factory' is ignored: it is for "
-                "authentication.mode pam"
-            )
-            provider_path = None
+        provider_name = options.get("authentication.provider")
+        if provider_name and authentication != "pam":
+            # A provider answers PAM challenges only, which a password login never gets:
+            # it is not looked up, and its code not imported.
+            # 499: Option 'authentication.provider' is ignored: it is for authentication.mode
+            # pam
+            logging.getLogger(__name__).warning(_m(499))
+            provider_name = None
         provider = (
-            _load_factory(provider_path)(options)
-            if provider_path
+            _pam_provider(provider_name, options, self.config)
+            if provider_name
             else PasswordAuthenticationProvider(
                 self.config["password"], options.get("authentication.pam.echo.response")
             )
