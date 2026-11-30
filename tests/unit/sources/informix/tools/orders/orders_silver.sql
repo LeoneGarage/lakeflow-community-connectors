@@ -48,3 +48,45 @@ CREATE OR REFRESH MATERIALIZED VIEW order_items
 AS SELECT inline(array_repeat(struct(* EXCEPT (copies, other_changes)), CAST(copies AS INT)))
 FROM order_items_counts
 WHERE copies > 0;
+
+-- order_items history (SCD type 2): for each distinct row, every number of copies it has
+-- had, and from when to when; __END_AT is NULL for the current version. A keyless table
+-- has no identity across an UPDATE, so one ends a version of the old values' row and
+-- starts one of the new values' row. The versions current now, each repeated once per
+-- copy, are order_items. __START_AT and __END_AT are source commit times, to the second;
+-- __START_LSN and __END_LSN order commits within one second. The windows partition by
+-- every source column, so a column added to the source must be added to them (that
+-- recomputes the view in full). REFRESH POLICY INCREMENTAL: under the default AUTO policy
+-- the cost model recomputed this view in full on every refresh of the orders test
+-- (CHANGESET_SIZE_THRESHOLD_EXCEEDED, at changesets down to 3% of the change log), where
+-- an incremental refresh recomputes only the distinct rows that had new changes, their
+-- windows being partitioned by them (WINDOW_FUNCTION).
+CREATE OR REFRESH MATERIALIZED VIEW order_items_history (
+  -- A delete with no matching insert means bronze is missing history.
+  CONSTRAINT no_orphan_deletes EXPECT (copies > 0) ON VIOLATION FAIL UPDATE
+)
+REFRESH POLICY INCREMENTAL
+AS WITH per_commit AS (
+  -- One net change per distinct row per transaction: changes within one transaction
+  -- that cancel out (a delete and re-insert of the same values) leave no version.
+  SELECT order_id, sku, qty, price, note, updated_at,
+         _informix_commit_lsn AS commit_lsn,
+         max(_informix_commit_time) AS committed_at,
+         sum(CASE WHEN _informix_op = 'd' THEN -1 ELSE 1 END) AS delta
+  FROM ${bronze_schema}.order_items_log
+  GROUP BY ALL
+  HAVING delta <> 0
+),
+running AS (
+  SELECT *,
+         sum(delta) OVER w AS copies,
+         lead(committed_at) OVER w AS ended_at,
+         lead(commit_lsn) OVER w AS ended_lsn
+  FROM per_commit
+  WINDOW w AS (PARTITION BY order_id, sku, qty, price, note, updated_at ORDER BY commit_lsn)
+)
+SELECT order_id, sku, qty, price, note, updated_at, copies,
+       committed_at AS __START_AT, ended_at AS __END_AT,
+       commit_lsn AS __START_LSN, ended_lsn AS __END_LSN
+FROM running
+WHERE copies <> 0;
