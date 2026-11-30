@@ -46,21 +46,21 @@ STREAM = f"{PIPELINE}:{BRONZE}"
 # or a connector column added to one belongs in the other. orders_compare_test_tool.py
 # compares both tables with the source, so a difference between them shows there.
 REBUILD = """
-SELECT inline(array_repeat(struct(* EXCEPT (copies, other_changes)), CAST(CASE
-    WHEN other_changes <> 0 THEN raise_error(concat(
+SELECT inline(array_repeat(struct(* EXCEPT (__copies, __other_changes)), CAST(CASE
+    WHEN __other_changes <> 0 THEN raise_error(concat(
       'order_items_delta: an operation other than r, c, u or d for order ',
       CAST(order_id AS STRING)))
-    WHEN copies < 0 THEN raise_error(concat(
+    WHEN __copies < 0 THEN raise_error(concat(
       'order_items_delta: more deletes than inserts for a row of order ',
       CAST(order_id AS STRING)))
-    ELSE copies END AS INT)))
+    ELSE __copies END AS INT)))
 FROM (
   SELECT
     * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id,
               _informix_commit_time),
     sum(CASE WHEN _informix_op IN ('r', 'c', 'u') THEN 1
-             WHEN _informix_op = 'd' THEN -1 ELSE 0 END) AS copies,
-    sum(CASE WHEN _informix_op IN ('r', 'c', 'u', 'd') THEN 0 ELSE 1 END) AS other_changes
+             WHEN _informix_op = 'd' THEN -1 ELSE 0 END) AS __copies,
+    sum(CASE WHEN _informix_op IN ('r', 'c', 'u', 'd') THEN 0 ELSE 1 END) AS __other_changes
   FROM {bronze}
   WHERE {where}
   GROUP BY ALL)
