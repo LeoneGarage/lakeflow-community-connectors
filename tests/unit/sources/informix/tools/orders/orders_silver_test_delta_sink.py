@@ -40,11 +40,12 @@ MARKER = "informix.orders_test.stream"
 PIPELINE = spark.conf.get("spark.pipelines.pipelineId", None) or spark.conf.get("pipelines.id", "")
 STREAM = f"{PIPELINE}:{BRONZE}"
 
-# The counts per distinct row of orders_silver.sql, each row repeated once per copy: every
-# source column, every column the connector adds left out (see the view). A count that
-# fails one of the view's expectations fails the batch. Keep the two in step: an operation
-# or a connector column added to one belongs in the other. orders_compare_test_tool.py
-# compares both tables with the source, so a difference between them shows there.
+# The counts per distinct row of orders_silver.sql's order_items_count_history as they are
+# now, each row repeated once per copy: every source column, every column the connector
+# adds left out (see the view). A count that fails one of the view's expectations fails
+# the batch. Keep the two in step: an operation or a connector column added to one belongs
+# in the other. orders_compare_test_tool.py compares both tables with the source, so a
+# difference between them shows there.
 REBUILD = """
 SELECT inline(array_repeat(struct(* EXCEPT (__copies, __other_changes)), CAST(CASE
     WHEN __other_changes <> 0 THEN raise_error(concat(

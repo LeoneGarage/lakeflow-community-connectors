@@ -165,8 +165,8 @@ def main() -> int:
         "silver orders, count / highest id:",
         query(f"SELECT count(*), max(id) FROM {args.silver}.orders"),
     )
-    # order_items_counts is private to the silver pipeline, so its counts are taken
-    # again here from the bronze change log it reads.
+    # order_items_count_history is private to the silver pipeline, so the current counts
+    # are taken again here from the bronze change log it reads.
     print(
         "counts per distinct row, groups / copies / fewest copies / unknown changes:",
         query(
