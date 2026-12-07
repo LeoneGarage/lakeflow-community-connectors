@@ -76,6 +76,21 @@ def _frame(kind, header=b"", payload=b""):
     return struct.pack(">IIII", header_size, len(payload), 0, kind) + header + payload
 
 
+class _FakeClock:
+    # Docstring: time.monotonic and time.sleep for a test: a sleep moves the clock on.
+
+    def __init__(self) -> None:
+        self.now = 100.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
 class FrameTests(unittest.TestCase):
     def test_cdc_routines_are_cross_database_qualified(self):
         self.assertEqual(cdc_routine("cdc_opensess"), "syscdcv1:informix.cdc_opensess")
@@ -1493,9 +1508,10 @@ class SqliPacketTests(unittest.TestCase):
         wrapped.close.assert_called_once_with()
         raw.close.assert_not_called()
 
-    def test_a_failed_ca_file_read_is_retried_before_the_socket_opens(self):
-        # ssl.ca.file on a Volume is read through its FUSE mount, which refuses a read now
-        # and then. The read is tried three times before the connection fails, and before
+    def test_a_failed_ca_file_read_is_retried_for_30_seconds_before_the_socket_opens(self):
+        # ssl.ca.file on a Volume is read through its FUSE mount, which refuses reads now and
+        # then, at times for over 15 s (EPERM, ENOTCONN on serverless). The read is tried
+        # again, waits growing by half a second to 2 s, until 30 s after the first, before
         # any socket is opened; a CA file whose contents don't load fails at once.
         module = "databricks.labs.community_connector.sources.informix.sqli"
         refused = PermissionError(1, "Operation not permitted")
@@ -1506,44 +1522,54 @@ class SqliPacketTests(unittest.TestCase):
         )
 
         def connect(created):
+            clock = _FakeClock()
             with (
-                patch(f"{module}._CA_FILE_RETRY_SECONDS", 0),
+                patch(f"{module}.time.monotonic", side_effect=clock.monotonic),
+                patch(f"{module}.time.sleep", side_effect=clock.sleep),
                 patch("ssl.create_default_context", side_effect=created) as create_context,
                 patch("socket.create_connection", return_value=Mock()) as open_socket,
             ):
                 try:
                     client._connect_once("host", 9088, "server", float("inf"))
                 except Exception as error:  # noqa: BLE001 - returned for the assertions
-                    return error, create_context, open_socket
+                    return error, create_context, open_socket, clock.sleeps
             raise AssertionError("connect unexpectedly succeeded")
 
-        error, create_context, open_socket = connect([refused, refused, context])
+        # A mount that refuses reads for 20 s: the read after it, 21 s in, succeeds.
+        error, create_context, open_socket, sleeps = connect([refused] * 12 + [context])
         self.assertRegex(str(error), "stop after the TLS wrap")
-        self.assertEqual(create_context.call_count, 3)
+        self.assertEqual(create_context.call_count, 13)
         create_context.assert_called_with(cafile="/v/ca.pem")
+        self.assertEqual(sleeps[:4], [0.5, 1.0, 1.5, 2.0])
+        self.assertEqual(sum(sleeps), 21.0)
         open_socket.assert_called_once()
-        error, create_context, open_socket = connect([refused] * 3)
-        # A read that keeps failing is a transport loss, so the reconnect loops and the
-        # partitioned reader lookup try again: a mount dropped for longer (ENOTCONN on
-        # serverless) failed an update at once.
-        self.assertIsInstance(error, _sqli.SqliTransportError)
+        error, create_context, open_socket, sleeps = connect(refused)
+        # A read still failing 30 s on fails as configuration, which no reconnect loop or
+        # partitioned reader lookup retries: as a transport loss, each of their reconnects
+        # waited the 30 s out again.
+        self.assertIsInstance(error, _sqli.SqliInvalidCaFile)
+        self.assertRegex(str(error), r"could not be read for 30 s: PermissionError")
         self.assertIs(error.__cause__, refused)
-        self.assertTrue(_sqli.reconnectable_error(error))
-        self.assertEqual(create_context.call_count, 3)
+        self.assertFalse(_sqli.reconnectable_error(error))
+        self.assertEqual(sum(sleeps), 30.0)
+        self.assertEqual(max(sleeps), 2.0)
+        self.assertEqual(create_context.call_count, 18)
         open_socket.assert_not_called()
         bad = ssl.SSLError("no certificate or crl found")
-        error, create_context, open_socket = connect([bad, context])
+        error, create_context, open_socket, sleeps = connect([bad, context])
         # Not as itself: an SSLError is a handshake cut short to the reconnect loops, which
         # retried a file that fails the same way for half a minute each.
         self.assertIsInstance(error, _sqli.SqliInvalidCaFile)
         self.assertIs(error.__cause__, bad)
         self.assertFalse(_sqli.reconnectable_error(error))
         self.assertEqual(create_context.call_count, 1)
+        self.assertEqual(sleeps, [])
         open_socket.assert_not_called()
 
     def test_a_ca_file_path_that_names_no_file_fails_at_once(self):
         # Wrapped as a transport loss, a typo or a directory was retried by every reconnect
-        # loop for half a minute. A file missing off a Volume may be a dropped mount.
+        # loop for half a minute. A file missing off a Volume may be a dropped mount, so it
+        # is retried for the 30 s window, and then fails as configuration.
         module = "databricks.labs.community_connector.sources.informix.sqli"
         for path, error, retried in (
             ("/etc/ssl/ca.pem", FileNotFoundError(2, "No such file or directory"), False),
@@ -1555,36 +1581,71 @@ class SqliPacketTests(unittest.TestCase):
                 client = InformixSqliClient(
                     "host", 9088, "db", "user", "secret", server_name="server", ca_file=path
                 )
+                clock = _FakeClock()
                 with (
-                    patch(f"{module}._CA_FILE_RETRY_SECONDS", 0),
+                    patch(f"{module}.time.monotonic", side_effect=clock.monotonic),
+                    patch(f"{module}.time.sleep", side_effect=clock.sleep),
                     patch("ssl.create_default_context", side_effect=error) as create_context,
                     patch("socket.create_connection") as open_socket,
-                    self.assertRaises(_sqli.SqliTransportError if retried else OSError) as raised,
+                    self.assertRaises(_sqli.SqliInvalidCaFile if retried else OSError) as raised,
                 ):
                     client._connect_once("host", 9088, "server", float("inf"))
-                self.assertEqual(create_context.call_count, 3 if retried else 1)
-                self.assertEqual(_sqli.reconnectable_error(raised.exception), retried)
-                if not retried:
+                self.assertEqual(create_context.call_count, 18 if retried else 1)
+                self.assertEqual(sum(clock.sleeps), 30.0 if retried else 0)
+                self.assertFalse(_sqli.reconnectable_error(raised.exception))
+                if retried:
+                    self.assertIs(raised.exception.__cause__, error)
+                else:
                     self.assertIs(raised.exception, error)
                 open_socket.assert_not_called()
 
-    def test_ca_file_retries_stop_at_the_login_deadline(self):
-        # The waits ran past authentication.login.timeout: a 0.2 s login slept 1.5 s.
+    def test_the_login_deadline_starts_after_the_ca_file_is_read(self):
+        # The CA file is read once per connect, before the login: a read that succeeds 21 s
+        # in still leaves the whole authentication.login.timeout, and the connection
+        # attempt is handed that one context. Before, the waits came out of the login
+        # deadline, and a login timeout shorter than the wait failed a read that would have
+        # succeeded.
         module = "databricks.labs.community_connector.sources.informix.sqli"
+        refused = PermissionError(1, "Operation not permitted")
+        context = Mock()
+        client = InformixSqliClient(
+            "host",
+            9088,
+            "db",
+            "user",
+            "secret",
+            server_name="server",
+            ca_file="/v/ca.pem",
+            login_timeout=5.0,
+        )
+        clock = _FakeClock()
+        with (
+            patch(f"{module}.time.monotonic", side_effect=clock.monotonic),
+            patch(f"{module}.time.sleep", side_effect=clock.sleep),
+            patch(
+                "ssl.create_default_context", side_effect=[refused] * 12 + [context]
+            ) as create_context,
+            patch.object(client, "_connect_once", return_value=None) as connect_once,
+        ):
+            client.connect()
+        self.assertEqual(create_context.call_count, 13)
+        self.assertEqual(clock.now, 121.0)
+        connect_once.assert_called_once()
+        self.assertEqual(connect_once.call_args.args[:4], ("host", 9088, "server", 126.0))
+        self.assertIs(connect_once.call_args.kwargs["context"], context)
+        # A CA file that fails leaves the client poisoned, as a failed login does, with no
+        # connection attempted.
         client = InformixSqliClient(
             "host", 9088, "db", "user", "secret", server_name="server", ca_file="/v/ca.pem"
         )
-        refused = PermissionError(1, "Operation not permitted")
         with (
-            patch(f"{module}.time.monotonic", return_value=100.0),
-            patch(f"{module}.time.sleep") as sleep,
-            patch("ssl.create_default_context", side_effect=refused) as create_context,
-            self.assertRaises(_sqli.SqliTransportError) as raised,
+            patch("ssl.create_default_context", side_effect=ssl.SSLError("no certificate")),
+            patch.object(client, "_connect_once") as connect_once,
+            self.assertRaises(_sqli.SqliInvalidCaFile),
         ):
-            client._connect_once("host", 9088, "server", 100.2)
-        sleep.assert_not_called()
-        self.assertEqual(create_context.call_count, 1)
-        self.assertIs(raised.exception.__cause__, refused)
+            client.connect()
+        connect_once.assert_not_called()
+        self.assertEqual(client.state, ConnectionState.POISONED)
 
     def test_plaintext_connection_does_not_create_or_wrap_tls_context(self):
         raw = Mock()

@@ -9607,7 +9607,8 @@ def register_lakeflow_source(spark):
 
 
     class SqliInvalidCaFile(SqliProtocolError):
-        # Docstring: ssl.ca.file read, but holds no certificate that loads: no retry helps.
+        # Docstring: ssl.ca.file holds no certificate that loads, or could not be read for
+        # the whole of _CA_FILE_RETRY_WINDOW_SECONDS: no reconnect retries it.
         pass
 
 
@@ -10179,7 +10180,8 @@ def register_lakeflow_source(spark):
 
     # What no retry helps: a certificate that failed verification, a login refused (bad
     # credentials, a login deadline, a redirect not allowed), a type the client can't decode,
-    # an ssl.ca.file path that names no file (see _ca_file_misnamed).
+    # an ssl.ca.file path that names no file (see _ca_file_misnamed), or one that holds no
+    # certificate or stayed unreadable for its whole retry window (SqliInvalidCaFile).
     # Errors in the statement itself, which a new session reads the same way: a syntax error
     # (a snapshot.filter's), a table or column not there, a privilege missing, a refused
     # newline, a value that does not convert or overflows. Retried as a lost connection, each
@@ -10726,9 +10728,13 @@ def register_lakeflow_source(spark):
         raise SqliDescriptorNotImplemented(f"ordinary Informix result type {kind} is unsupported")
 
 
-    # How long a TLS connection waits before its first and second retry of reading
-    # ssl.ca.file (twice this, the second time).
+    # How long a TLS connection goes on retrying a failed read of ssl.ca.file, from the
+    # first read: a Volume's FUSE mount refused reads for over 15 s on serverless (ENOTCONN,
+    # EPERM), outlasting what the reconnect loops tried. The waits between reads grow by
+    # _CA_FILE_RETRY_SECONDS each, to at most _CA_FILE_RETRY_MAX_SECONDS.
+    _CA_FILE_RETRY_WINDOW_SECONDS = 30.0
     _CA_FILE_RETRY_SECONDS = 0.5
+    _CA_FILE_RETRY_MAX_SECONDS = 2.0
     # The FUSE mounts an ssl.ca.file can be read through, where a dropped mount can hide a file.
     _FUSE_PATH_PREFIXES = ("/Volumes/", "/Workspace/", "/dbfs/")
 
@@ -23069,6 +23075,16 @@ def register_lakeflow_source(spark):
                     "defaults to en_US.utf8; locale discovery, GSS and private-server "
                     "authentication are unsupported"
                 )
+            # The TLS context first, once for every address and redirect: reading ssl.ca.file
+            # can wait out a refusing mount (_ca_file_context), and the login deadline starts
+            # after it, so a file read late still leaves the whole authentication.login.timeout.
+            context = self.ssl_context
+            if self.tls and context is None:
+                try:
+                    context = self._ca_file_context()
+                except Exception:
+                    self._poison()
+                    raise
             deadline = time.monotonic() + self.login_timeout
             host, port, server = self.hostname, self.port, self.server_name
             visited: set[tuple[str, str, int]] = set()
@@ -23090,7 +23106,9 @@ def register_lakeflow_source(spark):
                         failures: list[OSError | SqliTransportError] = []
                         for address in addresses:
                             try:
-                                self._connect_once(host, port, server, deadline, address)
+                                self._connect_once(
+                                    host, port, server, deadline, address, context=context
+                                )
                                 break
                             except SqliRedirect:
                                 raise
@@ -23114,7 +23132,7 @@ def register_lakeflow_source(spark):
                                     )
                             raise selected
                     else:
-                        self._connect_once(host, port, server, deadline, None)
+                        self._connect_once(host, port, server, deadline, None, context=context)
                     # Where this session ended up, apart from where the client was told to
                     # connect: a reconnect starts from the configured endpoint again, so a
                     # redirect's target is validated each time and a connection manager can
@@ -23148,10 +23166,12 @@ def register_lakeflow_source(spark):
             server: str,
             deadline: float,
             validated_address: str | None = None,
+            context: ssl.SSLContext | None = None,
         ) -> None:
-            context = self.ssl_context
+            if context is None:
+                context = self.ssl_context
             if self.tls and context is None:
-                context = self._ca_file_context(deadline)
+                context = self._ca_file_context()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise SqliUnsupportedAuthentication("Informix login deadline exceeded")
@@ -23362,12 +23382,15 @@ def register_lakeflow_source(spark):
                 raise SqliProtocolError("SQLI database session is not open")
             return self._input, self._output
 
-        def _ca_file_context(self, deadline: float) -> ssl.SSLContext:
+        def _ca_file_context(self) -> ssl.SSLContext:
             # Docstring: The TLS context, ssl.ca.file loaded. The file can sit on a Volume, read
-            # through its FUSE mount, which refuses a read now and then: a failed read is tried
-            # twice more, before the socket is opened, if the login deadline leaves the time.
+            # through its FUSE mount, which refuses reads now and then, at times for over 15 s
+            # (ENOTCONN, EPERM on serverless): a failed read is tried again, after waits growing
+            # by half a second up to 2 s, until _CA_FILE_RETRY_WINDOW_SECONDS (30 s) after the
+            # first. This comes before the socket is opened and the login deadline starts.
             # Contents that don't load (ssl.SSLError), or a path that names no file, fail at once.
 
+            started = time.monotonic()
             attempt = 0
             while True:
                 try:
@@ -23379,14 +23402,18 @@ def register_lakeflow_source(spark):
                 except OSError as error:
                     if _ca_file_misnamed(error, self.ca_file):
                         raise
+                    left = started + _CA_FILE_RETRY_WINDOW_SECONDS - time.monotonic()
+                    if left <= 0:
+                        # A configuration error, which no reconnect loop retries: as a transport
+                        # loss, each loop's every reconnect waited the window out again, so a
+                        # file that can't be read failed after minutes, not the window's 30 s.
+                        # The OSError stays the cause.
+                        raise SqliInvalidCaFile(
+                            f"ssl.ca.file could not be read for "
+                            f"{_CA_FILE_RETRY_WINDOW_SECONDS:g} s: {error!r}"
+                        ) from error
                     attempt += 1
-                    delay = _CA_FILE_RETRY_SECONDS * attempt
-                    if attempt == 3 or time.monotonic() + delay >= deadline:
-                        # A transport loss, so a reconnect tries again: a mount dropped for
-                        # longer (ENOTCONN, seen on serverless) failed the stream reader's
-                        # lookup at once. The OSError stays the cause.
-                        raise SqliTransportError(f"ssl.ca.file could not be read: {error!r}") from error
-                    time.sleep(delay)
+                    time.sleep(min(_CA_FILE_RETRY_SECONDS * attempt, _CA_FILE_RETRY_MAX_SECONDS, left))
 
         def set_socket_timeout(self, timeout: float) -> None:
             # Docstring: Update the timeout used by the live SQLI socket.
@@ -28094,9 +28121,10 @@ def register_lakeflow_source(spark):
                     # reader for the whole update, and a file snapshot part-way through a serve
                     # then failed with 423, which asks for stream.partitioned=true. Retried as a
                     # snapshot read is; a source that stays down fails the flow, as its reads
-                    # would. Any OSError, a file's too (ssl.ca.file on a dropped mount gave
-                    # ENOTCONN, which failed the update at once), but not a certificate, a login
-                    # or a type no retry helps.
+                    # would. Any OSError, a file's too, but not a certificate, a login or a type
+                    # no retry helps. ssl.ca.file on a refusing mount (ENOTCONN, EPERM) is waited
+                    # out by the connect itself, for 30 s, and then fails as configuration
+                    # (SqliInvalidCaFile), so it isn't waited out again on every retry here.
                     # Nor a missing database or privilege (statement_sql_error), which slept
                     # through every retry before the table's registration failed.
                     if (

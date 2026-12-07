@@ -987,9 +987,10 @@ class _ReaderMixin:
                 # reader for the whole update, and a file snapshot part-way through a serve
                 # then failed with 423, which asks for stream.partitioned=true. Retried as a
                 # snapshot read is; a source that stays down fails the flow, as its reads
-                # would. Any OSError, a file's too (ssl.ca.file on a dropped mount gave
-                # ENOTCONN, which failed the update at once), but not a certificate, a login
-                # or a type no retry helps.
+                # would. Any OSError, a file's too, but not a certificate, a login or a type
+                # no retry helps. ssl.ca.file on a refusing mount (ENOTCONN, EPERM) is waited
+                # out by the connect itself, for 30 s, and then fails as configuration
+                # (SqliInvalidCaFile), so it isn't waited out again on every retry here.
                 # Nor a missing database or privilege (statement_sql_error), which slept
                 # through every retry before the table's registration failed.
                 if (

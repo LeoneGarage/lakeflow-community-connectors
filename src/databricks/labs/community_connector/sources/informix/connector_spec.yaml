@@ -139,7 +139,9 @@ connection:
       description: >
         Path to a PEM CA bundle available on the serverless worker. Python loads
         it into a verified TLS context and still enforces hostname verification.
-        If absent, the platform system CA store is used.
+        If absent, the platform system CA store is used. A failed read (a
+        Volume's mount refusing it) is retried for up to 30 seconds, before the
+        login timeout starts.
 
     - name: authentication.mode
       type: string
@@ -188,6 +190,7 @@ connection:
       description: >
         Overall login deadline in seconds, shared by initial connection,
         authentication, and every redirect/reconnect attempt. Default `30`.
+        It starts after `ssl.ca.file` has been read.
 
     - name: max.concurrent.connections
       type: string

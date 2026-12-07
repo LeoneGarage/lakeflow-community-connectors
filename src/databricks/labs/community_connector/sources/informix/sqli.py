@@ -21,7 +21,9 @@ from typing import BinaryIO, Callable
 
 from databricks.labs.community_connector.sources.informix.cdc_protocol import apply_null_byte
 from databricks.labs.community_connector.sources.informix.sqli_codec import (
+    _CA_FILE_RETRY_MAX_SECONDS,
     _CA_FILE_RETRY_SECONDS,
+    _CA_FILE_RETRY_WINDOW_SECONDS,
     _NON_ROW_STATEMENTS,
     LO_READ,
     LO_READ_WITH_SEEK,
@@ -145,6 +147,16 @@ class InformixSqliClient:
                 "defaults to en_US.utf8; locale discovery, GSS and private-server "
                 "authentication are unsupported"
             )
+        # The TLS context first, once for every address and redirect: reading ssl.ca.file
+        # can wait out a refusing mount (_ca_file_context), and the login deadline starts
+        # after it, so a file read late still leaves the whole authentication.login.timeout.
+        context = self.ssl_context
+        if self.tls and context is None:
+            try:
+                context = self._ca_file_context()
+            except Exception:
+                self._poison()
+                raise
         deadline = time.monotonic() + self.login_timeout
         host, port, server = self.hostname, self.port, self.server_name
         visited: set[tuple[str, str, int]] = set()
@@ -166,7 +178,9 @@ class InformixSqliClient:
                     failures: list[OSError | SqliTransportError] = []
                     for address in addresses:
                         try:
-                            self._connect_once(host, port, server, deadline, address)
+                            self._connect_once(
+                                host, port, server, deadline, address, context=context
+                            )
                             break
                         except SqliRedirect:
                             raise
@@ -190,7 +204,7 @@ class InformixSqliClient:
                                 )
                         raise selected
                 else:
-                    self._connect_once(host, port, server, deadline, None)
+                    self._connect_once(host, port, server, deadline, None, context=context)
                 # Where this session ended up, apart from where the client was told to
                 # connect: a reconnect starts from the configured endpoint again, so a
                 # redirect's target is validated each time and a connection manager can
@@ -224,10 +238,12 @@ class InformixSqliClient:
         server: str,
         deadline: float,
         validated_address: str | None = None,
+        context: ssl.SSLContext | None = None,
     ) -> None:
-        context = self.ssl_context
+        if context is None:
+            context = self.ssl_context
         if self.tls and context is None:
-            context = self._ca_file_context(deadline)
+            context = self._ca_file_context()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise SqliUnsupportedAuthentication("Informix login deadline exceeded")
@@ -438,12 +454,15 @@ class InformixSqliClient:
             raise SqliProtocolError("SQLI database session is not open")
         return self._input, self._output
 
-    def _ca_file_context(self, deadline: float) -> ssl.SSLContext:
+    def _ca_file_context(self) -> ssl.SSLContext:
         # Docstring: The TLS context, ssl.ca.file loaded. The file can sit on a Volume, read
-        # through its FUSE mount, which refuses a read now and then: a failed read is tried
-        # twice more, before the socket is opened, if the login deadline leaves the time.
+        # through its FUSE mount, which refuses reads now and then, at times for over 15 s
+        # (ENOTCONN, EPERM on serverless): a failed read is tried again, after waits growing
+        # by half a second up to 2 s, until _CA_FILE_RETRY_WINDOW_SECONDS (30 s) after the
+        # first. This comes before the socket is opened and the login deadline starts.
         # Contents that don't load (ssl.SSLError), or a path that names no file, fail at once.
 
+        started = time.monotonic()
         attempt = 0
         while True:
             try:
@@ -455,14 +474,18 @@ class InformixSqliClient:
             except OSError as error:
                 if _ca_file_misnamed(error, self.ca_file):
                     raise
+                left = started + _CA_FILE_RETRY_WINDOW_SECONDS - time.monotonic()
+                if left <= 0:
+                    # A configuration error, which no reconnect loop retries: as a transport
+                    # loss, each loop's every reconnect waited the window out again, so a
+                    # file that can't be read failed after minutes, not the window's 30 s.
+                    # The OSError stays the cause.
+                    raise SqliInvalidCaFile(
+                        f"ssl.ca.file could not be read for "
+                        f"{_CA_FILE_RETRY_WINDOW_SECONDS:g} s: {error!r}"
+                    ) from error
                 attempt += 1
-                delay = _CA_FILE_RETRY_SECONDS * attempt
-                if attempt == 3 or time.monotonic() + delay >= deadline:
-                    # A transport loss, so a reconnect tries again: a mount dropped for
-                    # longer (ENOTCONN, seen on serverless) failed the stream reader's
-                    # lookup at once. The OSError stays the cause.
-                    raise SqliTransportError(f"ssl.ca.file could not be read: {error!r}") from error
-                time.sleep(delay)
+                time.sleep(min(_CA_FILE_RETRY_SECONDS * attempt, _CA_FILE_RETRY_MAX_SECONDS, left))
 
     def set_socket_timeout(self, timeout: float) -> None:
         # Docstring: Update the timeout used by the live SQLI socket.

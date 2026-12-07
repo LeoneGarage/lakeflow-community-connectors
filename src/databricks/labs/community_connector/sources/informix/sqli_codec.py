@@ -185,7 +185,8 @@ class SqliRedirect(SqliUnsupportedAuthentication):
 
 
 class SqliInvalidCaFile(SqliProtocolError):
-    # Docstring: ssl.ca.file read, but holds no certificate that loads: no retry helps.
+    # Docstring: ssl.ca.file holds no certificate that loads, or could not be read for
+    # the whole of _CA_FILE_RETRY_WINDOW_SECONDS: no reconnect retries it.
     pass
 
 
@@ -757,7 +758,8 @@ _UNREACHABLE_ERRNOS = frozenset({errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EN
 
 # What no retry helps: a certificate that failed verification, a login refused (bad
 # credentials, a login deadline, a redirect not allowed), a type the client can't decode,
-# an ssl.ca.file path that names no file (see _ca_file_misnamed).
+# an ssl.ca.file path that names no file (see _ca_file_misnamed), or one that holds no
+# certificate or stayed unreadable for its whole retry window (SqliInvalidCaFile).
 # Errors in the statement itself, which a new session reads the same way: a syntax error
 # (a snapshot.filter's), a table or column not there, a privilege missing, a refused
 # newline, a value that does not convert or overflows. Retried as a lost connection, each
@@ -1304,9 +1306,13 @@ def _fixed_result_size(column: ResultColumn) -> int:
     raise SqliDescriptorNotImplemented(f"ordinary Informix result type {kind} is unsupported")
 
 
-# How long a TLS connection waits before its first and second retry of reading
-# ssl.ca.file (twice this, the second time).
+# How long a TLS connection goes on retrying a failed read of ssl.ca.file, from the
+# first read: a Volume's FUSE mount refused reads for over 15 s on serverless (ENOTCONN,
+# EPERM), outlasting what the reconnect loops tried. The waits between reads grow by
+# _CA_FILE_RETRY_SECONDS each, to at most _CA_FILE_RETRY_MAX_SECONDS.
+_CA_FILE_RETRY_WINDOW_SECONDS = 30.0
 _CA_FILE_RETRY_SECONDS = 0.5
+_CA_FILE_RETRY_MAX_SECONDS = 2.0
 # The FUSE mounts an ssl.ca.file can be read through, where a dropped mount can hide a file.
 _FUSE_PATH_PREFIXES = ("/Volumes/", "/Workspace/", "/dbfs/")
 
