@@ -12,7 +12,11 @@ For each table silver reads (its SQL file names them, and the keys it folds them
   truncate is skipped. A new flow, with a new checkpoint, for each refresh: an existing
   stream fails on a refresh that drops a column or changes a type, where a new one reads
   only the new schema. Between refreshes an added column or a widened type flows through
-  (pipelines.enableTypeWidening and allowSourceColumnTypeChange on this pipeline).
+  (pipelines.enableTypeWidening and allowSourceColumnTypeChange on this pipeline). Each
+  row it writes carries _changes_epoch (changes_sql.EPOCH_COLUMN): 0 before any refresh,
+  then the refresh's commit time in microseconds. Silver sequences by the epoch, then the
+  LSN (changes_sql.sequence_sql), so a refresh's rows come after every earlier epoch's,
+  even when the source's LSNs went back (a point-in-time restore, another instance).
 - For a refresh not yet corrected (after changes.correct_refreshes_after, and whose
   corrections flow hasn't completed), a run-once flow that appends the corrections
   (changes_sql.corrections_sql), from the bronze version before the first refresh not yet
@@ -61,6 +65,7 @@ from dataclasses import dataclass
 
 import changes_sql
 from pyspark import pipelines as dp
+from pyspark.sql import functions
 
 # spark is the pipeline's session, which SDP provides to a pipeline source file.
 _conf = spark.conf.get  # noqa: F821
@@ -204,7 +209,9 @@ def _define(changes: str, keys, bronze: Bronze, plan, types: dict[str, str]) -> 
             .option("startingVersion", plan.start_version)
             .table(bronze.table)
         )
-        return _cast(stream, types)
+        return _cast(stream, types).withColumn(
+            changes_sql.EPOCH_COLUMN, functions.lit(plan.epoch).cast("bigint")
+        )
 
     if plan.action != "correct":
         return
@@ -226,6 +233,7 @@ def _define(changes: str, keys, bronze: Bronze, plan, types: dict[str, str]) -> 
         keys,
         f"timestamp_micros({plan.latest.micros})",
         changes,
+        plan.epoch,
     )
 
     @dp.append_flow(target=target, name=f"{changes}_corrections_{plan.tag}", once=True)

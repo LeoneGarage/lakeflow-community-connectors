@@ -9,7 +9,11 @@
 -- configuration (informix_silver_pipeline.json). Silver reads each table's change log
 -- there as <table>_changes, which the changes pipeline (informix_changes.py) keeps across
 -- bronze full refreshes: one row per snapshot row (r) and per change (c, u, d), with each
--- refresh's corrections.
+-- refresh's corrections, each row with the bronze epoch it came from (_changes_epoch).
+-- AUTO CDC sequences by that epoch, then the LSN, so a refresh's rows come after every
+-- earlier epoch's even when Informix's LSNs went back (a point-in-time restore). This SQL
+-- names _changes_epoch: a changes update must have added it before silver's next update,
+-- as the Informix bronze job's order does.
 --
 -- A keyed table: a streaming table with an explicit schema, key columns NOT NULL and an
 -- informational PRIMARY KEY, kept by AUTO CDC from the change log. A row both in the
@@ -35,8 +39,8 @@ CREATE FLOW archivefulfillment_cdc AS AUTO CDC INTO archivefulfillment
 FROM STREAM(${bronze_schema}.archivefulfillment_changes)
 KEYS (pk_archivefulfillment)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw060: key (user_id), the primary key
@@ -52,8 +56,8 @@ CREATE FLOW tw060_cdc AS AUTO CDC INTO tw060
 FROM STREAM(${bronze_schema}.tw060_changes)
 KEYS (user_id)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw060_ovhc: key (user_id), the primary key
@@ -67,8 +71,8 @@ CREATE FLOW tw060_ovhc_cdc AS AUTO CDC INTO tw060_ovhc
 FROM STREAM(${bronze_schema}.tw060_ovhc_changes)
 KEYS (user_id)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw070: key (prefix), the primary key
@@ -82,8 +86,8 @@ CREATE FLOW tw070_cdc AS AUTO CDC INTO tw070
 FROM STREAM(${bronze_schema}.tw070_changes)
 KEYS (prefix)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw070d: key (prefix, code), the primary key
@@ -98,8 +102,8 @@ CREATE FLOW tw070d_cdc AS AUTO CDC INTO tw070d
 FROM STREAM(${bronze_schema}.tw070d_changes)
 KEYS (prefix, code)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw101: key (fund_id, product), the primary key
@@ -114,8 +118,8 @@ CREATE FLOW tw101_cdc AS AUTO CDC INTO tw101
 FROM STREAM(${bronze_schema}.tw101_changes)
 KEYS (fund_id, product)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw101_ovhc: key (fund_id, product), the primary key
@@ -129,8 +133,8 @@ CREATE FLOW tw101_ovhc_cdc AS AUTO CDC INTO tw101_ovhc
 FROM STREAM(${bronze_schema}.tw101_ovhc_changes)
 KEYS (fund_id, product)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw109: key (scale), the primary key
@@ -144,8 +148,8 @@ CREATE FLOW tw109_cdc AS AUTO CDC INTO tw109
 FROM STREAM(${bronze_schema}.tw109_changes)
 KEYS (scale)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw109_ovhc: key (scale), the primary key
@@ -159,8 +163,8 @@ CREATE FLOW tw109_ovhc_cdc AS AUTO CDC INTO tw109_ovhc
 FROM STREAM(${bronze_schema}.tw109_ovhc_changes)
 KEYS (scale)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw110: key (pk_tw110), the primary key
@@ -184,8 +188,8 @@ CREATE FLOW tw110_cdc AS AUTO CDC INTO tw110
 FROM STREAM(${bronze_schema}.tw110_changes)
 KEYS (pk_tw110)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw110_ovhc: key (plan_code), the primary key
@@ -199,8 +203,8 @@ CREATE FLOW tw110_ovhc_cdc AS AUTO CDC INTO tw110_ovhc
 FROM STREAM(${bronze_schema}.tw110_ovhc_changes)
 KEYS (plan_code)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw111: key (pk_tw111), the primary key
@@ -220,8 +224,8 @@ CREATE FLOW tw111_cdc AS AUTO CDC INTO tw111
 FROM STREAM(${bronze_schema}.tw111_changes)
 KEYS (pk_tw111)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw111d: key (pk_tw111d), the primary key
@@ -242,8 +246,8 @@ CREATE FLOW tw111d_cdc AS AUTO CDC INTO tw111d
 FROM STREAM(${bronze_schema}.tw111d_changes)
 KEYS (pk_tw111d)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw142_forcedmerge: key (hpolicy, dte_effective), the primary key
@@ -258,8 +262,8 @@ CREATE FLOW tw142_forcedmerge_cdc AS AUTO CDC INTO tw142_forcedmerge
 FROM STREAM(${bronze_schema}.tw142_forcedmerge_changes)
 KEYS (hpolicy, dte_effective)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw201: key (client), the primary key
@@ -274,8 +278,8 @@ CREATE FLOW tw201_cdc AS AUTO CDC INTO tw201
 FROM STREAM(${bronze_schema}.tw201_changes)
 KEYS (client)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw202: key (customer), the primary key
@@ -295,8 +299,8 @@ CREATE FLOW tw202_cdc AS AUTO CDC INTO tw202
 FROM STREAM(${bronze_schema}.tw202_changes)
 KEYS (customer)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw202d: key (client, customer, dte_on), the primary key
@@ -312,8 +316,8 @@ CREATE FLOW tw202d_cdc AS AUTO CDC INTO tw202d
 FROM STREAM(${bronze_schema}.tw202d_changes)
 KEYS (client, customer, dte_on)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw205: key (client, lu_time, dte_effective, maint_type), the primary key
@@ -329,8 +333,8 @@ CREATE FLOW tw205_cdc AS AUTO CDC INTO tw205
 FROM STREAM(${bronze_schema}.tw205_changes)
 KEYS (client, lu_time, dte_effective, maint_type)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw208: key (client, gstatus), the primary key
@@ -350,8 +354,8 @@ CREATE FLOW tw208_cdc AS AUTO CDC INTO tw208
 FROM STREAM(${bronze_schema}.tw208_changes)
 KEYS (client, gstatus)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw214: key (client), the primary key
@@ -365,8 +369,8 @@ CREATE FLOW tw214_cdc AS AUTO CDC INTO tw214
 FROM STREAM(${bronze_schema}.tw214_changes)
 KEYS (client)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw221: key (lu_date, lu_time, client, tran_type, rcpt_reference, locn, source, rcpt_dte), the primary key
@@ -386,8 +390,8 @@ CREATE FLOW tw221_cdc AS AUTO CDC INTO tw221
 FROM STREAM(${bronze_schema}.tw221_changes)
 KEYS (lu_date, lu_time, client, tran_type, rcpt_reference, locn, source, rcpt_dte)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw221d: no key; counts per distinct row
@@ -396,7 +400,7 @@ CREATE OR REFRESH PRIVATE MATERIALIZED VIEW tw221d_counts (
   CONSTRAINT no_orphan_deletes EXPECT (copies >= 0) ON VIOLATION FAIL UPDATE
 )
 AS SELECT
-  * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time),
+  * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch),
   sum(CASE WHEN _informix_op IN ('r', 'c', 'u') THEN 1 WHEN _informix_op = 'd' THEN -1 ELSE 0 END) AS copies,
   sum(CASE WHEN _informix_op IN ('r', 'c', 'u', 'd') THEN 0 ELSE 1 END) AS other_changes
 FROM ${bronze_schema}.tw221d_changes
@@ -425,8 +429,8 @@ CREATE FLOW tw241_cdc AS AUTO CDC INTO tw241
 FROM STREAM(${bronze_schema}.tw241_changes)
 KEYS (agt_no, sect_no)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw241_ovhc: key (agt_no, sect_no), the primary key
@@ -440,8 +444,8 @@ CREATE FLOW tw241_ovhc_cdc AS AUTO CDC INTO tw241_ovhc
 FROM STREAM(${bronze_schema}.tw241_ovhc_changes)
 KEYS (agt_no, sect_no)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw295: key (client, term_dte), the primary key
@@ -455,8 +459,8 @@ CREATE FLOW tw295_cdc AS AUTO CDC INTO tw295
 FROM STREAM(${bronze_schema}.tw295_changes)
 KEYS (client, term_dte)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw301: key (client, hpolicy), the primary key
@@ -471,8 +475,8 @@ CREATE FLOW tw301_cdc AS AUTO CDC INTO tw301
 FROM STREAM(${bronze_schema}.tw301_changes)
 KEYS (client, hpolicy)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw303: key (cust_status, client, customer, dte_on), the primary key
@@ -490,8 +494,8 @@ CREATE FLOW tw303_cdc AS AUTO CDC INTO tw303
 FROM STREAM(${bronze_schema}.tw303_changes)
 KEYS (cust_status, client, customer, dte_on)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw304: key (dte_on, hpolicy), the primary key
@@ -509,8 +513,8 @@ CREATE FLOW tw304_cdc AS AUTO CDC INTO tw304
 FROM STREAM(${bronze_schema}.tw304_changes)
 KEYS (dte_on, hpolicy)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw316: key (hlth_fund), the primary key
@@ -524,8 +528,8 @@ CREATE FLOW tw316_cdc AS AUTO CDC INTO tw316
 FROM STREAM(${bronze_schema}.tw316_changes)
 KEYS (hlth_fund)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw316_ovhc: key (source_rowid), the primary key
@@ -539,8 +543,8 @@ CREATE FLOW tw316_ovhc_cdc AS AUTO CDC INTO tw316_ovhc
 FROM STREAM(${bronze_schema}.tw316_ovhc_changes)
 KEYS (source_rowid)
 APPLY AS DELETE WHEN _informix_op = 'd'
-SEQUENCE BY _informix_change_lsn
-COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time)
+SEQUENCE BY concat('E', lpad(CAST(coalesce(_changes_epoch, 0) AS STRING), 20, '0'), '.', _informix_change_lsn)
+COLUMNS * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch)
 STORED AS SCD TYPE 1;
 
 -- tw900_member_tag: no key; counts per distinct row
@@ -549,7 +553,7 @@ CREATE OR REFRESH PRIVATE MATERIALIZED VIEW tw900_member_tag_counts (
   CONSTRAINT no_orphan_deletes EXPECT (copies >= 0) ON VIOLATION FAIL UPDATE
 )
 AS SELECT
-  * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time),
+  * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch),
   sum(CASE WHEN _informix_op IN ('r', 'c', 'u') THEN 1 WHEN _informix_op = 'd' THEN -1 ELSE 0 END) AS copies,
   sum(CASE WHEN _informix_op IN ('r', 'c', 'u', 'd') THEN 0 ELSE 1 END) AS other_changes
 FROM ${bronze_schema}.tw900_member_tag_changes
@@ -567,7 +571,7 @@ CREATE OR REFRESH PRIVATE MATERIALIZED VIEW tw901_claim_note_counts (
   CONSTRAINT no_orphan_deletes EXPECT (copies >= 0) ON VIOLATION FAIL UPDATE
 )
 AS SELECT
-  * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time),
+  * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time, _changes_epoch),
   sum(CASE WHEN _informix_op IN ('r', 'c', 'u') THEN 1 WHEN _informix_op = 'd' THEN -1 ELSE 0 END) AS copies,
   sum(CASE WHEN _informix_op IN ('r', 'c', 'u', 'd') THEN 0 ELSE 1 END) AS other_changes
 FROM ${bronze_schema}.tw901_claim_note_changes

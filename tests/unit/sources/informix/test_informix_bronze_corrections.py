@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import sys
 import unittest
 from datetime import datetime
 
 from cycles import changes_sql
+from cycles import silver_generate_test_tool as generator
 
 _TOOLS = pathlib.Path(__file__).resolve().parent / "tools"
 REFRESH = "TIMESTAMP'2026-12-07 02:28:00'"
@@ -79,6 +81,9 @@ def columns_of(data_frame) -> list[tuple[str, str]]:
     return [(field.name, field.dataType.simpleString()) for field in data_frame.schema.fields]
 
 
+EPOCH = 1_765_074_480_000_000
+
+
 def corrections(old, new, keys, target_types=None):
     old.createOrReplaceTempView("old_version")
     new.createOrReplaceTempView("new_version")
@@ -91,6 +96,7 @@ def corrections(old, new, keys, target_types=None):
         keys,
         REFRESH,
         "t",
+        EPOCH,
     )
     return _spark().sql(sql)
 
@@ -99,14 +105,22 @@ def collected(rows, *columns):
     return sorted((tuple(row[c] for c in columns) for row in rows.collect()), key=repr)
 
 
-def keyed_state(rows, key):
-    # Silver's SCD 1 fold: each key's row with the highest change LSN, unless a delete.
+def sequence(epoch, row) -> str:
+    # changes_sql.sequence_sql() in Python: what silver's AUTO CDC sequences by.
+    return f"E{epoch or 0:020d}.{row['_informix_change_lsn']}"
+
+
+def keyed_state(parts, key, by_epoch=True):
+    # Silver's SCD 1 fold of (epoch, rows) parts: each key's last row, unless a delete. By
+    # the epoch, then the LSN; by_epoch=False folds by the LSN alone, as silver did before.
     last = {}
-    for row in rows:
-        known = last.get(row[key])
-        if known is None or row["_informix_change_lsn"] > known["_informix_change_lsn"]:
-            last[row[key]] = row
-    return {k: row["v"] for k, row in last.items() if row["_informix_op"] != "d"}
+    for epoch, rows in parts:
+        for row in rows:
+            order = sequence(epoch, row) if by_epoch else row["_informix_change_lsn"]
+            known = last.get(row[key])
+            if known is None or order > known[0]:
+                last[row[key]] = (order, row)
+    return {k: row["v"] for k, (_, row) in last.items() if row["_informix_op"] != "d"}
 
 
 class NamesTests(unittest.TestCase):
@@ -152,7 +166,7 @@ class CorrectionsTests(unittest.TestCase):
     keyed = "k STRING, v STRING"
     keyless = "a STRING, b INT"
 
-    def test_a_key_deleted_while_no_change_was_read_is_deleted_at_the_boundary(self):
+    def test_a_key_deleted_while_no_change_was_read_is_deleted_at_the_epochs_start(self):
         old = frame(
             self.keyed,
             [
@@ -167,8 +181,8 @@ class CorrectionsTests(unittest.TestCase):
         new = frame(self.keyed, [("A", "a3", "r", 100, at(30)), ("D", "d1", "r", 100, at(30))])
         rows = corrections(old, new, ("k",))
         # C and the NULL key were live at the end of the old log and have no new row; A has
-        # one, and B was deleted already. Each is deleted one past the old log's highest LSN,
-        # at the refresh's time, with its last values.
+        # one, and B was deleted already. Each is deleted at the start of the refresh's
+        # epoch, at the refresh's time, with its last values.
         self.assertEqual(
             collected(
                 rows,
@@ -178,17 +192,19 @@ class CorrectionsTests(unittest.TestCase):
                 "_informix_change_lsn",
                 "_informix_commit_lsn",
                 "_informix_commit_time",
+                changes_sql.EPOCH_COLUMN,
             ),
             sorted(
                 [
-                    ("C", "c1", "d", lsn(7), lsn(7), refresh_time()),
-                    (None, "n1", "d", lsn(7), lsn(7), refresh_time()),
+                    ("C", "c1", "d", lsn(0), lsn(0), refresh_time(), EPOCH),
+                    (None, "n1", "d", lsn(0), lsn(0), refresh_time(), EPOCH),
                 ],
                 key=repr,
             ),
         )
-        whole = old.collect() + rows.collect() + new.collect()
-        self.assertEqual(keyed_state(whole, "k"), keyed_state(new.collect(), "k"))
+        self.assertEqual(dict(columns_of(rows))[changes_sql.EPOCH_COLUMN], "bigint")
+        whole = [(0, old.collect()), (EPOCH, rows.collect()), (EPOCH, new.collect())]
+        self.assertEqual(keyed_state(whole, "k"), keyed_state([(EPOCH, new.collect())], "k"))
 
     def test_a_keyless_rows_old_copies_net_against_its_snapshot_rows(self):
         old = frame(
@@ -217,11 +233,11 @@ class CorrectionsTests(unittest.TestCase):
             collected(rows, "a", "_informix_op", "_informix_commit_lsn", "_informix_commit_time"),
             sorted(
                 [("x", "d", lsn(100), at(30))] * 2
-                + [("w", "d", lsn(101), at(31)), ("z", "d", lsn(5), refresh_time())],
+                + [("w", "d", lsn(101), at(31)), ("z", "d", lsn(0), refresh_time())],
                 key=repr,
             ),
         )
-        whole = old.unionByName(rows).unionByName(new)
+        whole = old.unionByName(rows.drop(changes_sql.EPOCH_COLUMN)).unionByName(new)
         # Grouped by commit as the count histories group, x's snapshot commit nets to one
         # copy more: its two old copies are taken away there, not before it.
         net = whole.where(f"a = 'x' AND _informix_commit_lsn = '{lsn(100)}'").selectExpr(
@@ -239,13 +255,37 @@ class CorrectionsTests(unittest.TestCase):
             {"x": 3, "w": 1, "v": 1},
         )
 
-    def test_a_new_log_that_does_not_sort_after_the_old_one_fails(self):
-        # A rebuilt Informix instance starts its logs over: silver would order the old rows
-        # after the new ones.
-        old = frame(self.keyed, [("A", "a1", "r", 50, at(0))])
-        new = frame(self.keyed, [("A", "a2", "r", 10, at(30))])
-        with self.assertRaisesRegex(Exception, "does not sort after the old one"):
-            corrections(old, new, ("k",)).collect()
+    def test_a_new_log_whose_lsns_went_back_is_corrected_in_its_own_epoch(self):
+        # A point-in-time restore, or another instance: the new log's LSNs are below the old
+        # log's. By the epoch first, silver still folds the whole log to the new snapshot;
+        # by the LSN alone it would keep A's old value and B's deleted row.
+        old = frame(
+            self.keyed,
+            [("A", "a1", "r", 50, at(0)), ("B", "b1", "r", 60, at(0)), ("C", "c1", "r", 70, at(0))],
+        )
+        new = frame(
+            self.keyed,
+            [
+                ("A", "a2", "r", 10, at(30)),
+                ("C", "c1", "r", 11, at(30)),
+                ("D", "d1", "c", 12, at(31)),
+            ],
+        )
+        rows = corrections(old, new, ("k",))
+        self.assertEqual(
+            collected(rows, "k", "_informix_op", "_informix_change_lsn"), [("B", "d", lsn(0))]
+        )
+        whole = [(0, old.collect()), (EPOCH, rows.collect()), (EPOCH, new.collect())]
+        target = keyed_state([(EPOCH, new.collect())], "k")
+        self.assertEqual(target, {"A": "a2", "C": "c1", "D": "d1"})
+        self.assertEqual(keyed_state(whole, "k"), target)
+        self.assertNotEqual(keyed_state(whole, "k", by_epoch=False), target)
+        keyless_old = frame(self.keyless, [("x", 1, "r", 50, at(0)), ("y", 2, "r", 51, at(0))])
+        keyless_new = frame(self.keyless, [("x", 1, "r", 10, at(30))])
+        self.assertEqual(
+            collected(corrections(keyless_old, keyless_new, None), "a", "_informix_commit_lsn"),
+            [("x", lsn(10)), ("y", lsn(0))],
+        )
 
     def test_an_old_log_that_does_not_fold_fails(self):
         old = frame(self.keyless, [("x", 1, "d", 1, at(0))])
@@ -289,6 +329,39 @@ class CorrectionsTests(unittest.TestCase):
         self.assertEqual(corrections(old, new, ("k",)).count(), 0)
 
 
+class SilverSequenceTests(unittest.TestCase):
+    def test_the_generator_and_the_cycles_silver_sequence_by_the_epoch_then_the_lsn(self):
+        self.assertEqual(generator.SEQUENCE, changes_sql.sequence_sql())
+        self.assertEqual(generator.EPOCH_COLUMN, changes_sql.EPOCH_COLUMN)
+        sql = (_TOOLS / "cycles" / "informix_silver.sql").read_text()
+        self.assertTrue(sql.startswith(generator.HEADER.format(count=32, keyed=29, keyless=3)))
+        sequences = re.findall(r"^SEQUENCE BY (.*)$", sql, flags=re.MULTILINE)
+        self.assertEqual(sequences, [changes_sql.sequence_sql()] * 29)
+        excepts = [
+            e for e in re.findall(r"\* EXCEPT \(([^)]*)\)", sql) if e != "copies, other_changes"
+        ]
+        self.assertEqual(excepts, [generator.EXCEPT] * 32)
+        self.assertIn(changes_sql.EPOCH_COLUMN, generator.EXCEPT)
+
+    def test_the_sequence_orders_by_epoch_then_lsn_and_after_every_plain_lsn(self):
+        rows = [
+            (None, lsn(500)),
+            (0, lsn(600)),
+            (2_000, lsn(10)),
+            (2_000, lsn(20)),
+            (3_000, lsn(5)),
+        ]
+        frame_ = _spark().createDataFrame(
+            rows, f"{changes_sql.EPOCH_COLUMN} BIGINT, _informix_change_lsn STRING"
+        )
+        values = [r[0] for r in frame_.selectExpr(changes_sql.sequence_sql()).collect()]
+        self.assertEqual(values, sorted(values))
+        self.assertEqual(values[0], f"E{0:020d}.{lsn(500)}")
+        # A silver target sequenced by the plain LSN holds such values already: every new
+        # one sorts after them.
+        self.assertTrue(all(value > "9" * 20 for value in values))
+
+
 def refresh(version: int, update: str, micros: int) -> changes_sql.Refresh:
     return changes_sql.Refresh(version, f"{update}-0000-0000-0000-000000000000", micros)
 
@@ -303,7 +376,9 @@ class PlanEpochTests(unittest.TestCase):
 
     def test_a_table_never_refreshed_reads_from_version_0(self):
         plan = self.plan([])
-        self.assertEqual((plan.action, plan.start_version, plan.tag), ("start", 0, "start"))
+        self.assertEqual(
+            (plan.action, plan.start_version, plan.tag, plan.epoch), ("start", 0, "start", 0)
+        )
 
     def test_a_completed_refresh_is_corrected_against_the_version_before_it(self):
         r1 = refresh(15, "aaaaaaaa", 2_000)
@@ -313,13 +388,18 @@ class PlanEpochTests(unittest.TestCase):
             ("correct", 15, "aaaaaaaa", 14),
         )
         self.assertEqual(plan.first_uncorrected, r1)
+        # The epoch is the refresh's commit time, which only grows, even for a recreated
+        # bronze table whose versions start over.
+        self.assertEqual(plan.epoch, 2_000)
 
     def test_a_corrected_refresh_or_one_before_the_cutoff_reads_on(self):
         r1 = refresh(15, "aaaaaaaa", 2_000)
         self.assertEqual(self.plan([r1], {r1.update_id: "COMPLETED"}, [r1]).action, "steady")
         old = refresh(9, "bbbbbbbb", 500)
         plan = self.plan([old], {})
-        self.assertEqual((plan.action, plan.start_version, plan.tag), ("steady", 9, "bbbbbbbb"))
+        self.assertEqual(
+            (plan.action, plan.start_version, plan.tag, plan.epoch), ("steady", 9, "bbbbbbbb", 500)
+        )
 
     def test_a_running_or_unknown_refresh_waits(self):
         r1 = refresh(15, "aaaaaaaa", 2_000)
@@ -341,8 +421,8 @@ class PlanEpochTests(unittest.TestCase):
         self.assertIn("CANCELED", held.note)
         plan = self.plan([done, failed, later], states, [done])
         self.assertEqual(
-            (plan.action, plan.start_version, plan.tag, plan.old_version),
-            ("correct", 22, "dddddddd", 14),
+            (plan.action, plan.start_version, plan.tag, plan.old_version, plan.epoch),
+            ("correct", 22, "dddddddd", 14, 3_000),
         )
         self.assertEqual(plan.first_uncorrected, failed)
         # Once the completed one is corrected, the failed one before it needs nothing.

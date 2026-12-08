@@ -45,7 +45,16 @@ CONNECTOR_COLUMNS = (
     "_informix_tx_id",
     "_informix_commit_time",
 )
-EXCEPT = ", ".join(CONNECTOR_COLUMNS)
+# The changes pipeline's own column, and silver's sequence over it (changes_sql.EPOCH_COLUMN
+# and changes_sql.sequence_sql(), which the tests hold these to): the bronze epoch, then the
+# LSN, so a bronze full refresh's rows sort after the epochs before it even when the
+# source's LSNs went back.
+EPOCH_COLUMN = "_changes_epoch"
+SEQUENCE = (
+    f"concat('E', lpad(CAST(coalesce({EPOCH_COLUMN}, 0) AS STRING), 20, '0'), '.', "
+    "_informix_change_lsn)"
+)
+EXCEPT = ", ".join((*CONNECTOR_COLUMNS, EPOCH_COLUMN))
 RESERVED = set(
     """all and any as authorization both case cast check collate column constraint create
     cross current current_date current_time current_timestamp current_user distinct else end
@@ -179,7 +188,7 @@ def keyed_table(
             f"FROM STREAM(${{bronze_schema}}.{ident(table + CHANGES_SUFFIX)})",
             f"KEYS ({key_list})",
             "APPLY AS DELETE WHEN _informix_op = 'd'",
-            "SEQUENCE BY _informix_change_lsn",
+            f"SEQUENCE BY {SEQUENCE}",
             f"COLUMNS * EXCEPT ({EXCEPT})",
             "STORED AS SCD TYPE 1;",
         ]
@@ -229,7 +238,11 @@ HEADER = """\
 -- configuration (informix_silver_pipeline.json). Silver reads each table's change log
 -- there as <table>_changes, which the changes pipeline (informix_changes.py) keeps across
 -- bronze full refreshes: one row per snapshot row (r) and per change (c, u, d), with each
--- refresh's corrections.
+-- refresh's corrections, each row with the bronze epoch it came from (_changes_epoch).
+-- AUTO CDC sequences by that epoch, then the LSN, so a refresh's rows come after every
+-- earlier epoch's even when Informix's LSNs went back (a point-in-time restore). This SQL
+-- names _changes_epoch: a changes update must have added it before silver's next update,
+-- as the Informix bronze job's order does.
 --
 -- A keyed table: a streaming table with an explicit schema, key columns NOT NULL and an
 -- informational PRIMARY KEY, kept by AUTO CDC from the change log. A row both in the
@@ -265,7 +278,7 @@ def main(argv: list[str] | None = None) -> None:
     keys = read_keys(args.keys)
     columns: dict[str, list[tuple[str, str]]] = collections.defaultdict(list)
     for row in sorted(read_columns(args), key=lambda r: int(r["ordinal_position"])):
-        if row["column_name"] not in CONNECTOR_COLUMNS:
+        if row["column_name"] not in (*CONNECTOR_COLUMNS, EPOCH_COLUMN):
             columns[row["table_name"]].append((row["column_name"], row["full_data_type"]))
     blocks, keyed, keyless = [], 0, 0
     for entry in spec["objects"]:

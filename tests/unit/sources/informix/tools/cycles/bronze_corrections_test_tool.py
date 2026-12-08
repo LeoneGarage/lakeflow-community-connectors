@@ -1,9 +1,8 @@
 # Dry run of the changes pipeline's corrections (informix_changes.py): for each bronze table
 # silver reads, the corrections its latest full refresh needs, from the same SQL the
 # pipeline runs (changes_sql.corrections_sql). It writes nothing. For each table it prints
-# how many d rows the refresh would add, or why the pipeline would refuse it (the new log
-# not sorting after the old one, an old log that doesn't fold, malformed LSNs, or a
-# corrected log that doesn't fold to the new state).
+# how many d rows the refresh would add, or why the pipeline would refuse it (an old log
+# that doesn't fold, malformed LSNs, or a corrected log that doesn't fold to the new state).
 #
 # It ends by printing initial_snapshot_lsn_limit: the lowest LSN, but for deletes, of the
 # rows the refreshes landed. A silver history that dates the initial snapshot's r rows from
@@ -77,6 +76,7 @@ def main(argv: list[str] | None = None) -> int:
                 keys,
                 f"timestamp_micros({refresh['micros']})",
                 changes,
+                refresh["micros"],
             )
             count = spark.sql(f"SELECT count(*) AS n FROM ({query}) AS c").first()["n"]
         except Exception as error:  # noqa: BLE001 - reported per table, the others go on

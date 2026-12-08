@@ -11,17 +11,27 @@ corrections make that whole log fold, as silver folds it, to what the new snapsh
 
 - a keyed table (silver's AUTO CDC KEYS): a d row for each key still live at the end of
   the old log with no row in the new one, deleted while no change was read. It carries the
-  key's last values, at LSN B (one past the old log's highest) and the refresh's commit
-  time. A key with a new row needs none: that row's higher LSN supersedes the old one.
+  key's last values, at the start of the refresh's epoch (both LSNs LSN_DIGITS zeros) and
+  the refresh's commit time. A key with a new row needs none: that row supersedes the old
+  one, being in a later epoch.
 - a keyless table (silver's counts): the old copies of each distinct row, taken away as d
   rows at the row's first commit in the new log when it has one, so they net there against
-  its snapshot rows, and at B otherwise.
+  its snapshot rows, and at the epoch's start otherwise.
+
+Epochs: every row the changes pipeline writes carries EPOCH_COLUMN, the bronze epoch it
+came from: 0 before the table's first full refresh, then the refresh's commit time in
+microseconds (EpochPlan.epoch), which a recreated bronze table can't take back the way its
+Delta versions start over. Silver sequences by sequence_sql(): the epoch, then the LSN. A
+refresh's rows then sort after every earlier epoch's even when Informix's LSNs went back,
+after a point-in-time restore or on another instance, and a bronze full refresh is all
+such a rewind needs. Within an epoch, LSNs still order the rows: a rewind bronze resumed
+across, without a full refresh, isn't caught here. Rows written before the column existed
+read NULL, taken as 0: until then each epoch sorted after the one before it by LSN alone,
+as the corrections refused one that didn't.
 
 corrections_sql builds one query for a table. It returns the correction rows, and fails
 with raise_error when:
 - an LSN is not LSN_DIGITS digits (they sort as numbers only then);
-- the new log does not sort after the old one (another Informix instance, or its logs
-  reset), which silver's ordering by LSN cannot take;
 - the old log does not fold (an unknown operation, or more deletes than copies);
 - the old log, the corrections and the new log together do not fold to the new log's
   state.
@@ -39,6 +49,9 @@ CONNECTOR_COLUMNS = (
 )
 CHANGES_SUFFIX = "_changes"
 LSN_DIGITS = 20
+EPOCH_COLUMN = "_changes_epoch"
+EPOCH_DIGITS = 20
+EPOCH_START = "0" * LSN_DIGITS
 
 _DELTA = (
     "CASE WHEN _informix_op IN ('r', 'c', 'u') THEN 1 WHEN _informix_op = 'd' THEN -1 ELSE 0 END"
@@ -48,6 +61,17 @@ _OTHER = "CASE WHEN _informix_op IN ('r', 'c', 'u', 'd') THEN 0 ELSE 1 END"
 
 def quote(name: str) -> str:
     return "`" + name.replace("`", "``") + "`"
+
+
+def sequence_sql(lsn_column: str = "_informix_change_lsn") -> str:
+    """Silver's SEQUENCE BY over a <table>_changes: E, the epoch zero-padded, a dot, the LSN.
+
+    A string, as the LSN alone was, so an AUTO CDC target sequenced by the LSN takes it
+    without a full refresh, and the values it already holds (plain LSNs, all digits) sort
+    below every one of these, which begin with a letter."""
+
+    epoch = f"lpad(CAST(coalesce({EPOCH_COLUMN}, 0) AS STRING), {EPOCH_DIGITS}, '0')"
+    return f"concat('E', {epoch}, '.', {lsn_column})"
 
 
 def changes_name(bronze_table: str, bronze_suffix: str = "") -> str:
@@ -112,6 +136,9 @@ class EpochPlan:
       refresh.
     - ``wait``: the latest refresh is still running, or its update is unknown: the update
       must not go on.
+
+    ``epoch`` is what the flow from bronze and the corrections write in EPOCH_COLUMN: 0
+    before any refresh, else the latest refresh's commit time in microseconds.
     """
 
     action: str
@@ -121,6 +148,10 @@ class EpochPlan:
     latest: Refresh | None = None
     first_uncorrected: Refresh | None = None
     note: str = ""
+
+    @property
+    def epoch(self) -> int:
+        return self.latest.micros if self.latest is not None else 0
 
 
 def plan_epoch(
@@ -208,12 +239,13 @@ def _aligned(source: str, source_columns: list[tuple[str, str]], space) -> str:
 
 
 def _keyed_state(log: str, keys, data) -> str:
+    # Silver's fold of a log with an __epoch column: each key's last row, by epoch, then LSN.
     row = ", ".join(quote(c) for c in [*data, "_informix_op"])
     group = ", ".join(quote(k) for k in keys)
     picked = ", ".join(f"__last.row.{quote(c)} AS {quote(c)}" for c in data)
     return (
-        f"SELECT {picked} FROM (SELECT max(struct(_informix_change_lsn AS sequence, "
-        f"struct({row}) AS row)) AS __last FROM {log} GROUP BY {group}) AS __s "
+        f"SELECT {picked} FROM (SELECT max(struct(__epoch AS epoch, _informix_change_lsn AS "
+        f"sequence, struct({row}) AS row)) AS __last FROM {log} GROUP BY {group}) AS __s "
         "WHERE __last.row._informix_op <> 'd'"
     )
 
@@ -235,8 +267,9 @@ def corrections_sql(
     keys: tuple[str, ...] | None,
     refresh_time_sql: str,
     label: str,
+    epoch: int,
 ) -> str:
-    """One table's correction rows, in ``column_space``'s columns.
+    """One table's correction rows, in ``column_space``'s columns and EPOCH_COLUMN.
 
     ``old_source`` is the bronze table before the refresh (``t VERSION AS OF v``),
     ``new_source`` the table now; ``*_columns`` are their (name, SQL type) pairs and
@@ -244,10 +277,15 @@ def corrections_sql(
     ``refresh_time_sql``, a SQL timestamp expression (the pipeline passes
     ``timestamp_micros(n)``, which no session time zone changes), stamps the corrections
     that have no commit of their own in the new log; ``label`` names the table in the
-    errors.
+    errors. ``epoch`` is the refresh's (EpochPlan.epoch), the epoch of the new log: the
+    corrections are its first rows, and the old log's epoch is an earlier one.
     """
 
-    space = column_space(old_columns, new_columns, target_types)
+    space = [
+        (name, kind)
+        for name, kind in column_space(old_columns, new_columns, target_types)
+        if name != EPOCH_COLUMN
+    ]
     names = [name for name, _ in space]
     missing = [c for c in CONNECTOR_COLUMNS if c not in names]
     if missing:
@@ -260,23 +298,21 @@ def corrections_sql(
     types = dict(space)
     when = refresh_time_sql
     pattern = f"^[0-9]{{{LSN_DIGITS}}}$"
+    start = f"'{EPOCH_START}'"
 
     def stamped(values: dict[str, str]) -> str:
         return ", ".join(
-            f"CAST({values[name]} AS {types[name]}) AS {quote(name)}" for name in names
+            [f"CAST({values[name]} AS {types[name]}) AS {quote(name)}" for name in names]
+            + [f"CAST({int(epoch)} AS BIGINT) AS {quote(EPOCH_COLUMN)}"]
         )
 
     ctes = [
         f"__old AS ({_aligned(old_source, old_columns, space)})",
         f"__new AS ({_aligned(new_source, new_columns, space)})",
         "__bounds AS (SELECT "
-        "(SELECT max(greatest(_informix_commit_lsn, _informix_change_lsn)) FROM __old) AS high, "
-        "(SELECT min(least(_informix_commit_lsn, _informix_change_lsn)) FROM __new) AS low, "
         f"(SELECT count_if(NOT (_informix_commit_lsn RLIKE '{pattern}' AND "
         f"_informix_change_lsn RLIKE '{pattern}')) FROM (SELECT * FROM __old UNION ALL "
         "SELECT * FROM __new) AS __both) AS malformed)",
-        f"__b AS (SELECT lpad(CAST(CAST(high AS DECIMAL(38, 0)) + 1 AS STRING), {LSN_DIGITS}, "
-        "'0') AS boundary FROM __bounds)",
         "__tagged AS (SELECT *, 0 AS __src FROM __old UNION ALL SELECT *, 1 AS __src FROM __new)",
     ]
     if keys is None:
@@ -292,13 +328,13 @@ def corrections_sql(
         values = {name: f"__row.{quote(name)}" for name in data}
         values.update(
             _informix_op="'d'",
-            _informix_commit_lsn="coalesce(__first.commit_lsn, __b.boundary)",
-            _informix_change_lsn="coalesce(__first.change_lsn, __b.boundary)",
+            _informix_commit_lsn=f"coalesce(__first.commit_lsn, {start})",
+            _informix_change_lsn=f"coalesce(__first.change_lsn, {start})",
             _informix_commit_time=f"coalesce(__first.commit_time, {when})",
             _informix_tx_id="NULL",
         )
         ctes.append(
-            f"__corrections AS (SELECT {stamped(values)} FROM __rows CROSS JOIN __b "
+            f"__corrections AS (SELECT {stamped(values)} FROM __rows "
             "LATERAL VIEW explode(sequence(CAST(1 AS BIGINT), __old_copies)) __exploded AS __copy "
             "WHERE __old_copies > 0)"
         )
@@ -315,36 +351,41 @@ def corrections_sql(
         values = {name: f"__last.row.{quote(name)}" for name in data}
         values.update(
             _informix_op="'d'",
-            _informix_commit_lsn="__b.boundary",
-            _informix_change_lsn="__b.boundary",
+            _informix_commit_lsn=start,
+            _informix_change_lsn=start,
             _informix_commit_time=when,
             _informix_tx_id="NULL",
         )
         ctes.append(
-            f"__corrections AS (SELECT {stamped(values)} FROM __keys CROSS JOIN __b "
+            f"__corrections AS (SELECT {stamped(values)} FROM __keys "
             "WHERE __last IS NOT NULL AND __last.row._informix_op <> 'd' AND __has_new = 0)"
         )
         unfolded = "0"
         state = lambda log: _keyed_state(log, keys, data)  # noqa: E731
+    # The whole log as silver sequences it: the old log's epoch before the new one's, whose
+    # first rows are the corrections.
+    listed = ", ".join(quote(name) for name in names)
     whole = (
-        "(SELECT * FROM __old UNION ALL SELECT * FROM __corrections "
-        "UNION ALL SELECT * FROM __new) AS __whole"
+        f"(SELECT {listed}, 0 AS __epoch FROM __old UNION ALL "
+        f"SELECT {listed}, 1 AS __epoch FROM __corrections UNION ALL "
+        f"SELECT {listed}, 1 AS __epoch FROM __new) AS __whole"
     )
+    new = f"(SELECT {listed}, 1 AS __epoch FROM __new) AS __n"
     ctes.append(
         "__check AS (SELECT CASE "
         f"WHEN malformed > 0 THEN concat('{label}: ', malformed, "
         f"' LSNs are not {LSN_DIGITS} digits') "
-        f"WHEN low IS NOT NULL AND low <= high THEN concat('{label}: the new log does not sort "
-        "after the old one: its lowest LSN ', low, ' is not above the old log''s highest ', "
-        "high, ' (another Informix instance, or its logs reset?)') "
         f"WHEN {unfolded} > 0 THEN concat('{label}: ', {unfolded}, ' rows of the old log do "
         "not fold') "
-        f"WHEN (SELECT count(*) FROM ({state(whole)} EXCEPT ALL {state('__new')}) AS __extra) + "
-        f"(SELECT count(*) FROM ({state('__new')} EXCEPT ALL {state(whole)}) AS __short) > 0 "
+        f"WHEN (SELECT count(*) FROM ({state(whole)} EXCEPT ALL {state(new)}) AS __extra) + "
+        f"(SELECT count(*) FROM ({state(new)} EXCEPT ALL {state(whole)}) AS __short) > 0 "
         f"THEN '{label}: the corrected log does not fold to the new state' END AS problem "
         "FROM __bounds)"
     )
-    nothing = ", ".join(f"CAST(NULL AS {types[name]}) AS {quote(name)}" for name in names)
+    nothing = ", ".join(
+        [f"CAST(NULL AS {types[name]}) AS {quote(name)}" for name in names]
+        + [f"CAST(NULL AS BIGINT) AS {quote(EPOCH_COLUMN)}"]
+    )
     return (
         "WITH "
         + ",\n".join(ctes)
