@@ -1,0 +1,20 @@
+{
+  "name": "informix-changes-pipeline",
+  "catalog": "<catalog>",
+  "schema": "connector_bronze",
+  "serverless": true,
+  "continuous": false,
+  "development": false,
+  "channel": "CURRENT",
+  "root_path": "<workspace folder of informix_changes.py and changes_sql.py>",
+  "libraries": [{"file": {"path": "<workspace folder>/informix_changes.py"}}],
+  "configuration": {
+    "bronze_schema": "<catalog>.connector_bronze",
+    "changes.silver_sql": "/Workspace<workspace path of informix_silver.sql>",
+    "changes.bronze_event_log": "<catalog>.connector_bronze.event_log_<informix-pipeline id, _ for ->",
+    "changes.event_log": "<catalog>.connector_bronze.event_log_<this pipeline's id, _ for ->",
+    "changes.correct_refreshes_after": "<ISO time this pipeline was created>",
+    "pipelines.enableTypeWidening": "true",
+    "spark.databricks.delta.streaming.allowSourceColumnTypeChange": "always"
+  }
+}

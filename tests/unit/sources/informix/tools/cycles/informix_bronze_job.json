@@ -1,0 +1,52 @@
+{
+  "name": "Informix bronze",
+  "max_concurrent_runs": 1,
+  "parameters": [{"name": "full_refresh", "default": "false"}],
+  "tasks": [
+    {
+      "task_key": "is_full_refresh",
+      "condition_task": {"op": "EQUAL_TO", "left": "{{job.parameters.full_refresh}}", "right": "true"}
+    },
+    {
+      "task_key": "bronze_update",
+      "depends_on": [{"task_key": "is_full_refresh", "outcome": "false"}],
+      "pipeline_task": {"pipeline_id": "<informix-pipeline id>", "full_refresh": false}
+    },
+    {
+      "task_key": "changes_update",
+      "depends_on": [{"task_key": "bronze_update"}],
+      "pipeline_task": {"pipeline_id": "<informix-changes-pipeline id>", "full_refresh": false}
+    },
+    {
+      "task_key": "silver_update",
+      "depends_on": [{"task_key": "changes_update"}],
+      "pipeline_task": {"pipeline_id": "<informix-silver-pipeline id>", "full_refresh": false}
+    },
+    {
+      "task_key": "catch_up_bronze",
+      "depends_on": [{"task_key": "is_full_refresh", "outcome": "true"}],
+      "pipeline_task": {"pipeline_id": "<informix-pipeline id>", "full_refresh": false}
+    },
+    {
+      "task_key": "catch_up_changes",
+      "depends_on": [{"task_key": "catch_up_bronze"}],
+      "run_if": "ALL_DONE",
+      "pipeline_task": {"pipeline_id": "<informix-changes-pipeline id>", "full_refresh": false}
+    },
+    {
+      "task_key": "bronze_full_refresh",
+      "depends_on": [{"task_key": "catch_up_changes"}],
+      "pipeline_task": {"pipeline_id": "<informix-pipeline id>", "full_refresh": true}
+    },
+    {
+      "task_key": "changes_with_corrections",
+      "depends_on": [{"task_key": "bronze_full_refresh"}],
+      "pipeline_task": {"pipeline_id": "<informix-changes-pipeline id>", "full_refresh": false}
+    },
+    {
+      "task_key": "silver_after_refresh",
+      "depends_on": [{"task_key": "changes_with_corrections"}],
+      "pipeline_task": {"pipeline_id": "<informix-silver-pipeline id>", "full_refresh": false}
+    }
+  ]
+}

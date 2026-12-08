@@ -6,8 +6,10 @@
 -- here only when that key is a primary key or unique index of the Informix table.
 -- Types: the bronze tables, without the connector's _informix_* columns.
 -- ${bronze_schema} is the bronze pipeline's catalog.schema, set in this pipeline's
--- configuration (informix_silver_pipeline.json). Bronze is append-only: one change-log
--- row per snapshot row (r) and per change (c, u, d).
+-- configuration (informix_silver_pipeline.json). Silver reads each table's change log
+-- there as <table>_changes, which the changes pipeline (informix_changes.py) keeps across
+-- bronze full refreshes: one row per snapshot row (r) and per change (c, u, d), with each
+-- refresh's corrections.
 --
 -- A keyed table: a streaming table with an explicit schema, key columns NOT NULL and an
 -- informational PRIMARY KEY, kept by AUTO CDC from the change log. A row both in the
@@ -30,7 +32,7 @@ CREATE OR REFRESH STREAMING TABLE archivefulfillment (
 );
 
 CREATE FLOW archivefulfillment_cdc AS AUTO CDC INTO archivefulfillment
-FROM STREAM(${bronze_schema}.archivefulfillment)
+FROM STREAM(${bronze_schema}.archivefulfillment_changes)
 KEYS (pk_archivefulfillment)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -47,7 +49,7 @@ CREATE OR REFRESH STREAMING TABLE tw060 (
 );
 
 CREATE FLOW tw060_cdc AS AUTO CDC INTO tw060
-FROM STREAM(${bronze_schema}.tw060)
+FROM STREAM(${bronze_schema}.tw060_changes)
 KEYS (user_id)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -62,7 +64,7 @@ CREATE OR REFRESH STREAMING TABLE tw060_ovhc (
 );
 
 CREATE FLOW tw060_ovhc_cdc AS AUTO CDC INTO tw060_ovhc
-FROM STREAM(${bronze_schema}.tw060_ovhc)
+FROM STREAM(${bronze_schema}.tw060_ovhc_changes)
 KEYS (user_id)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -77,7 +79,7 @@ CREATE OR REFRESH STREAMING TABLE tw070 (
 );
 
 CREATE FLOW tw070_cdc AS AUTO CDC INTO tw070
-FROM STREAM(${bronze_schema}.tw070)
+FROM STREAM(${bronze_schema}.tw070_changes)
 KEYS (prefix)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -93,7 +95,7 @@ CREATE OR REFRESH STREAMING TABLE tw070d (
 );
 
 CREATE FLOW tw070d_cdc AS AUTO CDC INTO tw070d
-FROM STREAM(${bronze_schema}.tw070d)
+FROM STREAM(${bronze_schema}.tw070d_changes)
 KEYS (prefix, code)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -109,7 +111,7 @@ CREATE OR REFRESH STREAMING TABLE tw101 (
 );
 
 CREATE FLOW tw101_cdc AS AUTO CDC INTO tw101
-FROM STREAM(${bronze_schema}.tw101)
+FROM STREAM(${bronze_schema}.tw101_changes)
 KEYS (fund_id, product)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -124,7 +126,7 @@ CREATE OR REFRESH STREAMING TABLE tw101_ovhc (
 );
 
 CREATE FLOW tw101_ovhc_cdc AS AUTO CDC INTO tw101_ovhc
-FROM STREAM(${bronze_schema}.tw101_ovhc)
+FROM STREAM(${bronze_schema}.tw101_ovhc_changes)
 KEYS (fund_id, product)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -139,7 +141,7 @@ CREATE OR REFRESH STREAMING TABLE tw109 (
 );
 
 CREATE FLOW tw109_cdc AS AUTO CDC INTO tw109
-FROM STREAM(${bronze_schema}.tw109)
+FROM STREAM(${bronze_schema}.tw109_changes)
 KEYS (scale)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -154,7 +156,7 @@ CREATE OR REFRESH STREAMING TABLE tw109_ovhc (
 );
 
 CREATE FLOW tw109_ovhc_cdc AS AUTO CDC INTO tw109_ovhc
-FROM STREAM(${bronze_schema}.tw109_ovhc)
+FROM STREAM(${bronze_schema}.tw109_ovhc_changes)
 KEYS (scale)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -179,7 +181,7 @@ CREATE OR REFRESH STREAMING TABLE tw110 (
 );
 
 CREATE FLOW tw110_cdc AS AUTO CDC INTO tw110
-FROM STREAM(${bronze_schema}.tw110)
+FROM STREAM(${bronze_schema}.tw110_changes)
 KEYS (pk_tw110)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -194,7 +196,7 @@ CREATE OR REFRESH STREAMING TABLE tw110_ovhc (
 );
 
 CREATE FLOW tw110_ovhc_cdc AS AUTO CDC INTO tw110_ovhc
-FROM STREAM(${bronze_schema}.tw110_ovhc)
+FROM STREAM(${bronze_schema}.tw110_ovhc_changes)
 KEYS (plan_code)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -215,7 +217,7 @@ CREATE OR REFRESH STREAMING TABLE tw111 (
 );
 
 CREATE FLOW tw111_cdc AS AUTO CDC INTO tw111
-FROM STREAM(${bronze_schema}.tw111)
+FROM STREAM(${bronze_schema}.tw111_changes)
 KEYS (pk_tw111)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -237,7 +239,7 @@ CREATE OR REFRESH STREAMING TABLE tw111d (
 );
 
 CREATE FLOW tw111d_cdc AS AUTO CDC INTO tw111d
-FROM STREAM(${bronze_schema}.tw111d)
+FROM STREAM(${bronze_schema}.tw111d_changes)
 KEYS (pk_tw111d)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -253,7 +255,7 @@ CREATE OR REFRESH STREAMING TABLE tw142_forcedmerge (
 );
 
 CREATE FLOW tw142_forcedmerge_cdc AS AUTO CDC INTO tw142_forcedmerge
-FROM STREAM(${bronze_schema}.tw142_forcedmerge)
+FROM STREAM(${bronze_schema}.tw142_forcedmerge_changes)
 KEYS (hpolicy, dte_effective)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -269,7 +271,7 @@ CREATE OR REFRESH STREAMING TABLE tw201 (
 );
 
 CREATE FLOW tw201_cdc AS AUTO CDC INTO tw201
-FROM STREAM(${bronze_schema}.tw201)
+FROM STREAM(${bronze_schema}.tw201_changes)
 KEYS (client)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -290,7 +292,7 @@ CREATE OR REFRESH STREAMING TABLE tw202 (
 );
 
 CREATE FLOW tw202_cdc AS AUTO CDC INTO tw202
-FROM STREAM(${bronze_schema}.tw202)
+FROM STREAM(${bronze_schema}.tw202_changes)
 KEYS (customer)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -307,7 +309,7 @@ CREATE OR REFRESH STREAMING TABLE tw202d (
 );
 
 CREATE FLOW tw202d_cdc AS AUTO CDC INTO tw202d
-FROM STREAM(${bronze_schema}.tw202d)
+FROM STREAM(${bronze_schema}.tw202d_changes)
 KEYS (client, customer, dte_on)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -324,7 +326,7 @@ CREATE OR REFRESH STREAMING TABLE tw205 (
 );
 
 CREATE FLOW tw205_cdc AS AUTO CDC INTO tw205
-FROM STREAM(${bronze_schema}.tw205)
+FROM STREAM(${bronze_schema}.tw205_changes)
 KEYS (client, lu_time, dte_effective, maint_type)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -345,7 +347,7 @@ CREATE OR REFRESH STREAMING TABLE tw208 (
 );
 
 CREATE FLOW tw208_cdc AS AUTO CDC INTO tw208
-FROM STREAM(${bronze_schema}.tw208)
+FROM STREAM(${bronze_schema}.tw208_changes)
 KEYS (client, gstatus)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -360,7 +362,7 @@ CREATE OR REFRESH STREAMING TABLE tw214 (
 );
 
 CREATE FLOW tw214_cdc AS AUTO CDC INTO tw214
-FROM STREAM(${bronze_schema}.tw214)
+FROM STREAM(${bronze_schema}.tw214_changes)
 KEYS (client)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -381,7 +383,7 @@ CREATE OR REFRESH STREAMING TABLE tw221 (
 );
 
 CREATE FLOW tw221_cdc AS AUTO CDC INTO tw221
-FROM STREAM(${bronze_schema}.tw221)
+FROM STREAM(${bronze_schema}.tw221_changes)
 KEYS (lu_date, lu_time, client, tran_type, rcpt_reference, locn, source, rcpt_dte)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -397,7 +399,7 @@ AS SELECT
   * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time),
   sum(CASE WHEN _informix_op IN ('r', 'c', 'u') THEN 1 WHEN _informix_op = 'd' THEN -1 ELSE 0 END) AS copies,
   sum(CASE WHEN _informix_op IN ('r', 'c', 'u', 'd') THEN 0 ELSE 1 END) AS other_changes
-FROM ${bronze_schema}.tw221d
+FROM ${bronze_schema}.tw221d_changes
 GROUP BY ALL
 HAVING copies <> 0 OR other_changes <> 0;
 
@@ -420,7 +422,7 @@ CREATE OR REFRESH STREAMING TABLE tw241 (
 );
 
 CREATE FLOW tw241_cdc AS AUTO CDC INTO tw241
-FROM STREAM(${bronze_schema}.tw241)
+FROM STREAM(${bronze_schema}.tw241_changes)
 KEYS (agt_no, sect_no)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -435,7 +437,7 @@ CREATE OR REFRESH STREAMING TABLE tw241_ovhc (
 );
 
 CREATE FLOW tw241_ovhc_cdc AS AUTO CDC INTO tw241_ovhc
-FROM STREAM(${bronze_schema}.tw241_ovhc)
+FROM STREAM(${bronze_schema}.tw241_ovhc_changes)
 KEYS (agt_no, sect_no)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -450,7 +452,7 @@ CREATE OR REFRESH STREAMING TABLE tw295 (
 );
 
 CREATE FLOW tw295_cdc AS AUTO CDC INTO tw295
-FROM STREAM(${bronze_schema}.tw295)
+FROM STREAM(${bronze_schema}.tw295_changes)
 KEYS (client, term_dte)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -466,7 +468,7 @@ CREATE OR REFRESH STREAMING TABLE tw301 (
 );
 
 CREATE FLOW tw301_cdc AS AUTO CDC INTO tw301
-FROM STREAM(${bronze_schema}.tw301)
+FROM STREAM(${bronze_schema}.tw301_changes)
 KEYS (client, hpolicy)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -485,7 +487,7 @@ CREATE OR REFRESH STREAMING TABLE tw303 (
 );
 
 CREATE FLOW tw303_cdc AS AUTO CDC INTO tw303
-FROM STREAM(${bronze_schema}.tw303)
+FROM STREAM(${bronze_schema}.tw303_changes)
 KEYS (cust_status, client, customer, dte_on)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -504,7 +506,7 @@ CREATE OR REFRESH STREAMING TABLE tw304 (
 );
 
 CREATE FLOW tw304_cdc AS AUTO CDC INTO tw304
-FROM STREAM(${bronze_schema}.tw304)
+FROM STREAM(${bronze_schema}.tw304_changes)
 KEYS (dte_on, hpolicy)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -519,7 +521,7 @@ CREATE OR REFRESH STREAMING TABLE tw316 (
 );
 
 CREATE FLOW tw316_cdc AS AUTO CDC INTO tw316
-FROM STREAM(${bronze_schema}.tw316)
+FROM STREAM(${bronze_schema}.tw316_changes)
 KEYS (hlth_fund)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -534,7 +536,7 @@ CREATE OR REFRESH STREAMING TABLE tw316_ovhc (
 );
 
 CREATE FLOW tw316_ovhc_cdc AS AUTO CDC INTO tw316_ovhc
-FROM STREAM(${bronze_schema}.tw316_ovhc)
+FROM STREAM(${bronze_schema}.tw316_ovhc_changes)
 KEYS (source_rowid)
 APPLY AS DELETE WHEN _informix_op = 'd'
 SEQUENCE BY _informix_change_lsn
@@ -550,7 +552,7 @@ AS SELECT
   * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time),
   sum(CASE WHEN _informix_op IN ('r', 'c', 'u') THEN 1 WHEN _informix_op = 'd' THEN -1 ELSE 0 END) AS copies,
   sum(CASE WHEN _informix_op IN ('r', 'c', 'u', 'd') THEN 0 ELSE 1 END) AS other_changes
-FROM ${bronze_schema}.tw900_member_tag
+FROM ${bronze_schema}.tw900_member_tag_changes
 GROUP BY ALL
 HAVING copies <> 0 OR other_changes <> 0;
 
@@ -568,7 +570,7 @@ AS SELECT
   * EXCEPT (_informix_op, _informix_change_lsn, _informix_commit_lsn, _informix_tx_id, _informix_commit_time),
   sum(CASE WHEN _informix_op IN ('r', 'c', 'u') THEN 1 WHEN _informix_op = 'd' THEN -1 ELSE 0 END) AS copies,
   sum(CASE WHEN _informix_op IN ('r', 'c', 'u', 'd') THEN 0 ELSE 1 END) AS other_changes
-FROM ${bronze_schema}.tw901_claim_note
+FROM ${bronze_schema}.tw901_claim_note_changes
 GROUP BY ALL
 HAVING copies <> 0 OR other_changes <> 0;
 
