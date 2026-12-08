@@ -8,6 +8,7 @@ The name handling and the silver SQL parsing need no Spark.
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
@@ -142,6 +143,25 @@ class NamesTests(unittest.TestCase):
             ["tw221d_changes", "tw900_member_tag_changes", "tw901_claim_note_changes"],
         )
         self.assertEqual(tables["tw060_changes"], ("user_id",))
+
+    def test_bronze_lands_each_table_as_its_log_which_the_changes_pipeline_reads(self):
+        # informix_pipeline_test_ingest.py names each bronze table <table>_log, the changes
+        # pipeline strips that suffix (changes.bronze_suffix), and silver reads <table>_changes.
+        spec = generator.pipeline_spec(str(_TOOLS / "cycles" / "informix_pipeline_test_ingest.py"))
+        bronze = {
+            o["table"]["source_table"]: o["table"].get("destination_table") for o in spec["objects"]
+        }
+        self.assertEqual(bronze, {table: f"{table}_log" for table in bronze})
+        settings = json.loads((_TOOLS / "cycles" / "informix_changes_pipeline.json").read_text())
+        suffix = settings["configuration"]["changes.bronze_suffix"]
+        self.assertEqual(suffix, "_log")
+        silver = changes_sql.silver_tables((_TOOLS / "cycles" / "informix_silver.sql").read_text())
+        self.assertEqual(
+            sorted(changes_sql.bronze_name(name, suffix) for name in silver),
+            sorted(bronze.values()),
+        )
+        notebook = (_TOOLS / "informix_cycles_job_test_tool.py").read_text()
+        self.assertIn('BRONZE_SUFFIX = "_log"', notebook)
 
     def test_flows_reading_one_table_must_agree_on_its_keys(self):
         clash = (

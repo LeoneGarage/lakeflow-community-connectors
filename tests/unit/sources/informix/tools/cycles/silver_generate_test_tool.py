@@ -283,22 +283,24 @@ def main(argv: list[str] | None = None) -> None:
     blocks, keyed, keyless = [], 0, 0
     for entry in spec["objects"]:
         table = entry["table"]["source_table"]
+        # The bronze table, <table>_log: its columns are information_schema's rows for it.
+        bronze = entry["table"].get("destination_table", table)
         config = entry["table"].get("table_configuration", {})
         source_table = config.get("qualified_source_table", table).split(".")[-1]
         if table not in keys:
             raise SystemExit(f"no key row for {table}")
-        if not columns.get(table):
-            raise SystemExit(f"no bronze columns for {table}")
-        missing = [k for k in keys[table] if k not in dict(columns[table])]
+        if not columns.get(bronze):
+            raise SystemExit(f"no bronze columns for {table} ({bronze})")
+        missing = [k for k in keys[table] if k not in dict(columns[bronze])]
         if missing:
-            raise SystemExit(f"{table}: key columns {missing} are not in bronze")
+            raise SystemExit(f"{table}: key columns {missing} are not in bronze ({bronze})")
         if source_table not in catalog and source_table.lower() not in catalog:
             raise SystemExit(f"{table}: Informix table {source_table} is not in the catalog")
         tables = catalog.get(source_table) or catalog[source_table.lower()]
         found = key_source(keys[table], tables)
         if found:
             blocks.append(
-                keyed_table(table, columns[table], keys[table], found[0], tables["not_null"])
+                keyed_table(table, columns[bronze], keys[table], found[0], tables["not_null"])
             )
             keyed += 1
         elif keys[table]:

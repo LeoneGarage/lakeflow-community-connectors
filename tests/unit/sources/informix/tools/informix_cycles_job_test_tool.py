@@ -125,6 +125,8 @@ TERMINAL = {"COMPLETED", "FAILED", "CANCELED"}
 # Keyless tables whose one-pass snapshot restarts from its first row if the full-refresh
 # run stops mid-drain; the resume test checks one of them has not drained yet when it stops.
 DRAIN_TABLES = ("tw900_member_tag", "tw901_claim_note")
+# Bronze lands each source table as <table>_log (informix_pipeline_test_ingest.py).
+BRONZE_SUFFIX = "_log"
 # The resume test's table: keyless with a non-unique index, so its snapshot pages by that
 # index and records each page it stages; the demo seeds it large enough to take several.
 # The full refresh is stopped once this many pages are recorded.
@@ -405,7 +407,8 @@ def undrained():
     pending = []
     for table in DRAIN_TABLES:
         try:
-            rows = spark.sql(f"SELECT COUNT(*) c FROM {TARGET}.`{table}`").first()["c"]
+            query = f"SELECT COUNT(*) c FROM {TARGET}.`{table}{BRONZE_SUFFIX}`"
+            rows = spark.sql(query).first()["c"]
         except Exception:  # noqa: BLE001 - a target not created yet has not drained
             rows = 0
         if not rows:
@@ -541,7 +544,7 @@ def resume_check(cycle, stopped, update_id):
     try:
         row = spark.sql(
             f"SELECT COUNT(*) n, MIN(_informix_commit_time) first, "
-            f"MAX(_informix_commit_time) last FROM {TARGET}.`{RESUME_TABLE}` "
+            f"MAX(_informix_commit_time) last FROM {TARGET}.`{RESUME_TABLE}{BRONZE_SUFFIX}` "
             f"WHERE _informix_op = 'r'"
         ).first()
     except Exception as error:  # noqa: BLE001

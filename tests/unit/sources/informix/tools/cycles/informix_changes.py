@@ -48,7 +48,7 @@ Configuration (pipeline parameters):
 - bronze_schema: catalog.schema of the bronze tables; the changes tables go there too.
 - changes.silver_sql: the silver pipeline's SQL file, as a /Workspace path.
 - changes.bronze_suffix: what the bronze table names end in beyond the table's own
-  (empty on demo1; _log in newhealth, whose tw201_log becomes tw201_changes).
+  (_log on demo1, as in newhealth: tw201_log's changes table is tw201_changes).
 - changes.bronze_event_log: the bronze pipeline's event log table.
 - changes.event_log: this pipeline's event log table.
 - changes.correct_refreshes_after: an ISO timestamp. A refresh before it gets no
