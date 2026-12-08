@@ -57,7 +57,7 @@
    "queryLines": [
     "WITH latest AS ( SELECT run_id FROM main.informix_cycles.events WHERE kind = 'start' AND message NOT ",
     "LIKE '%smoke=True%' ORDER BY run_id DESC LIMIT 1) , s AS (SELECT run_id, cycle, at AS started_at, ",
-    "regexp_extract(message, '^(run [0-9]+|extra run|restart run):', 1) AS run_label, regexp_extract(message, ",
+    "regexp_extract(message, '^(catch-up|run [0-9]+|extra run|restart run):', 1) AS run_label, regexp_extract(message, ",
     "'started (.+) update ', 1) AS update_type, regexp_extract(message, ",
     "'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', 1) AS update_id FROM ",
     "main.informix_cycles.events WHERE kind = 'started'), x AS (SELECT run_id, at AS ended_at, ",
@@ -158,7 +158,7 @@
       "name": "subtitle",
       "multilineTextboxSpec": {
        "lines": [
-        "Each cycle restarts the Informix container, then runs informix-pipeline (bronze, append-only change logs) in triggered updates only: a full refresh, then one update after another, each to its end, until 35 minutes after the workload started and one has started after the workload ended. informix-silver-pipeline builds the current tables from the change logs while bronze is stopped: a full refresh right after bronze's, and an update after the last bronze update. The counts (with one extra triggered run of each if they differ) and the data compare read silver; silver's updates show under the bronze run they follow, with silver in the update type. From job *Informix cycles*; times are Sydney time (AEST/AEDT)."
+        "Each cycle restarts the Informix container, then runs informix-pipeline (bronze, append-only change logs) in triggered updates only: a full refresh, then one update after another, each to its end, until 35 minutes after the workload started and one has started after the workload ended. informix-changes-pipeline keeps each change log across bronze's full refreshes, with each refresh's corrections: a changes update at the start of each cycle and after every bronze update. informix-silver-pipeline builds the current tables from those, in updates only, never a full refresh, after the last bronze run. The counts (with one extra triggered run of each if they differ) and the data compare read silver; silver's updates show under the bronze run they follow, with silver in the update type. From job *Informix cycles*; times are Sydney time (AEST/AEDT)."
        ]
       }
      },

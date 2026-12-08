@@ -105,9 +105,11 @@ class EpochPlan:
       it, and a run-once flow adds the corrections, computed against ``old_version``: the
       bronze version before the first refresh not yet corrected, which a failed refresh
       before the latest leaves earlier than the latest's own predecessor.
-    - ``hold``: the latest refresh failed or was cancelled, so bronze holds a partial
-      snapshot. No flow reads it; the next refresh that completes is corrected against
-      the log before this one.
+    - ``hold``: the latest refresh failed or was cancelled and no bronze update has
+      completed since, so bronze holds a partial snapshot. No flow reads it. Whatever
+      completes it, a later triggered update that takes the stopped snapshot up (the
+      connector resumes it) or another refresh, is corrected against the log before this
+      refresh.
     - ``wait``: the latest refresh is still running, or its update is unknown: the update
       must not go on.
     """
@@ -124,13 +126,20 @@ class EpochPlan:
 def plan_epoch(
     refreshes: list[Refresh],
     update_states: dict[str, str],
+    completed_starts: list[int],
     corrected_tags: set[str],
     correct_after_micros: int,
 ) -> EpochPlan:
     """The plan for a table from its refreshes, the final state of each bronze update
-    (``update_states``, from the bronze event log), the tags of the refreshes whose
+    (``update_states``, from the bronze event log), when each completed bronze update
+    began (``completed_starts``, microseconds), the tags of the refreshes whose
     corrections flow completed (from the changes pipeline's event log), and the time
-    before which a refresh needs none."""
+    before which a refresh needs none.
+
+    The latest refresh's snapshot is whole when its update completed, or when a bronze
+    update that began after it completed: a triggered update ends only once it has read
+    everything, a stopped snapshot included. (A continuous bronze update never completes,
+    so a failed refresh holds its table until the update stops.)"""
 
     if not refreshes:
         return EpochPlan("start")
@@ -143,7 +152,7 @@ def plan_epoch(
     if not pending:
         return EpochPlan("steady", latest.version, latest.tag, latest=latest)
     state = update_states.get(latest.update_id)
-    if state == "COMPLETED":
+    if state == "COMPLETED" or any(start > latest.micros for start in completed_starts):
         return EpochPlan(
             "correct",
             latest.version,

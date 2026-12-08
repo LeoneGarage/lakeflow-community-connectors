@@ -21,10 +21,12 @@ For each table silver reads (its SQL file names them, and the keys it folds them
   target, which never happens here.
 
 changes_sql.plan_epoch decides, for each table, from bronze's history and event log:
-- a refresh whose update failed or was cancelled leaves a partial snapshot: the table is
-  held, its flow from bronze replaced by a run-once flow that appends nothing (SDP refuses
-  a streaming table without a flow), so nothing reads the partial snapshot, and the next
-  refresh that completes is corrected against the log before the failed one;
+- a refresh whose update failed or was cancelled, with no bronze update completed since,
+  leaves a partial snapshot: the table is held, its flow from bronze replaced by a
+  run-once flow that appends nothing (SDP refuses a streaming table without a flow), so
+  nothing reads the partial snapshot. Whatever then completes it, a triggered update that
+  resumes the stopped snapshot or another refresh, is corrected against the log before
+  the failed refresh;
 - a refresh still running fails the update: its snapshot isn't whole yet.
 Before a refresh's corrections, a changes update must have started after the bronze
 table's last commit before the first uncorrected refresh and completed (this pipeline's
@@ -141,6 +143,7 @@ def _nothing(types: dict[str, str], bronze_table: str):
 def _updates(event_log: str) -> list:
     return _rows_or_none(
         "SELECT origin.update_id AS update_id, min(timestamp) AS started, "
+        "unix_micros(min(timestamp)) AS started_micros, "
         "max_by(details:update_progress.state, timestamp) AS final "
         f"FROM {event_log} WHERE event_type = 'update_progress' GROUP BY 1"
     )
@@ -236,11 +239,17 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
     BRONZES = dict(zip(TABLES, pool.map(_bronze, TABLES)))
 TYPES = _target_types()
 correct_after = _sql(f"SELECT unix_micros(TIMESTAMP'{CORRECT_AFTER}') AS m").first()["m"]
-states = {row["update_id"]: row["final"] for row in _updates(BRONZE_EVENT_LOG)}
+bronze_updates = _updates(BRONZE_EVENT_LOG)
+states = {row["update_id"]: row["final"] for row in bronze_updates}
+completed_starts = [row["started_micros"] for row in bronze_updates if row["final"] == "COMPLETED"]
 corrected = _corrected_tags() if OWN_EVENT_LOG else {}
 PLANS = {
     changes: changes_sql.plan_epoch(
-        BRONZES[changes].refreshes, states, corrected.get(changes, set()), correct_after
+        BRONZES[changes].refreshes,
+        states,
+        completed_starts,
+        corrected.get(changes, set()),
+        correct_after,
     )
     for changes in TABLES
 }

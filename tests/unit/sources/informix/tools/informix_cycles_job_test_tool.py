@@ -9,13 +9,19 @@
 # position the update began at, so a flow that gives up early, or waits for another, shows
 # as a difference instead of being caught up by a continuous run before the compares.
 #
-# informix-pipeline lands append-only change logs (bronze). informix-silver-pipeline
-# (tests/cycles/informix_silver.sql) builds the current tables from them, and the compares
-# read silver. Silver runs while bronze is stopped: a full refresh right after bronze's full
-# refresh (run 1, stopped part-way by the resume test or not), since that emptied the
-# change logs silver's streams read; an update after the cycle's last bronze update; and
-# one after the extra run. Its updates go to the events with the label of the bronze run
-# they follow.
+# informix-pipeline lands append-only change logs (bronze). informix-changes-pipeline
+# (cycles/informix_changes.py) keeps each whole across bronze full refreshes, as
+# <table>_changes with each refresh's corrections, and informix-silver-pipeline
+# (cycles/informix_silver.sql) builds the current tables from those; the compares read
+# silver. They run in the order of the Informix bronze job (cycles/informix_bronze_job.json),
+# one at a time: a changes update at the start of each cycle, so that it has read everything
+# bronze holds before bronze's full refresh empties it, and after every bronze update; and
+# silver updates only, never a full refresh, after the cycle's last bronze run and after the
+# extra run. Their updates go to the events with the label of the bronze run they follow.
+# Unlike the job, a cycle runs no bronze update before the full refresh: the container
+# restart has rebuilt testdb by then, so the refresh's corrections carry the whole
+# difference between the previous cycle's end and the rebuilt testdb, as the job's do when
+# its catch-up fails.
 #
 # With resume_test=true (the default) the full refresh is stopped on purpose, part-way
 # through the index-ordered snapshot of RESUME_TABLE: as soon as that scan has recorded a few
@@ -24,7 +30,9 @@
 # carries the time its scan began, which is before the second update started only if that
 # update took the first one's scan up. The outcome is part of the cycle's verdict (NO RESUME
 # when the second update started the scan over), next to the compares, which show that the
-# resumed snapshot and the stream still add up.
+# resumed snapshot and the stream still add up. The changes update after the stopped refresh
+# holds every table, reading nothing of its partial snapshot; the one after the update that
+# resumed it adds the snapshot and the refresh's corrections.
 #
 # Every pipeline start and end, each cycle's verdict and the final summary go to the run's
 # output and to main.informix_cycles.events / main.informix_cycles.cycles. The Informix side
@@ -64,7 +72,8 @@
 # renames the connector's wheel. Smoke runs do it too.
 #
 # Parameters: cycles, triggered_minutes (default 35, counted from the workload's start; the
-# workload runs 30), pipeline_name (default informix-pipeline), silver_pipeline_name (default
+# workload runs 30), pipeline_name (default informix-pipeline), changes_pipeline_name
+# (default informix-changes-pipeline), silver_pipeline_name (default
 # informix-silver-pipeline), stop_on_mismatch (default true), restart_on_stall (default true),
 # resume_test (default true), staging_location (the connection's snapshot.staging.location,
 # where the scan's progress is read from; without access to it the resume test is skipped),
@@ -88,6 +97,7 @@ dbutils.widgets.text("cycles", "5")
 dbutils.widgets.text("triggered_minutes", "35")
 dbutils.widgets.dropdown("smoke", "false", ["false", "true"])
 dbutils.widgets.text("pipeline_name", "informix-pipeline")
+dbutils.widgets.text("changes_pipeline_name", "informix-changes-pipeline")
 dbutils.widgets.text("silver_pipeline_name", "informix-silver-pipeline")
 dbutils.widgets.dropdown("stop_on_mismatch", "true", ["true", "false"])
 dbutils.widgets.dropdown("restart_on_stall", "true", ["true", "false"])
@@ -100,6 +110,7 @@ TRIGGERED_SECONDS = int(float(dbutils.widgets.get("triggered_minutes")) * 60)
 UPDATE_CAP_SECONDS = 3600
 SMOKE = dbutils.widgets.get("smoke") == "true"
 PIPELINE_NAME = dbutils.widgets.get("pipeline_name")
+CHANGES_PIPELINE_NAME = dbutils.widgets.get("changes_pipeline_name")
 SILVER_PIPELINE_NAME = dbutils.widgets.get("silver_pipeline_name")
 STOP_ON_MISMATCH = dbutils.widgets.get("stop_on_mismatch") == "true"
 RESTART_ON_STALL = dbutils.widgets.get("restart_on_stall") == "true"
@@ -250,10 +261,11 @@ def _pipeline(name):
     return {"name": name, "id": named[0], "base": base, "target": target}
 
 
-# Bronze lands the change logs and holds the resume test's snapshot rows; silver builds
-# the current tables from them, which the compares read. The helpers below take a
-# pipeline (p) and default to bronze.
+# Bronze lands the change logs and holds the resume test's snapshot rows; changes keeps
+# them across bronze's full refreshes; silver builds the current tables from those, which
+# the compares read. The helpers below take a pipeline (p) and default to bronze.
 BRONZE = _pipeline(PIPELINE_NAME)
+CHANGES = _pipeline(CHANGES_PIPELINE_NAME)
 SILVER = _pipeline(SILVER_PIPELINE_NAME)
 PIPELINE_ID, BASE, TARGET = BRONZE["id"], BRONZE["base"], BRONZE["target"]
 
@@ -347,8 +359,9 @@ def stop_and_wait(timeout=1200, p=None):
     raise RuntimeError(f"pipeline {p['name']} did not reach IDLE within {timeout}s ({state})")
 
 
-def stop_both():
+def stop_all():
     stop_and_wait(p=BRONZE)
+    stop_and_wait(p=CHANGES)
     stop_and_wait(p=SILVER)
 
 
@@ -427,14 +440,24 @@ def run_for(cycle, label, update_id, seconds, from_creation=True, p=None):
     return state
 
 
-def silver_run(cycle, label, full_refresh=False):
-    # One silver update to its end, while bronze is stopped (see the top). The events carry
-    # the label of the bronze run it follows; "silver" in the update type tells them apart.
-    kind = "triggered full-refresh silver" if full_refresh else "triggered silver"
-    event(cycle, "starting", f"{label}: starting {kind} update")
-    update_id = start_update(cycle, label, full_refresh, p=SILVER)
-    event(cycle, "started", f"{label}: started {kind} update {update_id}")
+def silver_run(cycle, label):
+    # One silver update to its end, while bronze and changes are stopped (see the top). The
+    # events carry the label of the bronze run it follows; "silver" in the update type tells
+    # them apart. Never a full refresh: silver reads the changes tables, which keep the
+    # change logs across bronze's full refreshes.
+    event(cycle, "starting", f"{label}: starting triggered silver update")
+    update_id = start_update(cycle, label, p=SILVER)
+    event(cycle, "started", f"{label}: started triggered silver update {update_id}")
     run_for(cycle, label, update_id, UPDATE_CAP_SECONDS, p=SILVER)
+
+
+def changes_run(cycle, label):
+    # One changes update to its end, after the bronze run it follows (see the top); "changes"
+    # in the update type tells it apart.
+    event(cycle, "starting", f"{label}: starting triggered changes update")
+    update_id = start_update(cycle, label, p=CHANGES)
+    event(cycle, "started", f"{label}: started triggered changes update {update_id}")
+    run_for(cycle, label, update_id, UPDATE_CAP_SECONDS, p=CHANGES)
 
 
 # COMMAND ----------
@@ -793,7 +816,11 @@ def pipeline_runs(cycle, workload_started):
     # started after the workload had ended (it alone reads the workload's last changes).
     event(cycle, "cycle", "pipeline runs starting")
     set_continuous(cycle, False)
+    set_continuous(cycle, False, p=CHANGES)
     set_continuous(cycle, False, p=SILVER)
+    # Before bronze's full refresh empties the change logs, the changes pipeline must have
+    # read every row they hold; it refuses the refresh's corrections otherwise.
+    changes_run(cycle, "catch-up")
     deadline = workload_started + TRIGGERED_SECONDS
     stopped = None
     after_workload = False
@@ -817,15 +844,14 @@ def pipeline_runs(cycle, workload_started):
             if stopped:
                 if stopped["state"] == "FAILED":
                     fail_pipeline(cycle, f"run {run}", update_id)
-                # Silver's full refresh follows bronze's, stopped part-way or not.
-                silver_run(cycle, f"run {run}", full_refresh=True)
+                # Holds every table: the stopped refresh's snapshot is partial.
+                changes_run(cycle, f"run {run}")
                 run += 1
                 continue
         run_for(cycle, f"run {run}", update_id, UPDATE_CAP_SECONDS)
         if stopped and run == 2:
             RESUME_RESULTS[cycle] = resume_check(cycle, stopped, update_id)
-        if full_refresh:
-            silver_run(cycle, f"run {run}", full_refresh=True)
+        changes_run(cycle, f"run {run}")
         run += 1
     silver_run(cycle, f"run {run - 1}")
 
@@ -839,6 +865,7 @@ def extra_run(cycle):
     event(cycle, "started", f"extra run: started triggered update {update_id}")
     cdc = watch_cdc(cycle, "extra run", update_id)
     run_for(cycle, "extra run", update_id, UPDATE_CAP_SECONDS)
+    changes_run(cycle, "extra run")
     silver_run(cycle, "extra run")
     return update_id, cdc
 
@@ -849,6 +876,7 @@ def restart_run(cycle):
     update_id = start_update(cycle, "restart run")
     event(cycle, "started", f"restart run: started triggered update {update_id}")
     run_for(cycle, "restart run", update_id, UPDATE_CAP_SECONDS)
+    changes_run(cycle, "restart run")
     silver_run(cycle, "restart run")
 
 
@@ -931,7 +959,7 @@ def data_compare(cycle):
 install_built_wheels()
 if SMOKE:
     event(0, "smoke", f"SSM: {ssm('echo ok').strip()}")
-    for each in (BRONZE, SILVER):
+    for each in (BRONZE, CHANGES, SILVER):
         state = pipeline_state(each)
         event(
             0,
@@ -969,10 +997,10 @@ summary = []
 restarted = []
 for cycle in range(1, CYCLES + 1):
     event(cycle, "cycle", f"cycle {cycle} of {CYCLES} starting")
-    stop_both()
+    stop_all()
     workload_started = restart_container(cycle)
     pipeline_runs(cycle, workload_started)
-    stop_both()
+    stop_all()
     event(cycle, "counts", "comparing counts")
     first, counts_ok, _ = count_compare(cycle)
     final, extra, stall, restart = first, False, None, False
@@ -980,7 +1008,7 @@ for cycle in range(1, CYCLES + 1):
         event(cycle, "counts", f"counts differ: {first}; one more triggered run")
         extra = True
         extra_id, cdc = extra_run(cycle)
-        stop_both()
+        stop_all()
         event(cycle, "counts", "comparing counts after the extra run")
         final, counts_ok, _ = count_compare(cycle)
         if not counts_ok:
@@ -990,7 +1018,7 @@ for cycle in range(1, CYCLES + 1):
             restarted.append(cycle)
             restart_engine(cycle)
             restart_run(cycle)
-            stop_both()
+            stop_all()
             event(cycle, "counts", "comparing counts after the engine restart")
             final, counts_ok, _ = count_compare(cycle)
     event(cycle, "data", "comparing data")
@@ -1021,8 +1049,8 @@ for cycle in range(1, CYCLES + 1):
             cycle,
             "cancel",
             f"cycle {cycle} {verdict}: cancelling cycles {cycle + 1}-{CYCLES} so it can be "
-            f"diagnosed; the container is not restarted and pipelines {PIPELINE_NAME} and "
-            f"{SILVER_PIPELINE_NAME} stay stopped"
+            f"diagnosed; the container is not restarted and pipelines {PIPELINE_NAME}, "
+            f"{CHANGES_PIPELINE_NAME} and {SILVER_PIPELINE_NAME} stay stopped"
             + (
                 " (the engine was restarted for a CDC stall before the last compare)"
                 if restart

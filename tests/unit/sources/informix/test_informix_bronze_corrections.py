@@ -296,9 +296,9 @@ def refresh(version: int, update: str, micros: int) -> changes_sql.Refresh:
 class PlanEpochTests(unittest.TestCase):
     CUTOFF = 1_000
 
-    def plan(self, refreshes, states=None, corrected=()):
+    def plan(self, refreshes, states=None, corrected=(), completed_starts=()):
         return changes_sql.plan_epoch(
-            refreshes, states or {}, {r.tag for r in corrected}, self.CUTOFF
+            refreshes, states or {}, list(completed_starts), {r.tag for r in corrected}, self.CUTOFF
         )
 
     def test_a_table_never_refreshed_reads_from_version_0(self):
@@ -347,6 +347,20 @@ class PlanEpochTests(unittest.TestCase):
         self.assertEqual(plan.first_uncorrected, failed)
         # Once the completed one is corrected, the failed one before it needs nothing.
         self.assertEqual(self.plan([done, failed, later], states, [done, later]).action, "steady")
+
+    def test_a_stopped_refresh_a_later_update_took_up_is_corrected(self):
+        # The cycles' resume test stops a full refresh part-way; the triggered update after
+        # it resumes the snapshot and completes. Its snapshot is then whole: corrected
+        # against the log before the stopped refresh, the flow reading from the refresh.
+        done = refresh(10, "cccccccc", 1_500)
+        stopped = refresh(15, "aaaaaaaa", 2_000)
+        states = {stopped.update_id: "CANCELED"}
+        self.assertEqual(self.plan([done, stopped], states, [done], [1_200]).action, "hold")
+        plan = self.plan([done, stopped], states, [done], [1_200, 2_500])
+        self.assertEqual(
+            (plan.action, plan.start_version, plan.tag, plan.old_version),
+            ("correct", 15, "aaaaaaaa", 14),
+        )
 
 
 def _functions():
