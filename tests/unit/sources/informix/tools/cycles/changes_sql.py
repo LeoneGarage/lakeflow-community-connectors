@@ -19,9 +19,11 @@ corrections make that whole log fold, as silver folds it, to what the new snapsh
   its snapshot rows, and at the epoch's start otherwise.
 
 Epochs: every row the changes pipeline writes carries EPOCH_COLUMN, the bronze epoch it
-came from: 0 before the table's first full refresh, then the refresh's commit time in
-microseconds (EpochPlan.epoch), which a recreated bronze table can't take back the way its
-Delta versions start over. Silver sequences by sequence_sql(): the epoch, then the LSN. A
+came from (EpochPlan.epoch): 0 for the epoch a changes table starts in, before any full
+refresh or from one before changes.correct_refreshes_after, so an epoch-0 snapshot row is
+the initial snapshot's; then each later refresh's commit time in microseconds, which a
+recreated bronze table can't take back the way its Delta versions start over. Silver
+sequences by sequence_sql(): the epoch, then the LSN. A
 refresh's rows then sort after every earlier epoch's even when Informix's LSNs went back,
 after a point-in-time restore or on another instance, and a bronze full refresh is all
 such a rewind needs. Within an epoch, LSNs still order the rows: a rewind bronze resumed
@@ -89,6 +91,21 @@ def bronze_name(changes_table: str, bronze_suffix: str = "") -> str:
     return changes_table[: -len(CHANGES_SUFFIX)] + bronze_suffix
 
 
+def silver_tables_of(sqls: list[str]) -> dict[str, tuple[str, ...] | None]:
+    """silver_tables over several files of one silver pipeline (newhealth's keyed tables
+    are in one file, its keyless count histories in another): a table keyed in any file is
+    keyed, by the same keys wherever it is."""
+
+    merged: dict[str, tuple[str, ...] | None] = {}
+    for sql in sqls:
+        for table, keys in silver_tables(sql).items():
+            known = merged.get(table)
+            if keys is not None and known is not None and known != keys:
+                raise ValueError(f"{table} is read by two sets of keys: {known} and {keys}")
+            merged[table] = known if keys is None else keys
+    return dict(sorted(merged.items()))
+
+
 def silver_tables(sql: str) -> dict[str, tuple[str, ...] | None]:
     """Each table the silver SQL reads from ${bronze_schema}, with the keys its AUTO CDC
     flows read it by, or None for a table silver folds without a key."""
@@ -138,7 +155,9 @@ class EpochPlan:
       must not go on.
 
     ``epoch`` is what the flow from bronze and the corrections write in EPOCH_COLUMN: 0
-    before any refresh, else the latest refresh's commit time in microseconds.
+    before any refresh, or when the latest came before changes.correct_refreshes_after (the
+    epoch the changes table starts in); else the latest refresh's commit time in
+    microseconds.
     """
 
     action: str
@@ -148,10 +167,7 @@ class EpochPlan:
     latest: Refresh | None = None
     first_uncorrected: Refresh | None = None
     note: str = ""
-
-    @property
-    def epoch(self) -> int:
-        return self.latest.micros if self.latest is not None else 0
+    epoch: int = 0
 
 
 def plan_epoch(
@@ -180,8 +196,9 @@ def plan_epoch(
         r.version for r in ordered if r.micros <= correct_after_micros or r.tag in corrected_tags
     ]
     pending = [r for r in ordered if r.version > max(done, default=-1)]
+    epoch = latest.micros if latest.micros > correct_after_micros else 0
     if not pending:
-        return EpochPlan("steady", latest.version, latest.tag, latest=latest)
+        return EpochPlan("steady", latest.version, latest.tag, latest=latest, epoch=epoch)
     state = update_states.get(latest.update_id)
     if state == "COMPLETED" or any(start > latest.micros for start in completed_starts):
         return EpochPlan(
@@ -191,6 +208,7 @@ def plan_epoch(
             old_version=pending[0].version - 1,
             latest=latest,
             first_uncorrected=pending[0],
+            epoch=epoch,
         )
     if state in ("FAILED", "CANCELED"):
         return EpochPlan(
@@ -200,6 +218,7 @@ def plan_epoch(
             latest=latest,
             first_uncorrected=pending[0],
             note=f"the refresh {latest.update_id} is {state}: its partial snapshot is not read",
+            epoch=epoch,
         )
     return EpochPlan(
         "wait",
@@ -208,6 +227,7 @@ def plan_epoch(
         latest=latest,
         first_uncorrected=pending[0],
         note=f"the refresh {latest.update_id} is {state or 'not in the bronze event log'}",
+        epoch=epoch,
     )
 
 

@@ -4,12 +4,6 @@
 # how many d rows the refresh would add, or why the pipeline would refuse it (an old log
 # that doesn't fold, malformed LSNs, or a corrected log that doesn't fold to the new state).
 #
-# It ends by printing initial_snapshot_lsn_limit: the lowest LSN, but for deletes, of the
-# rows the refreshes landed. A silver history that dates the initial snapshot's r rows from
-# the beginning of time (the newhealth silver SQL) takes it, from the first refresh the
-# changes pipeline carries on, as the pipeline parameter below which an r row is the
-# initial snapshot's. LSNs are the server's, so one value serves every table.
-#
 # Run as a one-time serverless spark_python_task from the folder that holds changes_sql.py.
 # Named *_test* so the connector's merge and wheel leave it out.
 import argparse
@@ -21,7 +15,9 @@ import changes_sql
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="dry run of the changes pipeline's corrections")
     parser.add_argument("--bronze-schema", required=True, help="catalog.schema of bronze")
-    parser.add_argument("--silver-sql", required=True, help="the silver pipeline's SQL file")
+    parser.add_argument(
+        "--silver-sql", required=True, help="the silver pipeline's SQL file(s), comma-separated"
+    )
     parser.add_argument("--bronze-suffix", default="", help="what bronze table names end in")
     parser.add_argument("--tables", default="", help="comma-separated changes tables")
     args = parser.parse_args(argv)
@@ -29,8 +25,11 @@ def main(argv: list[str] | None = None) -> int:
     from pyspark.sql import SparkSession  # pylint: disable=import-outside-toplevel
 
     spark = SparkSession.builder.getOrCreate()
-    with open(args.silver_sql, encoding="utf-8") as handle:
-        tables = changes_sql.silver_tables(handle.read())
+    sqls = []
+    for path in (p.strip() for p in args.silver_sql.split(",") if p.strip()):
+        with open(path, encoding="utf-8") as handle:
+            sqls.append(handle.read())
+    tables = changes_sql.silver_tables_of(sqls)
     only = {name.strip() for name in args.tables.split(",") if name.strip()}
     if only - set(tables):
         raise SystemExit(f"not in the silver SQL: {sorted(only - set(tables))}")
@@ -46,7 +45,7 @@ def main(argv: list[str] | None = None) -> int:
         fields = spark.sql(f"SELECT * FROM {source}").schema.fields
         return [(field.name, field.dataType.simpleString()) for field in fields]
 
-    failed, limits = [], []
+    failed = []
     for changes, keys in tables.items():
         if only and changes not in only:
             continue
@@ -83,20 +82,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{label}: REFUSED: {str(error).splitlines()[0][:400]}")
             failed.append(changes)
             continue
-        floor = spark.sql(
-            "SELECT min(least(_informix_commit_lsn, _informix_change_lsn)) AS lsn FROM "
-            f"{bronze} WHERE _informix_op <> 'd' AND greatest(_informix_commit_lsn, "
-            "_informix_change_lsn) > (SELECT max(greatest(_informix_commit_lsn, "
-            f"_informix_change_lsn)) FROM {old_source})"
-        ).first()["lsn"]
-        if floor is not None:
-            limits.append(floor)
         print(f"{label}: {count} corrections")
-    if limits:
-        print(
-            f"initial_snapshot_lsn_limit: {min(limits)} (the refreshes' lowest LSN but for "
-            "deletes: the silver pipeline parameter, from the first carried refresh on)"
-        )
     if failed:
         print(f"REFUSED: {', '.join(failed)}")
         return 1

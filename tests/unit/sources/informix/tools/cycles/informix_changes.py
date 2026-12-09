@@ -13,10 +13,11 @@ For each table silver reads (its SQL file names them, and the keys it folds them
   stream fails on a refresh that drops a column or changes a type, where a new one reads
   only the new schema. Between refreshes an added column or a widened type flows through
   (pipelines.enableTypeWidening and allowSourceColumnTypeChange on this pipeline). Each
-  row it writes carries _changes_epoch (changes_sql.EPOCH_COLUMN): 0 before any refresh,
-  then the refresh's commit time in microseconds. Silver sequences by the epoch, then the
-  LSN (changes_sql.sequence_sql), so a refresh's rows come after every earlier epoch's,
-  even when the source's LSNs went back (a point-in-time restore, another instance).
+  row it writes carries _changes_epoch (changes_sql.EPOCH_COLUMN): 0 for the epoch the
+  changes table starts in, then each later refresh's commit time in microseconds. Silver
+  sequences by the epoch, then the LSN (changes_sql.sequence_sql), so a refresh's rows come
+  after every earlier epoch's, even when the source's LSNs went back (a point-in-time
+  restore, another instance).
 - For a refresh not yet corrected (after changes.correct_refreshes_after, and whose
   corrections flow hasn't completed), a run-once flow that appends the corrections
   (changes_sql.corrections_sql), from the bronze version before the first refresh not yet
@@ -46,7 +47,8 @@ would read the new snapshot without its corrections.
 
 Configuration (pipeline parameters):
 - bronze_schema: catalog.schema of the bronze tables; the changes tables go there too.
-- changes.silver_sql: the silver pipeline's SQL file, as a /Workspace path.
+- changes.silver_sql: the silver pipeline's SQL file, as a /Workspace path, or several of
+  them comma-separated (a table keyed in any is keyed).
 - changes.bronze_suffix: what the bronze table names end in beyond the table's own
   (_log on demo1, as in newhealth: tw201_log's changes table is tw201_changes).
 - changes.bronze_event_log: the bronze pipeline's event log table.
@@ -241,8 +243,12 @@ def _define(changes: str, keys, bronze: Bronze, plan, types: dict[str, str]) -> 
         return _cast(_sql(query), types)
 
 
-with open(SILVER_SQL, encoding="utf-8") as handle:
-    TABLES = changes_sql.silver_tables(handle.read())
+# One silver SQL file, or several of one pipeline, comma-separated (newhealth's).
+_silver_sqls = []
+for _path in (path.strip() for path in SILVER_SQL.split(",") if path.strip()):
+    with open(_path, encoding="utf-8") as handle:
+        _silver_sqls.append(handle.read())
+TABLES = changes_sql.silver_tables_of(_silver_sqls)
 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
     BRONZES = dict(zip(TABLES, pool.map(_bronze, TABLES)))
 TYPES = _target_types()

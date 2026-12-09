@@ -163,6 +163,16 @@ class NamesTests(unittest.TestCase):
         notebook = (_TOOLS / "informix_cycles_job_test_tool.py").read_text()
         self.assertIn('BRONZE_SUFFIX = "_log"', notebook)
 
+    def test_several_silver_files_merge_their_tables_keyed_wherever_keyed(self):
+        keyed = "FROM STREAM(${bronze_schema}.a_changes)\nKEYS (k)\n"
+        keyless = "FROM ${bronze_schema}.b_changes\nFROM ${bronze_schema}.a_changes\n"
+        self.assertEqual(
+            changes_sql.silver_tables_of([keyless, keyed]), {"a_changes": ("k",), "b_changes": None}
+        )
+        other = "FROM STREAM(${bronze_schema}.a_changes)\nKEYS (j)\n"
+        with self.assertRaisesRegex(ValueError, "two sets of keys"):
+            changes_sql.silver_tables_of([keyed, other])
+
     def test_flows_reading_one_table_must_agree_on_its_keys(self):
         clash = (
             "FROM STREAM(${bronze_schema}.t)\nKEYS (a)\n"
@@ -417,9 +427,12 @@ class PlanEpochTests(unittest.TestCase):
         self.assertEqual(self.plan([r1], {r1.update_id: "COMPLETED"}, [r1]).action, "steady")
         old = refresh(9, "bbbbbbbb", 500)
         plan = self.plan([old], {})
+        # A refresh before the cutoff is the epoch the changes table starts in: epoch 0, so
+        # its snapshot rows are the initial snapshot's.
         self.assertEqual(
-            (plan.action, plan.start_version, plan.tag, plan.epoch), ("steady", 9, "bbbbbbbb", 500)
+            (plan.action, plan.start_version, plan.tag, plan.epoch), ("steady", 9, "bbbbbbbb", 0)
         )
+        self.assertEqual(self.plan([r1], {r1.update_id: "COMPLETED"}, [r1]).epoch, 2_000)
 
     def test_a_running_or_unknown_refresh_waits(self):
         r1 = refresh(15, "aaaaaaaa", 2_000)
