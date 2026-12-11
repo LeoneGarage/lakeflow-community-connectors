@@ -66,6 +66,16 @@
 # stopped short shows no stall, as the sessions find nothing to read or read on, and ends
 # MISMATCH without a restart. restart_on_stall=false records a stall and does not restart.
 #
+# A cycle that still differs without a stall is checked for stuck reads in bronze's last
+# update (the extra run's, else the cycle's last): tables whose reads ended where the update
+# started them while another table of the same update read on past that position. Each
+# table starts an update where the last left it, so such a table had changes or log it never
+# got to, and the update reported it done short of its boundary; a quiet table goes on to the
+# boundary with the rest. The cycle then ends STUCK READS instead of MISMATCH, its event and
+# result naming the tables, where they stopped and how far the others got, and cancels the
+# cycles after it as a MISMATCH does. Seen on 2026-12-11: 25 of 32 tables stopped at one
+# position in the last two bronze updates of a cycle, the next update read them all on.
+#
 # Before anything else the notebook points informix-pipeline's environment at the connector
 # and framework wheels in the wheelhouse/ of the repository copy its source file is in (the
 # Git folder on demo1): the pipeline installs the connector from them, and a version bump
@@ -711,6 +721,61 @@ def stall_check(cycle, update_id, cdc):
     return found
 
 
+def _position(lsn):
+    return f"{lsn >> 32}:0x{lsn & 0xFFFFFFFF:08X}"
+
+
+def stuck_in(flows):
+    # Of ``flows`` (table, where its first batch started, where its last batch ended: the
+    # commit LSNs of one bronze update), the tables that ended where they started while
+    # another table of the update read on past that position, and how far the others got.
+    # Each table of the update starts where the last left it, so a table that ends there
+    # while another reads on past it had changes or log it never got to: the update
+    # reported done with it short of its boundary. (A quiet table goes on to the boundary
+    # with the rest.) None when no table did.
+    moved_to = max((end for _, start, end in flows if end > start), default=None)
+    if moved_to is None:
+        return None
+    stuck = sorted((table, start) for table, start, end in flows if end == start < moved_to)
+    if not stuck:
+        return None
+    return {
+        "tables": [table for table, _ in stuck],
+        "positions": sorted({_position(start) for _, start in stuck}),
+        "moved": sorted(table for table, start, end in flows if end > start),
+        "moved_to": _position(moved_to),
+    }
+
+
+def stuck_reads(cycle, update_id):
+    # Stuck reads in a bronze update (see stuck_in), from its event log. What was found,
+    # for the cycle's result, or None.
+    first, last = {}, {}
+    for row in spark.sql(
+        "SELECT origin.flow_name f, CAST(details:stream_progress AS STRING) p "
+        f"FROM event_log('{BRONZE['id']}') "
+        f"WHERE origin.update_id = '{update_id}' AND event_type = 'stream_progress' "
+        "ORDER BY timestamp"
+    ).collect():
+        progress = json.loads(json.loads(row["p"])["progress_json"])
+        source = progress["sources"][0]
+        start = int((source.get("startOffset") or {}).get("commit_lsn") or 0)
+        end = int((source.get("endOffset") or {}).get("commit_lsn") or 0)
+        table = row["f"].split(".")[-1].removeprefix("source_").removesuffix("_append_flow")
+        first.setdefault(table, start)
+        last[table] = end
+    found = stuck_in([(table, first[table], last[table]) for table in first])
+    if found:
+        event(
+            cycle,
+            "stuck",
+            f"stuck reads: {len(found['tables'])} table(s) ended bronze update {update_id} where "
+            f"it started them ({', '.join(found['positions'])}) while "
+            f"{len(found['moved'])} read on to {found['moved_to']}: " + ", ".join(found["tables"]),
+        )
+    return found
+
+
 def restart_engine(cycle):
     # Every Informix connection drops, so both pipelines are stopped first (the main loop).
     event(
@@ -1006,7 +1071,8 @@ for cycle in range(1, CYCLES + 1):
     stop_all()
     event(cycle, "counts", "comparing counts")
     first, counts_ok, _ = count_compare(cycle)
-    final, extra, stall, restart = first, False, None, False
+    final, extra, stall, restart, stuck = first, False, None, False, None
+    extra_id = None
     if not counts_ok:
         event(cycle, "counts", f"counts differ: {first}; one more triggered run")
         extra = True
@@ -1028,9 +1094,15 @@ for cycle in range(1, CYCLES + 1):
     line, data_ok, details = data_compare(cycle)
     if stall:
         details = [*details, {"cdc_stall": stall, "engine_restarted": restart}]
+    if not (counts_ok and data_ok) and not stall:
+        # Tables bronze's last update ended where it started them while others read on
+        # (see the top): the extra run's, else the cycle's last.
+        stuck = stuck_reads(cycle, extra_id or latest_update())
+    if stuck:
+        details = [*details, {"stuck_reads": stuck}]
     resume = RESUME_RESULTS.get(cycle)
     if not (counts_ok and data_ok):
-        verdict = "MISMATCH"
+        verdict = "STUCK READS" if stuck else "MISMATCH"
     elif resume and resume.startswith("FAIL"):
         # The data is right, but the stopped snapshot was read again from its first row.
         verdict = "NO RESUME"
@@ -1041,6 +1113,12 @@ for cycle in range(1, CYCLES + 1):
         + (" | extra triggered run, then" if extra else "")
         + (" | CDC stall: engine restarted, one more triggered run, then" if restart else "")
         + (" | CDC stall (engine not restarted)" if stall and not restart else "")
+        + (
+            f" | stuck reads: {len(stuck['tables'])} table(s) ended bronze's last update where "
+            f"it started them while {len(stuck['moved'])} read on to {stuck['moved_to']}"
+            if stuck
+            else ""
+        )
         + f" | count compare: {final} | {line}"
         + (f" | resume: {resume}" if resume else "")
     )
