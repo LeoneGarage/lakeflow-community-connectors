@@ -26,12 +26,13 @@ For each table silver reads (its SQL file names them, and the keys it folds them
   target, which never happens here.
 
 changes_sql.plan_epoch decides, for each table, from bronze's history and event log:
-- a refresh whose update failed or was cancelled, with no bronze update completed since,
-  leaves a partial snapshot: the table is held, its flow from bronze replaced by a
-  run-once flow that appends nothing (SDP refuses a streaming table without a flow), so
-  nothing reads the partial snapshot. Whatever then completes it, a triggered update that
-  resumes the stopped snapshot or another refresh, is corrected against the log before
-  the failed refresh;
+- a refresh whose update failed or was cancelled, with no bronze update since that read
+  the table to the end (every flow writing it completed: a bronze update of other selected
+  tables doesn't count), leaves a partial snapshot: the table is held, its flow from bronze
+  replaced by a run-once flow that appends nothing (SDP refuses a streaming table without a
+  flow), so nothing reads the partial snapshot. Whatever then completes it, a triggered
+  update that resumes the stopped snapshot or another refresh, is corrected against the
+  log before the failed refresh;
 - a refresh still running fails the update: its snapshot isn't whole yet.
 Before a refresh's corrections, a changes update must have started after the bronze
 table's last commit before the first uncorrected refresh and completed (this pipeline's
@@ -156,6 +157,26 @@ def _updates(event_log: str) -> list:
     )
 
 
+def _flows(event_log: str) -> list:
+    # Every status each flow reported in each update, with its output table and when the
+    # update began: changes_sql.table_completions folds them into the updates that read a
+    # table to the end. A flow's definition names its output table.
+    return _rows_or_none(
+        "WITH starts AS (SELECT origin.update_id AS update_id, "
+        "unix_micros(min(timestamp)) AS started_micros "
+        f"FROM {event_log} WHERE event_type = 'update_progress' GROUP BY 1), "
+        "targets AS (SELECT DISTINCT origin.update_id AS update_id, origin.flow_name AS flow, "
+        "CAST(details:flow_definition.output_dataset AS STRING) AS target "
+        f"FROM {event_log} WHERE event_type = 'flow_definition'), "
+        "ends AS (SELECT origin.update_id AS update_id, origin.flow_name AS flow, "
+        "collect_set(CAST(details:flow_progress.status AS STRING)) AS statuses "
+        f"FROM {event_log} WHERE event_type = 'flow_progress' "
+        "AND details:flow_progress.status IS NOT NULL GROUP BY 1, 2) "
+        "SELECT targets.target, ends.update_id, starts.started_micros, ends.statuses FROM ends "
+        "JOIN targets USING (update_id, flow) JOIN starts USING (update_id)"
+    )
+
+
 def _corrected_tags() -> dict[str, set[str]]:
     # The refreshes each table's corrections flow has completed for, by the flow's name:
     # <table>_changes_corrections_<tag>.
@@ -255,13 +276,13 @@ TYPES = _target_types()
 correct_after = _sql(f"SELECT unix_micros(TIMESTAMP'{CORRECT_AFTER}') AS m").first()["m"]
 bronze_updates = _updates(BRONZE_EVENT_LOG)
 states = {row["update_id"]: row["final"] for row in bronze_updates}
-completed_starts = [row["started_micros"] for row in bronze_updates if row["final"] == "COMPLETED"]
+completions = changes_sql.table_completions(_flows(BRONZE_EVENT_LOG), states)
 corrected = _corrected_tags() if OWN_EVENT_LOG else {}
 PLANS = {
     changes: changes_sql.plan_epoch(
         BRONZES[changes].refreshes,
         states,
-        completed_starts,
+        completions.get(changes_sql.normalized_name(BRONZES[changes].table), {}),
         corrected.get(changes, set()),
         correct_after,
     )

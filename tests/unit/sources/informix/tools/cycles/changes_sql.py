@@ -39,6 +39,7 @@ with raise_error when:
   state.
 """
 
+import collections
 import re
 from dataclasses import dataclass
 
@@ -146,11 +147,11 @@ class EpochPlan:
       it, and a run-once flow adds the corrections, computed against ``old_version``: the
       bronze version before the first refresh not yet corrected, which a failed refresh
       before the latest leaves earlier than the latest's own predecessor.
-    - ``hold``: the latest refresh failed or was cancelled and no bronze update has
-      completed since, so bronze holds a partial snapshot. No flow reads it. Whatever
-      completes it, a later triggered update that takes the stopped snapshot up (the
-      connector resumes it) or another refresh, is corrected against the log before this
-      refresh.
+    - ``hold``: the latest refresh failed or was cancelled and no bronze update has read
+      the table to the end since, so bronze holds a partial snapshot. No flow reads it.
+      Whatever completes it, a later triggered update that takes the stopped snapshot up
+      (the connector resumes it) or another refresh, is corrected against the log before
+      this refresh.
     - ``wait``: the latest refresh is still running, or its update is unknown: the update
       must not go on.
 
@@ -170,23 +171,68 @@ class EpochPlan:
     epoch: int = 0
 
 
+def normalized_name(name: str) -> str:
+    """A table name as compared here: lower case, without backquotes."""
+    return name.replace("`", "").lower()
+
+
+# A flow's statuses that show it didn't run in an update: left out of a selected-table
+# update, or not started before the update stopped.
+NOT_RUN = frozenset({"QUEUED", "EXCLUDED", "SKIPPED"})
+
+
+def table_completions(flows, update_states: dict[str, str]) -> dict[str, dict[str, int]]:
+    """For each table, the bronze updates that read it to the end: {update ID: when the
+    update began, in microseconds}.
+
+    ``flows`` has one entry per flow and update (from the bronze event log), each with
+    ``target`` (the flow's output table), ``update_id``, ``started_micros`` and
+    ``statuses`` (every status the flow reported in the update); ``update_states`` is each
+    update's final state. An update read a table to the end when every flow writing the
+    table ran in it and the update completed (a triggered update completes only once each
+    flow it ran has read everything; such a flow need not report COMPLETED itself), or when
+    every such flow reported COMPLETED (an update that failed on another table). A flow
+    that only reported QUEUED, EXCLUDED or SKIPPED didn't run: an update of other selected
+    tables, or one stopped before it started, leaves this table as it was. The flows are
+    what count: a retried update's event doesn't record the selection."""
+
+    found: dict[tuple[str, str], list[set[str]]] = collections.defaultdict(list)
+    starts: dict[str, int] = {}
+    for flow in flows:
+        if not flow["target"]:
+            continue
+        key = (normalized_name(flow["target"]), flow["update_id"])
+        found[key].append(set(flow["statuses"] or ()))
+        starts[flow["update_id"]] = flow["started_micros"]
+    completions: dict[str, dict[str, int]] = collections.defaultdict(dict)
+    for (target, update_id), statuses in found.items():
+        ran = all(status - NOT_RUN for status in statuses)
+        completed = all("COMPLETED" in status for status in statuses)
+        if statuses and (completed or (ran and update_states.get(update_id) == "COMPLETED")):
+            completions[target][update_id] = starts[update_id]
+    return dict(completions)
+
+
 def plan_epoch(
     refreshes: list[Refresh],
     update_states: dict[str, str],
-    completed_starts: list[int],
+    completions: dict[str, int],
     corrected_tags: set[str],
     correct_after_micros: int,
 ) -> EpochPlan:
     """The plan for a table from its refreshes, the final state of each bronze update
-    (``update_states``, from the bronze event log), when each completed bronze update
-    began (``completed_starts``, microseconds), the tags of the refreshes whose
-    corrections flow completed (from the changes pipeline's event log), and the time
-    before which a refresh needs none.
+    (``update_states``, from the bronze event log), the bronze updates that read this table
+    to the end and when each began (``completions``, from table_completions), the tags of
+    the refreshes whose corrections flow completed (from the changes pipeline's event log),
+    and the time before which a refresh needs none.
 
-    The latest refresh's snapshot is whole when its update completed, or when a bronze
-    update that began after it completed: a triggered update ends only once it has read
-    everything, a stopped snapshot included. (A continuous bronze update never completes,
-    so a failed refresh holds its table until the update stops.)"""
+    The latest refresh's snapshot is whole when its update completed, or read this table to
+    the end, or when a bronze update that began after it read this table to the end: a
+    triggered update's flow ends only once it has read everything, a stopped snapshot
+    included. Only an update that read this table counts: one that refreshed other tables
+    only (a selected-table refresh) leaves a failed refresh's partial snapshot as it was.
+    (A continuous bronze update never completes, so a failed refresh holds its table until
+    the update stops.)"""
 
     if not refreshes:
         return EpochPlan("start")
@@ -200,7 +246,11 @@ def plan_epoch(
     if not pending:
         return EpochPlan("steady", latest.version, latest.tag, latest=latest, epoch=epoch)
     state = update_states.get(latest.update_id)
-    if state == "COMPLETED" or any(start > latest.micros for start in completed_starts):
+    if (
+        state == "COMPLETED"
+        or latest.update_id in completions
+        or any(start > latest.micros for start in completions.values())
+    ):
         return EpochPlan(
             "correct",
             latest.version,

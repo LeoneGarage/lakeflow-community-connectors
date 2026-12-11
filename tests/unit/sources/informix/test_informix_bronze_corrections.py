@@ -399,9 +399,9 @@ def refresh(version: int, update: str, micros: int) -> changes_sql.Refresh:
 class PlanEpochTests(unittest.TestCase):
     CUTOFF = 1_000
 
-    def plan(self, refreshes, states=None, corrected=(), completed_starts=()):
+    def plan(self, refreshes, states=None, corrected=(), completions=None):
         return changes_sql.plan_epoch(
-            refreshes, states or {}, list(completed_starts), {r.tag for r in corrected}, self.CUTOFF
+            refreshes, states or {}, completions or {}, {r.tag for r in corrected}, self.CUTOFF
         )
 
     def test_a_table_never_refreshed_reads_from_version_0(self):
@@ -468,12 +468,70 @@ class PlanEpochTests(unittest.TestCase):
         done = refresh(10, "cccccccc", 1_500)
         stopped = refresh(15, "aaaaaaaa", 2_000)
         states = {stopped.update_id: "CANCELED"}
-        self.assertEqual(self.plan([done, stopped], states, [done], [1_200]).action, "hold")
-        plan = self.plan([done, stopped], states, [done], [1_200, 2_500])
+        before = {"u1": 1_200}
+        self.assertEqual(self.plan([done, stopped], states, [done], before).action, "hold")
+        plan = self.plan([done, stopped], states, [done], {**before, "u2": 2_500})
         self.assertEqual(
             (plan.action, plan.start_version, plan.tag, plan.old_version),
             ("correct", 15, "aaaaaaaa", 14),
         )
+
+    def test_a_failed_refresh_stays_held_through_updates_of_other_tables_only(self):
+        # A full refresh of tw060_log is cancelled part-way; a full refresh of tw201_log alone
+        # then completes. Its update never read tw060_log (its flow EXCLUDED), so tw060's
+        # partial snapshot is still held; an update that reads tw060 to the end takes it up.
+        flows = [
+            flow("whole", 1_200, "members.b.tw060_log", "RUNNING", "COMPLETED"),
+            flow("whole", 1_200, "members.b.tw201_log", "RUNNING", "COMPLETED"),
+            flow("cancelled", 1_900, "members.b.tw060_log", "QUEUED", "SKIPPED"),
+            flow("cancelled", 1_900, "members.b.tw201_log", "EXCLUDED"),
+            flow("other", 2_500, "members.b.tw060_log", "EXCLUDED"),
+            flow("other", 2_500, "members.b.tw201_log", "RUNNING", "COMPLETED"),
+            flow("other", 2_500, "source_tw060_append", "EXCLUDED"),
+            flow("other", 2_500, None, "RUNNING"),
+        ]
+        states = {"whole": "COMPLETED", "cancelled": "CANCELED", "other": "COMPLETED"}
+        completions = changes_sql.table_completions(flows, states)
+        self.assertEqual(completions["members.b.tw060_log"], {"whole": 1_200})
+        self.assertEqual(completions["members.b.tw201_log"], {"whole": 1_200, "other": 2_500})
+        cancelled = changes_sql.Refresh(15, "cancelled", 2_000)
+        held = self.plan([cancelled], states, (), completions["members.b.tw060_log"])
+        self.assertEqual(held.action, "hold")
+        # The next whole update: tw060's flow runs, reports no COMPLETED of its own (a
+        # streaming flow needn't), and the update completes.
+        flows.append(flow("next", 3_000, "members.b.tw060_log", "STARTING", "RUNNING"))
+        later = changes_sql.table_completions(flows, {**states, "next": "COMPLETED"})
+        plan = self.plan(
+            [cancelled], {**states, "next": "COMPLETED"}, (), later["members.b.tw060_log"]
+        )
+        self.assertEqual((plan.action, plan.old_version), ("correct", 14))
+
+    def test_a_flow_that_ran_counts_only_if_it_or_its_update_completed(self):
+        flows = [
+            # The refresh failed on another table; tw060_log's flow completed in it.
+            flow("refresh", 1_900, "`members`.`b`.`TW060_log`", "RUNNING", "COMPLETED"),
+            flow("refresh", 1_900, "members.b.tw201_log", "RUNNING", "FAILED"),
+            # A failed update in which tw060's flow ran but didn't complete.
+            flow("broken", 2_100, "members.b.tw060_log", "RUNNING"),
+            # Two flows writing one table: both must have run.
+            flow("pair", 2_200, "members.b.t", "RUNNING", "COMPLETED"),
+            flow("pair", 2_200, "members.b.t", "QUEUED", "EXCLUDED"),
+        ]
+        states = {"refresh": "FAILED", "broken": "FAILED", "pair": "COMPLETED"}
+        completions = changes_sql.table_completions(flows, states)
+        self.assertEqual(completions, {"members.b.tw060_log": {"refresh": 1_900}})
+        r1 = changes_sql.Refresh(15, "refresh", 2_000)
+        plan = self.plan([r1], states, (), completions["members.b.tw060_log"])
+        self.assertEqual(plan.action, "correct")
+
+
+def flow(update_id, started, target, *statuses):
+    return {
+        "update_id": update_id,
+        "started_micros": started,
+        "target": target,
+        "statuses": list(statuses),
+    }
 
 
 def _functions():

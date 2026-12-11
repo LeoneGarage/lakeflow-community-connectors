@@ -2,10 +2,11 @@
   "name": "Informix bronze",
   "max_concurrent_runs": 1,
   "parameters": [{"name": "full_refresh", "default": "false"}],
+  "environments": [{"environment_key": "default", "spec": {"environment_version": "2"}}],
   "tasks": [
     {
       "task_key": "is_full_refresh",
-      "condition_task": {"op": "EQUAL_TO", "left": "{{job.parameters.full_refresh}}", "right": "true"}
+      "condition_task": {"op": "NOT_EQUAL", "left": "{{job.parameters.full_refresh}}", "right": "false"}
     },
     {
       "task_key": "bronze_update",
@@ -36,7 +37,11 @@
     {
       "task_key": "bronze_full_refresh",
       "depends_on": [{"task_key": "catch_up_changes"}],
-      "pipeline_task": {"pipeline_id": "<informix-pipeline id>", "full_refresh": true}
+      "environment_key": "default",
+      "spark_python_task": {
+        "python_file": "<Git folder>/tests/unit/sources/informix/tools/cycles/bronze_refresh_test_tool.py",
+        "parameters": ["--pipeline-id", "<informix-pipeline id>", "--tables", "{{job.parameters.full_refresh}}", "--suffix", "_log"]
+      }
     },
     {
       "task_key": "changes_with_corrections",
