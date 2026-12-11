@@ -84,6 +84,7 @@ from databricks.labs.community_connector.sources.informix.informix_registration 
 )
 from databricks.labs.community_connector.sources.informix.informix_shards import (
     _SHARED_CDC_SESSION_HOST,
+    _landing_records,
     _project_transaction,
     _schema_fingerprint,
     _shared_cdc_mode,
@@ -895,6 +896,9 @@ class _StreamMixin:
     def _read_stream_batch(self, table: Table, start: dict, options: dict[str, str], deletes: bool):
         checkpoint = _validated_offset(start)
         pipeline_scope = self._pipeline_scope(checkpoint)
+        # The table as this reader asked for it: the one its change records name, a shard's
+        # fan-out included, whatever layout the read then shapes them by.
+        read_table = table
         # A daemon reader owns this shard's Informix I/O: it supplies the schema, log
         # bounds, and change records, so a steady-state poll touches Informix for
         # nothing. A None view (daemon not ready yet, or a schema transition in flight)
@@ -1099,6 +1103,8 @@ class _StreamMixin:
                     options, "cdc.max.records", _DEFAULT_CDC_MAX_RECORDS, minimum=1, maximum=256
                 ),
                 table=table,
+                # Read past what the checkpoint already served (see read_changes).
+                after=int(checkpoint["commit_lsn"]),
             )
             table = self._refresh_table_schema(table, fingerprint)
             committed, caught_up, open_begin, reached = _transaction_batch(raw_records)
@@ -1187,6 +1193,30 @@ class _StreamMixin:
             projected = [
                 _coerce_variable_decimal_values(row, shape_table, options) for row in projected
             ]
+            if not projected and not spilled:
+                # A transaction this read consumes moves the checkpoint past every change in
+                # it, so one that holds this table's changes and lands nothing of them loses
+                # them for good, and silently: the batch is contiguous with the last, and
+                # nothing in the offsets or the event log shows it. Some changes land nothing
+                # by design (a DELETE on a keyed table's upsert channel, or on the append path
+                # with tombstones off; a change a row filter leaves out), and those are not
+                # counted. Any other means its records name the table in a form the shaping
+                # does not match, or the shaping dropped them: fail rather than move on.
+                landing = _landing_records(tx, (read_table, shape_table), deletes, tombstones)
+                if landing:
+                    # 500: Informix CDC for '{}' consumed transaction {} (LSN {} to {}), whose {}
+                    # change record(s) of the table each land a row, and shaped none of them;
+                    # the read fails rather than move its checkpoint past them
+                    raise InformixError(
+                        _m(
+                            500,
+                            table.exposed_name,
+                            tx.tx_id,
+                            tx.begin_lsn,
+                            tx.commit_lsn,
+                            landing,
+                        )
+                    )
             # Never split a transaction.  A single large transaction is
             # accepted; subsequent complete transactions wait for next poll.
             if output and len(output) + len(projected) > max_rows:
@@ -1225,6 +1255,23 @@ class _StreamMixin:
             if len(output) >= max_rows:
                 row_budget_reached = True
                 break
+        if consumed:
+            # Where the next read starts: Informix's restart rule is the lowest BEGINTX of
+            # every transaction not yet processed. The last consumed transaction's
+            # restart_lsn covers only those open when its COMMIT was read, while BEGINTX and
+            # COMMTX order only among themselves: a transaction this read left after it (the
+            # row budget, a spilled one or the trigger boundary stopped the loop), or one
+            # still open at the poll's end, can carry a BEGIN below that restart, its BEGIN
+            # and changes having come after the COMMIT. Restarted above its BEGIN, the read
+            # never got back the changes logged below the restart: rows lost between one
+            # batch and the next on a busy log, with every offset contiguous. Restarted at
+            # its BEGIN, the transactions already served there are left out by commit LSN.
+            unprocessed = [tx.begin_lsn for tx in recovered[consumed:]]
+            if open_begin is not None:
+                unprocessed.append(open_begin)
+            oldest = min(unprocessed, default=None)
+            if oldest is not None and oldest < int(end["begin_lsn"]):
+                end = {**end, "begin_lsn": str(oldest)}
         if (
             transition_lsn is not None
             and crossed_transition

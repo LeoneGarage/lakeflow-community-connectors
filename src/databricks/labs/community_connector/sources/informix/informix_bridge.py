@@ -264,6 +264,16 @@ class PurePythonInformixBridge(
             parser = CdcFrameParser(int(self.options.get("cdc.max.frame.bytes", str(16 << 20))))
             # Set by the connector for one poll (_read_changes_with_reconnect), else None.
             spill = getattr(self, "cdc_spill", None)
+            # The commit a stream's poll must read past, also set for one poll: its
+            # checkpoint's. A stream restarts at the oldest BEGIN it has yet to process,
+            # which can lie far below that commit, and the changes in between were all
+            # served already. Counted against cdc.max.records, they ended the poll at a
+            # moment with nothing open short of the checkpoint, every time: the reader got
+            # nothing it could serve and stayed where it was for good. Such a poll reads on
+            # until a later commit, or until the log goes idle, a poll bound stopping it as
+            # before.
+            after = getattr(self, "cdc_read_after", None)
+            passed = after is None
             records = []
             budget_records = 0
             halted = False
@@ -337,7 +347,7 @@ class PurePythonInformixBridge(
             # native boundary can make progress. An idle open transaction is
             # still bounded by Informix's TIMEOUT control frame.
             while (
-                (budget_records < budget or open_transactions)
+                (budget_records < budget or open_transactions or not passed)
                 and not halted
                 and empty_reads < 1
                 and not timed_out
@@ -441,6 +451,7 @@ class PurePythonInformixBridge(
                         budget_records += 1
                     if record["op"] == "COMMIT":
                         completed_transactions += 1
+                        passed = passed or int(record["lsn"]) > after
                         if until is not None and int(record["lsn"]) > until:
                             halted = True
                     if record["op"] == "BEGIN":
@@ -488,7 +499,7 @@ class PurePythonInformixBridge(
             # purpose, so its last cdc.read.bytes read can end inside the next record. Like a
             # truncated poll, it leaves that partial frame for the next poll, which
             # replays from the last complete transaction.
-            stopped_at_budget = budget_records >= budget and not open_transactions
+            stopped_at_budget = budget_records >= budget and not open_transactions and passed
             if parser.buffered_bytes and not (
                 timed_out or truncated or stopped_at_budget or halted
             ):

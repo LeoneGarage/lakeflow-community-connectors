@@ -12251,6 +12251,29 @@ def register_lakeflow_source(spark):
         return output
 
 
+    def _landing_records(
+        tx: CommittedTransaction, tables: Sequence[Table], deletes: bool, tombstones: bool
+    ) -> int:
+        # Docstring: How many of ``tx``'s change records for the table each land a row on this
+        # channel, whatever _project_transaction shapes them into: a DELETE on the delete
+        # channel; an INSERT or UPDATE on the upsert channel, and a DELETE there with
+        # tombstones on. ``tables`` are the forms of the table its records can name (the
+        # read's own, and the layout it shapes by). A row filter can leave any change out, so a
+        # filtered table has none it is sure of.
+
+        if any(table.row_filter is not None for table in tables):
+            return 0
+        if deletes:
+            ops = {"DELETE"}
+        else:
+            ops = {"INSERT", "UPDATE", *(("DELETE",) if tombstones else ())}
+        return sum(
+            1
+            for record in tx.records
+            if _operation(record) in ops and any(_record_matches(record, table) for table in tables)
+        )
+
+
     def _spilled_page_rows(read_page, part, page_index, tx, table, options, **shape):
         # Docstring: One spilled page's rows on one channel, shaped as _read_stream shapes an
         # in-memory transaction. ``tx`` is (tx_id, begin, commit, restart, commit time), ``shape``
@@ -22953,8 +22976,9 @@ def register_lakeflow_source(spark):
                 None,
             )
 
+        # pylint: disable-next=too-many-arguments
         def _read_changes_with_reconnect(
-            self, captures, restart, timeout_seconds, max_records, *, table: Table
+            self, captures, restart, timeout_seconds, max_records, *, table: Table, after=None
         ):
             # Docstring: Run one bounded CDC poll, retrying in place on a mid-read drop.
             #
@@ -22975,11 +22999,15 @@ def register_lakeflow_source(spark):
             # A lost connection-capacity lease (``ConnectionCapacityUnavailable``) is
             # not a transport drop and is never retried here; it propagates to the
             # capacity-aware handler.
+            #
+            # ``after`` is the commit a stream's poll must read past (its checkpoint's), or
+            # None: the bridge reads on past cdc.max.records until it has (see read_changes).
 
             attempt = 0
             while True:
                 # A fresh spill each attempt: a retried read writes its transactions' pages again.
                 self._bridge.cdc_spill = self._cdc_spill(captures)
+                self._bridge.cdc_read_after = after
                 try:
                     return self._bridge.read_changes(captures, restart, timeout_seconds, max_records)
                 except ConnectionCapacityUnavailable:
@@ -23018,6 +23046,7 @@ def register_lakeflow_source(spark):
                     attempt += 1
                 finally:
                     self._bridge.cdc_spill = None
+                    self._bridge.cdc_read_after = None
 
 
     ########################################################
@@ -24265,6 +24294,16 @@ def register_lakeflow_source(spark):
                 parser = CdcFrameParser(int(self.options.get("cdc.max.frame.bytes", str(16 << 20))))
                 # Set by the connector for one poll (_read_changes_with_reconnect), else None.
                 spill = getattr(self, "cdc_spill", None)
+                # The commit a stream's poll must read past, also set for one poll: its
+                # checkpoint's. A stream restarts at the oldest BEGIN it has yet to process,
+                # which can lie far below that commit, and the changes in between were all
+                # served already. Counted against cdc.max.records, they ended the poll at a
+                # moment with nothing open short of the checkpoint, every time: the reader got
+                # nothing it could serve and stayed where it was for good. Such a poll reads on
+                # until a later commit, or until the log goes idle, a poll bound stopping it as
+                # before.
+                after = getattr(self, "cdc_read_after", None)
+                passed = after is None
                 records = []
                 budget_records = 0
                 halted = False
@@ -24338,7 +24377,7 @@ def register_lakeflow_source(spark):
                 # native boundary can make progress. An idle open transaction is
                 # still bounded by Informix's TIMEOUT control frame.
                 while (
-                    (budget_records < budget or open_transactions)
+                    (budget_records < budget or open_transactions or not passed)
                     and not halted
                     and empty_reads < 1
                     and not timed_out
@@ -24442,6 +24481,7 @@ def register_lakeflow_source(spark):
                             budget_records += 1
                         if record["op"] == "COMMIT":
                             completed_transactions += 1
+                            passed = passed or int(record["lsn"]) > after
                             if until is not None and int(record["lsn"]) > until:
                                 halted = True
                         if record["op"] == "BEGIN":
@@ -24489,7 +24529,7 @@ def register_lakeflow_source(spark):
                 # purpose, so its last cdc.read.bytes read can end inside the next record. Like a
                 # truncated poll, it leaves that partial frame for the next poll, which
                 # replays from the last complete transaction.
-                stopped_at_budget = budget_records >= budget and not open_transactions
+                stopped_at_budget = budget_records >= budget and not open_transactions and passed
                 if parser.buffered_bytes and not (
                     timed_out or truncated or stopped_at_budget or halted
                 ):
@@ -31963,6 +32003,9 @@ def register_lakeflow_source(spark):
         def _read_stream_batch(self, table: Table, start: dict, options: dict[str, str], deletes: bool):
             checkpoint = _validated_offset(start)
             pipeline_scope = self._pipeline_scope(checkpoint)
+            # The table as this reader asked for it: the one its change records name, a shard's
+            # fan-out included, whatever layout the read then shapes them by.
+            read_table = table
             # A daemon reader owns this shard's Informix I/O: it supplies the schema, log
             # bounds, and change records, so a steady-state poll touches Informix for
             # nothing. A None view (daemon not ready yet, or a schema transition in flight)
@@ -32167,6 +32210,8 @@ def register_lakeflow_source(spark):
                         options, "cdc.max.records", _DEFAULT_CDC_MAX_RECORDS, minimum=1, maximum=256
                     ),
                     table=table,
+                    # Read past what the checkpoint already served (see read_changes).
+                    after=int(checkpoint["commit_lsn"]),
                 )
                 table = self._refresh_table_schema(table, fingerprint)
                 committed, caught_up, open_begin, reached = _transaction_batch(raw_records)
@@ -32255,6 +32300,30 @@ def register_lakeflow_source(spark):
                 projected = [
                     _coerce_variable_decimal_values(row, shape_table, options) for row in projected
                 ]
+                if not projected and not spilled:
+                    # A transaction this read consumes moves the checkpoint past every change in
+                    # it, so one that holds this table's changes and lands nothing of them loses
+                    # them for good, and silently: the batch is contiguous with the last, and
+                    # nothing in the offsets or the event log shows it. Some changes land nothing
+                    # by design (a DELETE on a keyed table's upsert channel, or on the append path
+                    # with tombstones off; a change a row filter leaves out), and those are not
+                    # counted. Any other means its records name the table in a form the shaping
+                    # does not match, or the shaping dropped them: fail rather than move on.
+                    landing = _landing_records(tx, (read_table, shape_table), deletes, tombstones)
+                    if landing:
+                        # 500: Informix CDC for '{}' consumed transaction {} (LSN {} to {}), whose {}
+                        # change record(s) of the table each land a row, and shaped none of them;
+                        # the read fails rather than move its checkpoint past them
+                        raise InformixError(
+                            _m(
+                                500,
+                                table.exposed_name,
+                                tx.tx_id,
+                                tx.begin_lsn,
+                                tx.commit_lsn,
+                                landing,
+                            )
+                        )
                 # Never split a transaction.  A single large transaction is
                 # accepted; subsequent complete transactions wait for next poll.
                 if output and len(output) + len(projected) > max_rows:
@@ -32293,6 +32362,23 @@ def register_lakeflow_source(spark):
                 if len(output) >= max_rows:
                     row_budget_reached = True
                     break
+            if consumed:
+                # Where the next read starts: Informix's restart rule is the lowest BEGINTX of
+                # every transaction not yet processed. The last consumed transaction's
+                # restart_lsn covers only those open when its COMMIT was read, while BEGINTX and
+                # COMMTX order only among themselves: a transaction this read left after it (the
+                # row budget, a spilled one or the trigger boundary stopped the loop), or one
+                # still open at the poll's end, can carry a BEGIN below that restart, its BEGIN
+                # and changes having come after the COMMIT. Restarted above its BEGIN, the read
+                # never got back the changes logged below the restart: rows lost between one
+                # batch and the next on a busy log, with every offset contiguous. Restarted at
+                # its BEGIN, the transactions already served there are left out by commit LSN.
+                unprocessed = [tx.begin_lsn for tx in recovered[consumed:]]
+                if open_begin is not None:
+                    unprocessed.append(open_begin)
+                oldest = min(unprocessed, default=None)
+                if oldest is not None and oldest < int(end["begin_lsn"]):
+                    end = {**end, "begin_lsn": str(oldest)}
             if (
                 transition_lsn is not None
                 and crossed_transition

@@ -498,5 +498,6 @@ null,
 "authentication.provider {!r} is registered by more than one installed package: {}",
 "Option {!r} is not accepted: a provider option needs a name of its own, not username, password or pam.echo.response",
 "authentication.provider {!r} made a {}, which has no respond(style, challenge)",
-"Option 'authentication.provider' is ignored: it is for authentication.mode pam"
+"Option 'authentication.provider' is ignored: it is for authentication.mode pam",
+"Informix CDC for '{}' consumed transaction {} (LSN {} to {}), whose {} change record(s) of the table each land a row, and shaped none of them; the read fails rather than move its checkpoint past them"
 ]

@@ -1294,8 +1294,9 @@ class _UnlMixin:
             None,
         )
 
+    # pylint: disable-next=too-many-arguments
     def _read_changes_with_reconnect(
-        self, captures, restart, timeout_seconds, max_records, *, table: Table
+        self, captures, restart, timeout_seconds, max_records, *, table: Table, after=None
     ):
         # Docstring: Run one bounded CDC poll, retrying in place on a mid-read drop.
         #
@@ -1316,11 +1317,15 @@ class _UnlMixin:
         # A lost connection-capacity lease (``ConnectionCapacityUnavailable``) is
         # not a transport drop and is never retried here; it propagates to the
         # capacity-aware handler.
+        #
+        # ``after`` is the commit a stream's poll must read past (its checkpoint's), or
+        # None: the bridge reads on past cdc.max.records until it has (see read_changes).
 
         attempt = 0
         while True:
             # A fresh spill each attempt: a retried read writes its transactions' pages again.
             self._bridge.cdc_spill = self._cdc_spill(captures)
+            self._bridge.cdc_read_after = after
             try:
                 return self._bridge.read_changes(captures, restart, timeout_seconds, max_records)
             except ConnectionCapacityUnavailable:
@@ -1359,3 +1364,4 @@ class _UnlMixin:
                 attempt += 1
             finally:
                 self._bridge.cdc_spill = None
+                self._bridge.cdc_read_after = None

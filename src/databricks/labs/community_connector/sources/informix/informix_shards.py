@@ -15,7 +15,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from databricks.labs.community_connector.sources.informix.informix_filters import (
     _TRANSFORM_COLUMNS_OPTION,
@@ -220,6 +220,29 @@ def _project_transaction(
         elif op == "DELETE" and tombstones:
             output.append(_shape_tombstone(before, table, record, tx))
     return output
+
+
+def _landing_records(
+    tx: CommittedTransaction, tables: Sequence[Table], deletes: bool, tombstones: bool
+) -> int:
+    # Docstring: How many of ``tx``'s change records for the table each land a row on this
+    # channel, whatever _project_transaction shapes them into: a DELETE on the delete
+    # channel; an INSERT or UPDATE on the upsert channel, and a DELETE there with
+    # tombstones on. ``tables`` are the forms of the table its records can name (the
+    # read's own, and the layout it shapes by). A row filter can leave any change out, so a
+    # filtered table has none it is sure of.
+
+    if any(table.row_filter is not None for table in tables):
+        return 0
+    if deletes:
+        ops = {"DELETE"}
+    else:
+        ops = {"INSERT", "UPDATE", *(("DELETE",) if tombstones else ())}
+    return sum(
+        1
+        for record in tx.records
+        if _operation(record) in ops and any(_record_matches(record, table) for table in tables)
+    )
 
 
 def _spilled_page_rows(read_page, part, page_index, tx, table, options, **shape):

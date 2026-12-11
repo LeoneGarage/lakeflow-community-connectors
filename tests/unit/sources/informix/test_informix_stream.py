@@ -23,6 +23,7 @@ from informix_test_support import (
     InformixLakeflowConnect,
     LakeflowContractCase,
     PurePythonInformixBridge,
+    RecordParser,
     SqliTransportError,
     _committed_transactions,
     _drain_snapshots_inline,
@@ -30,6 +31,7 @@ from informix_test_support import (
     _OfflineLakebase,
     _read_cdc_directly,
     _stream_offset,
+    _table,
     informix_module,
 )
 
@@ -603,6 +605,405 @@ class StreamContractTests(LakeflowContractCase):
                 )
 
                 self.assertEqual([(row["id"], row["_informix_op"]) for row in replayed], [(1, "d")])
+
+
+_DATA_OPS = {"INSERT", "UPDATE", "DELETE"}
+
+
+class _LogReaderBridge(FakeBridge):
+    """A FakeBridge whose CDC session reads the log as Informix's does.
+
+    ``stream`` is what one session reading the whole log hands over, in order: BEGINTX and
+    COMMTX records each in begin and commit order, as IBM documents, and the changes of
+    different transactions in no particular order. A session restarted at a position reads
+    the log from there: a transaction comes back with only the changes logged at or after
+    it (its BEGINTX too, even when it lies below, as Informix hands a channel one whose
+    first change came later), and one with none there does not come back at all. A
+    restart above a change of a transaction not yet processed so loses that change, which
+    is why Informix says to restart at the lowest BEGINTX of the incomplete ones."""
+
+    def __init__(self, stream, name="tw214"):
+        super().__init__()
+        self.stream = list(stream)
+        self.tables = [_table(name=name, primary_keys=())]
+        self.rows = []
+        self.now = 90
+        self.read_after = []
+
+    def read_changes(self, tables, start_lsn, timeout_seconds, max_records):
+        self.change_reads.append((tables, start_lsn))
+        self.read_after.append(getattr(self, "cdc_read_after", None))
+        later = {r["tx_id"] for r in self.stream if r["op"] in _DATA_OPS and r["lsn"] >= start_lsn}
+        records = [
+            dict(r)
+            for r in self.stream
+            if r["tx_id"] in later and (r["op"] not in _DATA_OPS or r["lsn"] >= start_lsn)
+        ]
+        return records + [{"op": "TIMEOUT", "lsn": self.now}]
+
+
+# Transactions by name in the tests, by Informix's numeric ID in the records.
+_TX_IDS = {"A": 1, "B": 2, "C": 3, "D": 4, "O": 5, "P1": 11, "P2": 12, "P3": 13}
+
+
+def _logged(tx, op, lsn, row=None):
+    record = {"op": op, "tx_id": _TX_IDS[tx], "lsn": lsn}
+    if row is not None:
+        record["row"] = row
+    return record
+
+
+# Four single-row transactions on a busy log. B began (110) before A committed (130), and D
+# (115) too; Informix handed both over after A's COMMIT, their BEGINTX records in begin order
+# and every COMMTX in commit order: A 130, D 135, B 140, C 160.
+_BOUNDARY_STREAM = [
+    _logged("A", "BEGIN", 100),
+    _logged("A", "INSERT", 101, {"id": 1, "value": "a"}),
+    _logged("A", "COMMIT", 130),
+    _logged("B", "BEGIN", 110),
+    _logged("D", "BEGIN", 115),
+    _logged("D", "INSERT", 118, {"id": 2, "value": "d"}),
+    _logged("D", "COMMIT", 135),
+    _logged("B", "INSERT", 120, {"id": 3, "value": "b"}),
+    _logged("B", "COMMIT", 140),
+    _logged("C", "BEGIN", 150),
+    _logged("C", "INSERT", 151, {"id": 4, "value": "c"}),
+    _logged("C", "COMMIT", 160),
+]
+
+
+class StreamRestartContractTests(LakeflowContractCase):
+    """Where a stream batch's end offset restarts the next read: never above a change the
+    batch did not serve (Informix's restart rule), on the direct and shared paths."""
+
+    _OPTIONS = {"append.only.ingestion": "true", "max.records.per.batch": "1"}
+
+    def _snapshot(self, bridge, **options):
+        connector = self.connector(bridge, **options)
+        _, checkpoint = connector.read_table("app.tw214", {}, dict(self._OPTIONS))
+        bridge.now = 200
+        return connector, checkpoint
+
+    def _read_all(self, connector, checkpoint, reads=20):
+        batches = []
+        for _ in range(reads):
+            rows, end = connector.read_table("app.tw214", checkpoint, dict(self._OPTIONS))
+            rows = list(rows)
+            if end == checkpoint:
+                break
+            batches.append((checkpoint, end, rows))
+            checkpoint = end
+        return batches
+
+    @staticmethod
+    def _landed(batches):
+        return [(row["id"], row["_informix_op"]) for _, _, rows in batches for row in rows]
+
+    def test_a_batch_ended_by_its_row_budget_restarts_below_the_transactions_it_left(self):
+        # tw214: the row budget ends the first batch after A. B and D, which began before A
+        # committed, came after A's COMMIT, so neither was open when it was read. The end
+        # restarted at A's commit: the next read was above both their INSERTs and got them
+        # back from no session, though every offset was contiguous with the last.
+        bridge = _LogReaderBridge(_BOUNDARY_STREAM)
+        connector, checkpoint = self._snapshot(bridge)
+
+        batches = self._read_all(connector, checkpoint)
+
+        self.assertEqual(self._landed(batches), [(1, "c"), (2, "c"), (3, "c"), (4, "c")])
+        first_end = batches[0][1]
+        self.assertEqual((first_end["commit_lsn"], first_end["begin_lsn"]), ("130", "110"))
+        for (_, end, _), (start, _, _) in zip(batches, batches[1:]):
+            self.assertEqual(start, end)
+
+    def test_a_replayed_batch_after_a_budget_boundary_reads_the_rows_it_read(self):
+        # Spark replays a batch from the offsets it logged: from the start, bounded by the
+        # end. Each must give back what its read gave, and between them every change once.
+        bridge = _LogReaderBridge(_BOUNDARY_STREAM)
+        connector, checkpoint = self._snapshot(bridge)
+        batches = self._read_all(connector, checkpoint)
+
+        replayer = self.connector(bridge)
+        for start, end, rows in batches:
+            options = dict(self._OPTIONS)
+            replayed = informix_module._replay_between_offsets(
+                start,
+                end,
+                lambda replay_start, options=options: replayer.read_table(
+                    "app.tw214", replay_start, options
+                ),
+                options,
+                replayer.options,
+            )
+            with self.subTest(end=end["commit_lsn"]):
+                self.assertEqual([r["id"] for r in replayed], [r["id"] for r in rows])
+        self.assertEqual([i for i, _ in self._landed(batches)], [1, 2, 3, 4])
+
+    def test_a_transaction_open_at_the_polls_end_keeps_the_restart_at_its_begin(self):
+        # Every committed transaction was served, but O, begun at 110 and handed over after
+        # A's COMMIT, was still open when the poll went idle. Restarted at A's commit, the
+        # next read got O back without its first INSERT, logged below the restart: a
+        # transaction served in part, with nothing to show for it.
+        stream = [
+            _logged("A", "BEGIN", 100),
+            _logged("A", "INSERT", 101, {"id": 1, "value": "a"}),
+            _logged("A", "COMMIT", 130),
+            _logged("O", "BEGIN", 110),
+            _logged("O", "INSERT", 112, {"id": 5, "value": "o1"}),
+        ]
+        bridge = _LogReaderBridge(stream)
+        connector, checkpoint = self._snapshot(bridge)
+        options = {"append.only.ingestion": "true"}
+
+        rows, first = connector.read_table("app.tw214", checkpoint, dict(options))
+        self.assertEqual([r["id"] for r in rows], [1])
+        self.assertEqual((first["commit_lsn"], first["begin_lsn"]), ("130", "110"))
+        bridge.stream += [
+            _logged("O", "INSERT", 150, {"id": 6, "value": "o2"}),
+            _logged("O", "COMMIT", 160),
+        ]
+        rows, second = connector.read_table("app.tw214", first, dict(options))
+        self.assertEqual([r["id"] for r in rows], [5, 6])
+        self.assertEqual(second["commit_lsn"], "160")
+
+    def _shard_with(self, connector, stream, table, checkpoint):
+        shard = informix_module._SharedCdcShard()
+        capture = informix_module._capture_descriptor(
+            table, informix_module._database_encoding(connector.options)
+        )
+        identity = table.native_identity
+        floor = int(checkpoint["begin_lsn"])
+        shard.subscribe(
+            identity, table, capture, int(checkpoint["commit_lsn"]), floor, connector._shard_owner
+        )
+        raw = [{**r, "table": table.identity} if r["op"] in _DATA_OPS else dict(r) for r in stream]
+        shard.ingest(
+            raw + [{"op": "TIMEOUT", "lsn": 170}],
+            {identity: table},
+            1,
+            200,
+            floor,
+            {identity: capture},
+        )
+        return shard
+
+    def test_a_shard_batch_left_by_its_row_budget_restarts_a_direct_read_below_what_it_left(self):
+        # The shared reader: the shard's batch is served to its budget, after A. The view
+        # holds B and D still, but the next poll can read directly (the shard restarted, or
+        # not ready): from A's restart it lost both, as the direct path did.
+        bridge = _LogReaderBridge(_BOUNDARY_STREAM)
+        connector, checkpoint = self._snapshot(
+            bridge, shared_cdc=True, **{"cdc.shared.session": "process"}
+        )
+        table = connector._table("app.tw214", dict(self._OPTIONS))
+        shard = self._shard_with(connector, _BOUNDARY_STREAM, table, checkpoint)
+
+        with mock.patch.object(informix_module, "_shared_cdc_shard", lambda *a, **k: shard):
+            rows, first = connector.read_table("app.tw214", checkpoint, dict(self._OPTIONS))
+        self.assertEqual([r["id"] for r in rows], [1])
+        self.assertEqual(first["begin_lsn"], "110")
+        _read_cdc_directly(connector)
+        batches = self._read_all(connector, first)
+
+        self.assertEqual([i for i, _ in self._landed(batches)], [2, 3, 4])
+
+    def test_interleaved_deletes_of_a_keyless_append_table_land_across_a_budget_boundary(self):
+        # tw318: only DELETEs, each landing a d tombstone. Two purges that began before the
+        # first committed, handed over after its COMMIT, were left by the row budget; the
+        # shard served the first, and a direct read went on from its end.
+        stream = [
+            _logged("P1", "BEGIN", 100),
+            _logged("P1", "DELETE", 101, {"id": 1, "value": "a"}),
+            _logged("P1", "COMMIT", 130),
+            _logged("P2", "BEGIN", 110),
+            _logged("P3", "BEGIN", 115),
+            _logged("P3", "DELETE", 116, {"id": 2, "value": "b"}),
+            _logged("P3", "DELETE", 118, {"id": 3, "value": "c"}),
+            _logged("P3", "COMMIT", 135),
+            _logged("P2", "DELETE", 120, {"id": 4, "value": "d"}),
+            _logged("P2", "COMMIT", 140),
+        ]
+        bridge = _LogReaderBridge(stream)
+        connector, checkpoint = self._snapshot(
+            bridge, shared_cdc=True, **{"cdc.shared.session": "process"}
+        )
+        table = connector._table("app.tw214", dict(self._OPTIONS))
+        shard = self._shard_with(connector, stream, table, checkpoint)
+
+        with mock.patch.object(informix_module, "_shared_cdc_shard", lambda *a, **k: shard):
+            rows, first = connector.read_table("app.tw214", checkpoint, dict(self._OPTIONS))
+        landed = [(r["id"], r["_informix_op"]) for r in rows]
+        _read_cdc_directly(connector)
+        landed += self._landed(self._read_all(connector, first))
+
+        self.assertEqual(landed, [(1, "d"), (2, "d"), (3, "d"), (4, "d")])
+
+    def test_a_delete_only_keyless_append_table_lands_every_delete_from_the_shard(self):
+        # The shared-reader path on its own, the shard serving every batch: a DELETE-only
+        # stream of a keyless append-only table lands each DELETE as a d row, and the
+        # checkpoint moves only past what it landed.
+        stream = [
+            _logged("P1", "BEGIN", 100),
+            *(_logged("P1", "DELETE", 100 + i, {"id": i, "value": "v"}) for i in range(1, 4)),
+            _logged("P1", "COMMIT", 110),
+            _logged("P2", "BEGIN", 120),
+            _logged("P2", "DELETE", 121, {"id": 4, "value": "v"}),
+            _logged("P2", "COMMIT", 122),
+        ]
+        bridge = _LogReaderBridge(stream)
+        connector, checkpoint = self._snapshot(
+            bridge, shared_cdc=True, **{"cdc.shared.session": "process"}
+        )
+        table = connector._table("app.tw214", dict(self._OPTIONS))
+        shard = self._shard_with(connector, stream, table, checkpoint)
+        options = {"append.only.ingestion": "true"}
+
+        with mock.patch.object(informix_module, "_shared_cdc_shard", lambda *a, **k: shard):
+            rows, end = connector.read_table("app.tw214", checkpoint, dict(options))
+
+        self.assertEqual(
+            [(r["id"], r["_informix_op"]) for r in rows], [(i, "d") for i in range(1, 5)]
+        )
+        self.assertEqual(end["commit_lsn"], "122")
+
+    def test_a_direct_stream_poll_reads_past_its_checkpoints_commit(self):
+        # The read restarts at a BEGIN its checkpoint's commit is above; the poll is told to
+        # read past that commit (cdc_read_after, for that poll only).
+        bridge = _LogReaderBridge(_BOUNDARY_STREAM)
+        connector, checkpoint = self._snapshot(bridge)
+        start = {**checkpoint, "commit_lsn": "135", "change_lsn": "135", "begin_lsn": "110"}
+
+        connector.read_table("app.tw214", start, dict(self._OPTIONS))
+
+        self.assertEqual(bridge.read_after[-1], 135)
+        self.assertIsNone(getattr(bridge, "cdc_read_after", None))
+
+
+class StreamZeroRowGuardTests(LakeflowContractCase):
+    """A batch that consumes a transaction holding the table's changes, each of which lands
+    a row, and shapes none of them fails instead of moving its checkpoint past them."""
+
+    def _read(self, stream, options, **connector_options):
+        # A pipeline of its own for each: a row filter is another layout of the table.
+        bridge = _LogReaderBridge(stream)
+        scope = f"guard-{sorted(options.items())}"
+        connector = self.connector(bridge, registration_scope=scope, **connector_options)
+        _, checkpoint = connector.read_table("app.tw214", {}, dict(options))
+        bridge.now = 200
+        return connector.read_table("app.tw214", checkpoint, dict(options))
+
+    _ONE_INSERT = [
+        _logged("A", "BEGIN", 100),
+        _logged("A", "INSERT", 101, {"id": 1, "value": "a"}),
+        _logged("A", "COMMIT", 102),
+    ]
+    _ONE_DELETE = [
+        _logged("A", "BEGIN", 100),
+        _logged("A", "DELETE", 101, {"id": 1, "value": "a"}),
+        _logged("A", "COMMIT", 102),
+    ]
+
+    def test_changes_that_shape_to_nothing_fail_the_read_with_their_range(self):
+        # A shaping defect stands in for whatever drops them (a table named in a form the
+        # projection does not match): the INSERT, or the DELETE of an append table with
+        # tombstones on, would land nothing and the checkpoint would move past it.
+        for stream in (self._ONE_INSERT, self._ONE_DELETE):
+            with (
+                self.subTest(op=stream[1]["op"]),
+                mock.patch.object(informix_module, "_project_transaction", lambda *a, **k: []),
+                self.assertRaisesRegex(
+                    InformixError,
+                    r"'app.tw214' consumed transaction 1 \(LSN 100 to 102\), whose 1 change "
+                    r"record\(s\) of the table each land a row, and shaped none of them",
+                ),
+            ):
+                self._read(stream, {"append.only.ingestion": "true"})
+
+    def test_changes_that_land_nothing_by_design_pass(self):
+        # A DELETE of an append table with tombstones off, and a change a row filter leaves
+        # out, land nothing on purpose: the batch moves on past them.
+        rows, end = self._read(
+            self._ONE_DELETE,
+            {"append.only.ingestion": "true", "append.delete.tombstones": "false"},
+        )
+        self.assertEqual((list(rows), end["commit_lsn"]), ([], "102"))
+        rows, end = self._read(
+            self._ONE_INSERT, {"append.only.ingestion": "true", "row_filter": "id > 5"}
+        )
+        self.assertEqual((list(rows), end["commit_lsn"]), ([], "102"))
+
+    def test_a_keyed_tables_delete_on_its_upsert_channel_passes(self):
+        # A keyed table's upsert channel leaves DELETEs to its delete channel.
+        bridge = FakeBridge()
+        bridge.changes = [
+            {"op": "BEGIN", "tx_id": 7, "lsn": 100},
+            {"op": "DELETE", "tx_id": 7, "lsn": 101, "row": {"id": 1, "value": "a"}},
+            {"op": "COMMIT", "tx_id": 7, "lsn": 102},
+            {"op": "TIMEOUT", "lsn": 103},
+        ]
+        connector = self.connector(bridge)
+
+        rows, end = connector.read_table("app.orders", _stream_offset(), {})
+        deletes, _ = connector.read_table_deletes("app.orders", _stream_offset(), {})
+
+        self.assertEqual((list(rows), end["commit_lsn"]), ([], "102"))
+        self.assertEqual([row["id"] for row in deletes], [1])
+
+    def test_landing_records_counts_what_each_channel_lands(self):
+        table = informix_module.Table.parse(_table(name="tw214", primary_keys=()), "demo")
+        other = informix_module.Table.parse(_table(name="other", primary_keys=()), "demo")
+        records = (
+            {"op": "INSERT", "lsn": 101, "table": table.identity, "row": {"id": 1}},
+            {"op": "DELETE", "lsn": 102, "table": table.identity, "row": {"id": 2}},
+            {"op": "INSERT", "lsn": 103, "table": other.identity, "row": {"id": 3}},
+        )
+        tx = informix_module.CommittedTransaction(1, 100, 110, 110, records)
+        count = informix_module._landing_records
+
+        self.assertEqual(count(tx, (table,), False, True), 2)
+        self.assertEqual(count(tx, (table,), False, False), 1)
+        self.assertEqual(count(tx, (table,), True, False), 1)
+        self.assertEqual(count(tx, (other,), False, True), 1)
+        filtered = informix_module.dataclasses.replace(table, row_filter="id > 5")
+        self.assertEqual(count(tx, (table, filtered), False, True), 0)
+
+
+class StreamPollPastCheckpointTests(unittest.TestCase):
+    """The bridge's poll: told the commit it must read past, it does not stop short of it."""
+
+    @staticmethod
+    def _poll(records, max_records, after=None):
+        bridge = object.__new__(PurePythonInformixBridge)
+        bridge.options = {}
+        # One record per read, so the poll checks its stop rule between every two.
+        bridge.transport = FakeCdcTransport([[record] for record in records])
+        bridge.cdc_spill = None
+        bridge.cdc_read_after = after
+        with (
+            mock.patch.object(informix_module, "CdcFrameParser", RecordParser),
+            mock.patch.object(
+                informix_module, "decode_frame", side_effect=lambda frame, labels, **_: dict(frame)
+            ),
+        ):
+            return bridge.read_changes([], 90, 1, max_records)
+
+    def test_a_poll_from_an_old_begin_reads_on_past_what_its_checkpoint_served(self):
+        # From the BEGIN of a transaction not yet processed (100) to the checkpoint's commit
+        # (105), every transaction was served already. With cdc.max.records 1 the poll ended
+        # after the first of them, with nothing open: every poll from 100 did, and the
+        # stream stayed where it was. Told to read past 105, it reads on to the next commit.
+        records = []
+        for tx_id, lsn in ((1, 100), (2, 103), (3, 106)):
+            records += [
+                {"op": "BEGIN", "tx_id": tx_id, "lsn": lsn},
+                {"op": "INSERT", "tx_id": tx_id, "lsn": lsn + 1, "row": {"id": tx_id}},
+                {"op": "COMMIT", "tx_id": tx_id, "lsn": lsn + 2},
+            ]
+
+        short = self._poll(records, 1)
+        past = self._poll(records, 1, after=105)
+
+        self.assertEqual([r["lsn"] for r in short if r["op"] == "COMMIT"], [102])
+        self.assertEqual([r["lsn"] for r in past if r["op"] == "COMMIT"], [102, 105, 108])
 
 
 class SnapshotReconnectTests(unittest.TestCase):
