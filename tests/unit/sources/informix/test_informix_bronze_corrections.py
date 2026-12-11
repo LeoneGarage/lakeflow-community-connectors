@@ -163,6 +163,16 @@ class NamesTests(unittest.TestCase):
         notebook = (_TOOLS / "informix_cycles_job_test_tool.py").read_text()
         self.assertIn('BRONZE_SUFFIX = "_log"', notebook)
 
+    def test_a_flow_from_bronze_starts_from_its_snapshot_not_a_version(self):
+        # Replaying bronze's log from a version re-reads files OPTIMIZE compacted and VACUUM
+        # deleted (DELTA_FILE_NOT_FOUND on newhealth): a new flow starts from bronze's
+        # snapshot, which holds the rows since the latest refresh.
+        source = (_TOOLS / "cycles" / "informix_changes.py").read_text()
+        code = "\n".join(line.split("#")[0] for line in source.splitlines())
+        self.assertIn('option("skipChangeCommits", "true")', code)
+        self.assertNotIn("startingVersion", code)
+        self.assertNotIn("startingTimestamp", code)
+
     def test_several_silver_files_merge_their_tables_keyed_wherever_keyed(self):
         keyed = "FROM STREAM(${bronze_schema}.a_changes)\nKEYS (k)\n"
         keyless = "FROM ${bronze_schema}.b_changes\nFROM ${bronze_schema}.a_changes\n"

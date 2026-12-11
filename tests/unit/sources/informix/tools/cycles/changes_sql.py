@@ -140,7 +140,7 @@ class EpochPlan:
     """What the changes pipeline does with one table in an update.
 
     ``action`` is one of:
-    - ``start``: never refreshed; the flow from bronze reads from version 0.
+    - ``start``: never refreshed; the flow from bronze reads all of bronze.
     - ``steady``: the latest refresh is corrected (or came before
       changes.correct_refreshes_after); its flow reads on.
     - ``correct``: the latest refresh completed and isn't corrected. A new flow reads from

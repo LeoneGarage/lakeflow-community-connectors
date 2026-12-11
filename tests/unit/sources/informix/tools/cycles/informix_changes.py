@@ -8,10 +8,11 @@ log from it, so its histories carry on across a refresh instead of being rebuilt
 For each table silver reads (its SQL file names them, and the keys it folds them by):
 - <table>_changes, a streaming table that only ever gets appends.
 - One flow from the bronze table per bronze epoch, named after the latest DLT REFRESH and
-  reading from its version on (from version 0 before any), with skipChangeCommits: the
-  truncate is skipped. A new flow, with a new checkpoint, for each refresh: an existing
-  stream fails on a refresh that drops a column or changes a type, where a new one reads
-  only the new schema. Between refreshes an added column or a widened type flows through
+  starting from bronze's snapshot when the flow first runs (the rows since that refresh,
+  or all rows before any), with skipChangeCommits: the truncate is skipped. A new flow,
+  with a new checkpoint, for each refresh: an existing stream fails on a refresh that
+  drops a column or changes a type, where a new one reads only the new schema.
+  Between refreshes an added column or a widened type flows through
   (pipelines.enableTypeWidening and allowSourceColumnTypeChange on this pipeline). Each
   row it writes carries _changes_epoch (changes_sql.EPOCH_COLUMN): 0 for the epoch the
   changes table starts in, then each later refresh's commit time in microseconds. Silver
@@ -227,11 +228,11 @@ def _define(changes: str, keys, bronze: Bronze, plan, types: dict[str, str]) -> 
 
     @dp.append_flow(target=target, name=f"{changes}_from_{plan.tag}")
     def _from_bronze():
-        stream = (
-            spark.readStream.option("skipChangeCommits", "true")  # noqa: F821
-            .option("startingVersion", plan.start_version)
-            .table(bronze.table)
-        )
+        # No startingVersion: a new flow starts from bronze's current snapshot, which holds
+        # exactly the rows since the latest refresh (or all rows before any). Replaying the
+        # log from plan.start_version re-reads files that OPTIMIZE compacted and VACUUM
+        # deleted, and fails with DELTA_FILE_NOT_FOUND.
+        stream = spark.readStream.option("skipChangeCommits", "true").table(bronze.table)  # noqa: F821
         return _cast(stream, types).withColumn(
             changes_sql.EPOCH_COLUMN, functions.lit(plan.epoch).cast("bigint")
         )
