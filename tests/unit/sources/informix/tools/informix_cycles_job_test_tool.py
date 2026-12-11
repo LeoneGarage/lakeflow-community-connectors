@@ -57,14 +57,19 @@
 # updates run, until the engine restarts. The extra run samples the server's CDC sessions
 # while its bronze update runs, twice CDC_SAMPLE_SECONDS apart. It is a stall when that
 # update wrote no rows although the counts differ, and in both samples every activated
-# session had returned nothing to its client and all reported the one same count of log
-# records examined: the reader read nothing in between. The notebook then restarts the
-# Informix engine inside the container (testdb stays and no workload starts), runs one more
-# triggered update of each pipeline and compares again. The verdict comes from that
+# session had returned nothing to its client: no session got anything from the server's
+# CDC reader. Most stalls also show every session at the one same count of log records
+# examined, the reader having read nothing in between; on 2026-12-11 the counts differed
+# (cycle 4: 24 sessions at one activation position, three counts) and the engine restart
+# still cleared it, so the counts are recorded but not required. The notebook then restarts
+# the Informix engine inside the container (testdb stays and no workload starts), runs one
+# more triggered update of each pipeline and compares again. The verdict comes from that
 # compare: still differing, the cycle is a MISMATCH and cancels the cycles after it, as
-# above, and its result says the engine was restarted. A connector that lost changes or
-# stopped short shows no stall, as the sessions find nothing to read or read on, and ends
-# MISMATCH without a restart. restart_on_stall=false records a stall and does not restart.
+# above, and its result says the engine was restarted. A connector that lost changes can
+# look the same, its sessions finding nothing past a checkpoint beyond them; the restart
+# does not bring them back, so its cycle still ends MISMATCH, after a restart. A connector
+# that stopped short shows no stall, as its sessions read on and the extra run writes rows.
+# restart_on_stall=false records a stall and does not restart.
 #
 # A cycle that still differs without a stall is checked for stuck reads in bronze's last
 # update (the extra run's, else the cycle's last): tables whose reads ended where the update
@@ -637,18 +642,13 @@ def activated(sample):
 
 
 def reader_stopped(samples):
-    # True when the shared log reader has stopped: in both samples every activated session
-    # has returned nothing to its client and all report the one same count of records
-    # examined. None when a sample has no activated session to judge by.
+    # True when the server's CDC reader gives no session anything: in both samples every
+    # activated session has returned nothing to its client, whatever count of records
+    # examined each reports (see the top). None when a sample has no activated session to
+    # judge by.
     if len(samples) != 2 or not all(activated(sample) for sample in samples):
         return None
-    sessions = activated(samples[0]) + activated(samples[1])
-    examined = {s.get(EXAMINED) for s in sessions}
-    return (
-        all(s.get(RETURNED) == "0x0" for s in sessions)
-        and len(examined) == 1
-        and None not in examined
-    )
+    return all(s.get(RETURNED) == "0x0" for sample in samples for s in activated(sample))
 
 
 def watch_cdc(cycle, label, update_id):
@@ -701,23 +701,27 @@ def stall_check(cycle, update_id, cdc):
         )
         return None
     sessions = activated(cdc["samples"][0]) + activated(cdc["samples"][1])
+    examined = {s.get(EXAMINED) for s in sessions}
     found = (
         f"{len(activated(cdc['samples'][0]))} and {len(activated(cdc['samples'][1]))} "
         f"activated sessions {CDC_SAMPLE_SECONDS} s apart; {ACTIVATE.lower()} "
         f"{sorted({s.get(ACTIVATE) for s in sessions}, key=str)}, records examined "
-        f"{sorted({s.get(EXAMINED) for s in sessions}, key=str)}, last returned "
+        f"{sorted(examined, key=str)}, last returned "
         f"{sorted({s.get(RETURNED) for s in sessions}, key=str)}; current log: {cdc['log']}"
     )[:1200]
     if not cdc["stopped"]:
         event(
-            cycle, "stall", f"no stall: the extra run wrote no rows, but the reader moved: {found}"
+            cycle,
+            "stall",
+            f"no stall: the extra run wrote no rows, but a CDC session got records: {found}",
         )
         return None
-    event(
-        cycle,
-        "stall",
-        f"CDC stall: the extra run wrote no rows and the server's CDC reader has stopped: {found}",
+    how = (
+        "the server's CDC reader has stopped"
+        if len(examined) == 1 and None not in examined
+        else "no CDC session got anything from the server (records examined differ)"
     )
+    event(cycle, "stall", f"CDC stall: the extra run wrote no rows and {how}: {found}")
     return found
 
 
