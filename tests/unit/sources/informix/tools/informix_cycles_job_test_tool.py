@@ -53,24 +53,30 @@
 # and stays stopped. The notebook still exits normally, since a failed task is retried as a
 # fresh run that restarts the container. stop_on_mismatch=false runs every cycle regardless.
 #
-# Counts that still differ after the extra run are checked for a CDC stall. The demo
-# server's shared CDC log reader can stop, and then no session gets anything, however many
-# updates run, until the engine restarts. The extra run samples the server's CDC sessions
-# while its bronze update runs, twice CDC_SAMPLE_SECONDS apart. It is a stall when that
-# update wrote no rows although the counts differ, and in both samples every activated
-# session had returned nothing to its client: no session got anything from the server's
-# CDC reader. Most stalls also show every session at the one same count of log records
+# Counts that differ are checked for a CDC stall. The demo server's shared CDC log reader
+# can stop, and then no session gets anything, however many updates run, until the engine
+# restarts. Each bronze update that counts as after the workload (above), the extra run's
+# too, samples the server's CDC sessions while it runs, twice CDC_SAMPLE_SECONDS apart. It
+# is a stall when that update wrote no rows although the counts differ, and in both samples
+# every activated session had returned nothing to its client: no session got anything from
+# the server's CDC reader. The cycle's final update is checked first, as soon as the counts
+# differ: a stall there restarts the engine before the extra run, which then reads what the
+# stall held back and whose compare gives the verdict. Otherwise the extra run's update is
+# checked once its counts still differ, as below. Seen on 2026-12-11 and 12-12: the reader
+# stopped at the workload's tail in almost every cycle, and an update started after it had
+# ended got nothing. Most stalls also show every session at the one same count of log records
 # examined, the reader having read nothing in between; on 2026-12-11 the counts differed
 # (cycle 4: 24 sessions at one activation position, three counts) and the engine restart
-# still cleared it, so the counts are recorded but not required. The notebook then restarts
-# the Informix engine inside the container (testdb stays and no workload starts), runs one
-# more triggered update of each pipeline and compares again. The verdict comes from that
-# compare: still differing, the cycle is a MISMATCH and cancels the cycles after it, as
-# above, and its result says the engine was restarted. A connector that lost changes can
-# look the same, its sessions finding nothing past a checkpoint beyond them; the restart
-# does not bring them back, so its cycle still ends MISMATCH, after a restart. A connector
-# that stopped short shows no stall, as its sessions read on and the extra run writes rows.
-# restart_on_stall=false records a stall and does not restart.
+# still cleared it, so the counts are recorded but not required. Either restart is of the
+# Informix engine inside the container (testdb stays and no workload starts). After one the
+# extra run finds, one more triggered update of each pipeline runs and the counts are
+# compared again. The verdict comes from the compare after the restart: still differing,
+# the cycle is a MISMATCH and cancels the cycles after it, as above, and its result says
+# the engine was restarted. A connector that lost changes can look the same, its sessions
+# finding nothing past a checkpoint beyond them; the restart does not bring them back, so
+# its cycle still ends MISMATCH, after a restart. A connector that stopped short shows no
+# stall, as its sessions read on and the next update writes rows. restart_on_stall=false
+# records a stall and does not restart.
 #
 # A cycle that still differs without a stall is checked for stuck reads in bronze's last
 # update (the extra run's, else the cycle's last): tables whose reads ended where the update
@@ -691,19 +697,19 @@ def rows_written(update_id, p=None):
     return int(row["n"])
 
 
-def stall_check(cycle, update_id, cdc):
-    # A CDC stall (see the top): the extra run's bronze update wrote no rows although the
-    # counts differ, and its sample of the server's CDC sessions found the reader stopped.
-    # What was found, for the cycle's result, or None.
+def stall_check(cycle, update_id, cdc, label="the extra run"):
+    # A CDC stall (see the top): a bronze update (label: the final run's or the extra run's)
+    # wrote no rows although the counts differ, and its sample of the server's CDC sessions
+    # found the reader stopped. What was found, for the cycle's result, or None.
     written = rows_written(update_id)
     if written:
-        event(cycle, "stall", f"no stall: the extra run wrote {written} rows")
+        event(cycle, "stall", f"no stall: {label} wrote {written} rows")
         return None
     if cdc is None:
         event(
             cycle,
             "stall",
-            "not established: the extra run wrote no rows, but no activated CDC session was "
+            f"not established: {label} wrote no rows, but no activated CDC session was "
             "found to sample while it ran",
         )
         return None
@@ -720,7 +726,7 @@ def stall_check(cycle, update_id, cdc):
         event(
             cycle,
             "stall",
-            f"no stall: the extra run wrote no rows, but a CDC session got records: {found}",
+            f"no stall: {label} wrote no rows, but a CDC session got records: {found}",
         )
         return None
     how = (
@@ -728,7 +734,7 @@ def stall_check(cycle, update_id, cdc):
         if len(examined) == 1 and None not in examined
         else "no CDC session got anything from the server (records examined differ)"
     )
-    event(cycle, "stall", f"CDC stall: the extra run wrote no rows and {how}: {found}")
+    event(cycle, "stall", f"CDC stall: {label} wrote no rows and {how}: {found}")
     return found
 
 
@@ -893,7 +899,9 @@ def pipeline_runs(cycle, workload_started):
     # Triggered updates only: the full refresh, then one update after another, each to its
     # end, until TRIGGERED_MINUTES have passed since the workload started and one of them
     # started after the workload had ended (it alone reads the workload's last changes) and
-    # at least FINAL_RUN_SECONDS after it started.
+    # at least FINAL_RUN_SECONDS after it started. Each update that counts as after the
+    # workload samples the server's CDC sessions while it runs (the stall check's evidence,
+    # see the top). The final bronze update and what its sample found.
     event(cycle, "cycle", "pipeline runs starting")
     set_continuous(cycle, False)
     set_continuous(cycle, False, p=CHANGES)
@@ -904,6 +912,7 @@ def pipeline_runs(cycle, workload_started):
     deadline = workload_started + TRIGGERED_SECONDS
     stopped = None
     after_workload = False
+    final = (None, None)
     run = 1
     while run <= 2 or time.time() < deadline or not after_workload:
         full_refresh = run == 1
@@ -937,12 +946,15 @@ def pipeline_runs(cycle, workload_started):
                 changes_run(cycle, f"run {run}")
                 run += 1
                 continue
+        cdc = watch_cdc(cycle, f"run {run}", update_id) if ended else None
         run_for(cycle, f"run {run}", update_id, UPDATE_CAP_SECONDS)
+        final = (update_id, cdc)
         if stopped and run == 2:
             RESUME_RESULTS[cycle] = resume_check(cycle, stopped, update_id)
         changes_run(cycle, f"run {run}")
         run += 1
     silver_run(cycle, f"run {run - 1}")
+    return final
 
 
 def extra_run(cycle):
@@ -1088,33 +1100,52 @@ for cycle in range(1, CYCLES + 1):
     event(cycle, "cycle", f"cycle {cycle} of {CYCLES} starting")
     stop_all()
     workload_started = restart_container(cycle)
-    pipeline_runs(cycle, workload_started)
+    final_id, final_cdc = pipeline_runs(cycle, workload_started)
     stop_all()
     event(cycle, "counts", "comparing counts")
     first, counts_ok, _ = count_compare(cycle)
     final, extra, stall, restart, stuck = first, False, None, False, None
-    extra_id = None
+    extra_id, stall_at = None, None
     if not counts_ok:
-        event(cycle, "counts", f"counts differ: {first}; one more triggered run")
+        # A stall the cycle's final update already shows restarts the engine before the
+        # extra run (see the top); the pipelines are stopped.
+        stall = stall_check(cycle, final_id, final_cdc, "the final run")
+        if stall:
+            stall_at = "final run"
+            if RESTART_ON_STALL:
+                restart = True
+                restarted.append(cycle)
+                restart_engine(cycle)
+        event(
+            cycle,
+            "counts",
+            f"counts differ: {first}; one more triggered run"
+            + (" after the engine restart" if restart else ""),
+        )
         extra = True
         extra_id, cdc = extra_run(cycle)
         stop_all()
         event(cycle, "counts", "comparing counts after the extra run")
         final, counts_ok, _ = count_compare(cycle)
-        if not counts_ok:
+        if not counts_ok and not stall:
             stall = stall_check(cycle, extra_id, cdc)
-        if stall and RESTART_ON_STALL:
-            restart = True
-            restarted.append(cycle)
-            restart_engine(cycle)
-            restart_run(cycle)
-            stop_all()
-            event(cycle, "counts", "comparing counts after the engine restart")
-            final, counts_ok, _ = count_compare(cycle)
+            if stall:
+                stall_at = "extra run"
+                if RESTART_ON_STALL:
+                    restart = True
+                    restarted.append(cycle)
+                    restart_engine(cycle)
+                    restart_run(cycle)
+                    stop_all()
+                    event(cycle, "counts", "comparing counts after the engine restart")
+                    final, counts_ok, _ = count_compare(cycle)
     event(cycle, "data", "comparing data")
     line, data_ok, details = data_compare(cycle)
     if stall:
-        details = [*details, {"cdc_stall": stall, "engine_restarted": restart}]
+        details = [
+            *details,
+            {"cdc_stall": stall, "found_in": stall_at, "engine_restarted": restart},
+        ]
     if not (counts_ok and data_ok) and not stall:
         # Tables bronze's last update ended where it started them while others read on
         # (see the top): the extra run's, else the cycle's last.
@@ -1122,6 +1153,8 @@ for cycle in range(1, CYCLES + 1):
     if stuck:
         details = [*details, {"stuck_reads": stuck}]
     resume = RESUME_RESULTS.get(cycle)
+    early_stall = stall_at == "final run"
+    early_restart = early_stall and restart
     if not (counts_ok and data_ok):
         verdict = "STUCK READS" if stuck else "MISMATCH"
     elif resume and resume.startswith("FAIL"):
@@ -1131,9 +1164,23 @@ for cycle in range(1, CYCLES + 1):
         verdict = "MATCH"
     message = (
         f"CYCLE {cycle} {verdict} | first count: {first}"
+        + (" | CDC stall in the final run: engine restarted" if early_restart else "")
+        + (
+            " | CDC stall in the final run (engine not restarted)"
+            if early_stall and not restart
+            else ""
+        )
         + (" | extra triggered run, then" if extra else "")
-        + (" | CDC stall: engine restarted, one more triggered run, then" if restart else "")
-        + (" | CDC stall (engine not restarted)" if stall and not restart else "")
+        + (
+            " | CDC stall: engine restarted, one more triggered run, then"
+            if restart and not early_restart
+            else ""
+        )
+        + (
+            " | CDC stall (engine not restarted)"
+            if stall and not restart and not early_stall
+            else ""
+        )
         + (
             f" | stuck reads: {len(stuck['tables'])} table(s) ended bronze's last update where "
             f"it started them while {len(stuck['moved'])} read on to {stuck['moved_to']}"
