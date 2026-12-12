@@ -3,11 +3,12 @@
 # laptop attached. Each cycle: restart the demo Informix container and wait for its CDC
 # workload; run informix-pipeline in triggered updates only, a full refresh and then one
 # update after another, each to its end, until TRIGGERED_MINUTES have passed since the
-# workload started and one of them started after the workload had ended; compare counts,
-# and if they differ run one more triggered update and compare again; then compare the
-# data. No update is continuous: a triggered update ends once each flow has read up to the
-# position the update began at, so a flow that gives up early, or waits for another, shows
-# as a difference instead of being caught up by a continuous run before the compares.
+# workload started and one of them started after the workload had ended, at least 31
+# minutes after it started (the workload runs 30); compare counts, and if they differ run
+# one more triggered update and compare again; then compare the data. No update is
+# continuous: a triggered update ends once each flow has read up to the position the update
+# began at, so a flow that gives up early, or waits for another, shows as a difference
+# instead of being caught up by a continuous run before the compares.
 #
 # informix-pipeline lands append-only change logs (bronze). informix-changes-pipeline
 # (cycles/informix_changes.py) keeps each whole across bronze full refreshes, as
@@ -123,6 +124,11 @@ TRIGGERED_SECONDS = int(float(dbutils.widgets.get("triggered_minutes")) * 60)
 # A triggered update ends by itself; one still running after this long is stopped, and the
 # compares show what it left undone.
 UPDATE_CAP_SECONDS = 3600
+# The workload runs 30 minutes. An update counts as started after it only once its process
+# has gone and this long has passed since it started; one started sooner is followed by one
+# more, so the cycle's final update reads a workload that has completed. The process check
+# alone let the final one start at 30.0 minutes.
+FINAL_RUN_SECONDS = 31 * 60
 SMOKE = dbutils.widgets.get("smoke") == "true"
 PIPELINE_NAME = dbutils.widgets.get("pipeline_name")
 CHANGES_PIPELINE_NAME = dbutils.widgets.get("changes_pipeline_name")
@@ -885,7 +891,8 @@ def workload_running():
 def pipeline_runs(cycle, workload_started):
     # Triggered updates only: the full refresh, then one update after another, each to its
     # end, until TRIGGERED_MINUTES have passed since the workload started and one of them
-    # started after the workload had ended (it alone reads the workload's last changes).
+    # started after the workload had ended (it alone reads the workload's last changes) and
+    # at least FINAL_RUN_SECONDS after it started.
     event(cycle, "cycle", "pipeline runs starting")
     set_continuous(cycle, False)
     set_continuous(cycle, False, p=CHANGES)
@@ -902,12 +909,21 @@ def pipeline_runs(cycle, workload_started):
         kind = "triggered full-refresh" if full_refresh else "triggered"
         ended = not workload_running()
         elapsed = (time.time() - workload_started) / 60
+        # Started sooner than FINAL_RUN_SECONDS after the workload, an update does not count
+        # as after it, whatever the process check says, and one more follows (see there).
+        early = elapsed * 60 < FINAL_RUN_SECONDS
         event(
             cycle,
             "starting",
             f"run {run}: starting {kind} update, {elapsed:.1f} min after the workload started"
-            + (", which has ended" if ended else ""),
+            + (", which has ended" if ended else "")
+            + (
+                f", under {FINAL_RUN_SECONDS // 60} min after it started, so one more follows"
+                if ended and early and not after_workload
+                else ""
+            ),
         )
+        ended = ended and not early
         update_id = start_update(cycle, f"run {run}", full_refresh)
         after_workload = after_workload or ended
         event(cycle, "started", f"run {run}: started {kind} update {update_id}")
