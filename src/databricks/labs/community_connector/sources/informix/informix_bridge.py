@@ -294,6 +294,14 @@ class PurePythonInformixBridge(
             held_bytes: dict[int, int] = {}
             truncated = False
             completed_transactions = 0
+            # Finished transactions no caller can use: rolled back, or committed at or below
+            # ``after``, which the stream served already. Each by its BEGIN's LSN, as
+            # Informix reuses transaction IDs; their records go once they are a good share
+            # of the poll's (_compact_finished).
+            begins: dict[int, int] = {}
+            finished: set[tuple[int, int]] = set()
+            finished_records = 0
+            finished_bytes = 0
             metadata_labels: set[int] = set()
             # Every captured table's catalog entry, read in one batch when the first
             # metadata record arrives. Full-row logging is on for each of them by then, so
@@ -358,6 +366,38 @@ class PurePythonInformixBridge(
                 ):
                     _spill_open(open_transactions.largest())
 
+            def _compact_finished() -> None:
+                # A poll restarted at an old open BEGIN reads again every transaction the
+                # stream served since, and a rolled-back one serves nobody. Kept, their
+                # records reached a poll bound before anything new: the poll ended there,
+                # or failed (54), at every poll, and a shared shard, which re-reads from
+                # the same BEGIN, never got past them again. They go before a bound
+                # ends the poll, once they are a quarter of what it holds, so that a pass
+                # over the records always frees a good part of them.
+                nonlocal retained_bytes, finished_records, finished_bytes
+                if not finished or (
+                    finished_records * 4 < len(records)
+                    and not (max_poll_bytes and finished_bytes * 4 >= retained_bytes)
+                ):
+                    return
+                dropping: dict[int, bool] = {}
+                kept = []
+                for item in records:
+                    if "tx_id" not in item:
+                        kept.append(item)
+                        continue
+                    owner = int(item.get("tx_id") or 0)
+                    if item["op"] == "BEGIN":
+                        dropping[owner] = (owner, int(item["lsn"])) in finished
+                    if not dropping.get(owner):
+                        kept.append(item)
+                    elif item["op"] in {"COMMIT", "ROLLBACK"}:
+                        dropping[owner] = False
+                records[:] = kept
+                retained_bytes -= finished_bytes
+                finished.clear()
+                finished_records = finished_bytes = 0
+
             # cdc.max.records is a soft boundary: once crossed, finish every
             # transaction already observed so a transaction larger than the
             # native boundary can make progress. An idle open transaction is
@@ -412,6 +452,7 @@ class PurePythonInformixBridge(
                             held = int(record.get("tx_id") or 0)
                             held_bytes[held] = held_bytes.get(held, 0) + size
                     if max_poll_bytes and retained_bytes > max_poll_bytes:
+                        _compact_finished()
                         _spill_to_bound(lambda: retained_bytes > max_poll_bytes)
                     if max_poll_bytes and retained_bytes > max_poll_bytes:
                         _stop_at_poll_bound(f"cdc.max.poll.bytes={max_poll_bytes}")
@@ -446,6 +487,7 @@ class PurePythonInformixBridge(
                     if label and 1 <= label <= len(tables):
                         record["table"] = tables[label - 1]["logical_identity"]
                     if len(records) >= max_poll_records:
+                        _compact_finished()
                         _spill_to_bound(lambda: len(records) >= max_poll_records)
                     if len(records) >= max_poll_records:
                         _stop_at_poll_bound(f"cdc.max.poll.records={max_poll_records}")
@@ -482,6 +524,7 @@ class PurePythonInformixBridge(
                     if record["op"] == "BEGIN":
                         open_transactions.begin(tx_id)
                         held_bytes.pop(tx_id, None)
+                        begins[tx_id] = int(record["lsn"])
                     elif record["op"] in _DATA_OPS and not spilling:
                         open_transactions.append(tx_id, int(record["lsn"]))
                         if spill is not None and open_transactions.held(tx_id) > spill.threshold:
@@ -491,13 +534,22 @@ class PurePythonInformixBridge(
                         if spilling:
                             spill.discard(tx_id, int(record["lsn"]))
                     elif record["op"] in {"COMMIT", "ROLLBACK"}:
+                        held = open_transactions.held(tx_id)
                         open_transactions.finish(tx_id)
-                        held_bytes.pop(tx_id, None)
+                        freed = held_bytes.pop(tx_id, 0)
+                        begin = begins.pop(tx_id, None)
                         if spilling and record["op"] == "ROLLBACK":
                             spill.drop(tx_id)
                         elif spilling:
                             # Ahead of the COMMIT, so the transaction carries its pages.
                             records[-1:-1] = spill.finish(tx_id, int(record["lsn"]))
+                        elif begin is not None and (
+                            record["op"] == "ROLLBACK"
+                            or (after is not None and int(record["lsn"]) <= after)
+                        ):
+                            finished.add((tx_id, begin))
+                            finished_records += held + 2
+                            finished_bytes += freed
                     while (
                         spill is not None
                         and open_transactions.buffered > max_transaction_records

@@ -4,8 +4,11 @@ import base64
 import codecs
 import inspect
 import io
+import socket
 import ssl
 import struct
+import time
+import types
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -675,6 +678,61 @@ class SqliPacketTests(unittest.TestCase):
             client.execute("SELECT v FROM t", max_result_bytes=10)
         self.assertIsInstance(raised.exception, _sqli.SqliResultLimitExceeded)
         self.assertFalse(_sqli.reconnectable_error(raised.exception))
+
+    def test_a_sqli_socket_keeps_its_connection_alive_to_a_silent_peer(self):
+        # A path that drops packets without a reset left a CDC read blocked for its whole
+        # socket timeout, which grows to cdc.timeout for each record a read waits for.
+        raw = Mock()
+        raw.makefile.side_effect = OSError("stop after the socket options")
+        client = InformixSqliClient("host", 9088, "db", "user", "password", tls=False)
+        with (
+            patch("socket.create_connection", return_value=raw),
+            self.assertRaisesRegex(OSError, "stop after the socket options"),
+        ):
+            client._connect_once("host", 9088, "server", time.monotonic() + 30)
+        options = {call.args for call in raw.setsockopt.call_args_list}
+        self.assertIn((socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1), options)
+        idle = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE")
+        self.assertIn((socket.IPPROTO_TCP, idle, 15), options)
+        raw.close.assert_called_once_with()
+
+    def test_a_page_consumer_failure_is_its_own_and_spares_a_released_session(self):
+        # A page consumer stages to the Volume or the Files API. Its TimeoutError or
+        # ConnectionResetError was raised as a lost SQLI connection, and one on the last
+        # page, after the statement was released, poisoned a sound session.
+        description = types.SimpleNamespace(statement_id=1)
+        for failing, poisoned in ((0, True), (1, False)):
+            with self.subTest(failing=failing):
+                client = InformixSqliClient("host", 9088, "db", "user", "password")
+                client.state = ConnectionState.DATABASE_OPEN
+                pages = []
+
+                def consumer(page, failing=failing, pages=pages):
+                    pages.append(page)
+                    if len(pages) == failing + 1:
+                        raise ConnectionResetError("Files API reset the connection")
+
+                with (
+                    patch.object(
+                        client, "_require_open", return_value=(io.BytesIO(), io.BytesIO())
+                    ),
+                    patch.object(client, "_variable_tuples", return_value=False),
+                    patch.object(
+                        client,
+                        "_read_query_group",
+                        side_effect=[
+                            (description, [], False),
+                            (None, [{"v": 1}, {"v": 2}, {"v": 3}], True),
+                            (None, [], True),
+                            (None, [], True),
+                        ],
+                    ),
+                    patch.object(client, "close"),
+                    self.assertRaises(ConnectionResetError) as raised,
+                ):
+                    client.execute_pages("SELECT v FROM t", (), 2, consumer)
+                self.assertNotIsInstance(raised.exception, _sqli.SqliTransportError)
+                self.assertEqual(client.state == ConnectionState.POISONED, poisoned)
 
     def test_text_after_login_goes_both_ways_in_the_database_codeset(self):
         # Informix converts no text between the client's locale and the database's (probed

@@ -936,9 +936,9 @@ connection:
       type: string
       required: false
       description: >
-        Per-table cap on buffered-but-unconsumed transactions in a shard. When a shard's
-        slowest buffer reaches it, that
-        shard's daemon defers new reads (throttle to the slowest reader) until the
+        Per-table cap on the change records of buffered-but-unconsumed transactions in a
+        shard (each transaction counts at least one). When a shard's slowest buffer reaches
+        it, that shard's daemon defers new reads (throttle to the slowest reader) until the
         backlog drains, bounding driver memory. Default `200000`; minimum `1`.
 
     - name: state.gc.retention.days

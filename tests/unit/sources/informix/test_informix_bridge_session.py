@@ -2417,6 +2417,30 @@ class FairSlotQueueWiringTests(unittest.TestCase):
             bridge._acquire_connection_slot.call_count, informix_module._SLOT_CLAIM_RECONNECTS + 1
         )
 
+    def test_a_state_connection_dropped_under_a_claim_is_closed_before_the_next(self):
+        # Reopened for the next claim, the dropped handle was let go unclosed: it held its
+        # descriptor until it was collected.
+        bridge = self._bridge()
+        bridge.transport = mock.Mock()
+        handles = []
+
+        def claim(budget):
+            handle = mock.Mock(closed=2)
+            handles.append(handle)
+            bridge._lakebase_conn = handle
+            if len(handles) < 3:
+                raise ConnectionError("Lakebase reaped the connection")
+
+        bridge._acquire_connection_slot = claim
+        with mock.patch.object(
+            informix_module, "connection_lost_error_types", return_value=(ConnectionError,)
+        ):
+            bridge._ensure_connected()
+        self.assertEqual(len(handles), 3)
+        for handle in handles[:2]:
+            handle.close.assert_called_once_with()
+        handles[2].close.assert_not_called()
+
     def test_a_daemon_claim_after_a_dropped_state_connection_keeps_its_turnover_window(self):
         # A daemon waits by turnover, its limit a window without any slot changing hands.
         # Reopened after a long wait, its claim got what was left of the limit in

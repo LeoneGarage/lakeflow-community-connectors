@@ -177,6 +177,10 @@ class _BridgeSessionMixin:
                             raise
                         if attempt >= _SLOT_CLAIM_RECONNECTS:
                             raise
+                        # Closed by the client, it still held its descriptor until collected.
+                        if connection is not None:
+                            with contextlib.suppress(Exception):
+                                connection.close()
                         self._lakebase_conn = None
                         remaining = (
                             None if turnover else max(limit - (time.monotonic() - started), 1.0)

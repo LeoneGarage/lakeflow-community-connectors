@@ -176,7 +176,12 @@ class _UnlMixin:
         except (ValueError, UnicodeDecodeError) as error:
             # 264: snapshot.source '{}' has an unreadable {}
             raise InformixError(_m(264, source, _SNAPSHOT_MANIFEST_NAME)) from error
-        return parsed if isinstance(parsed, dict) else None
+        if not isinstance(parsed, dict):
+            # Malformed too: taken for absent, the snapshot pinned itself instead of the
+            # boundary the manifest was there to give.
+            # 264: snapshot.source '{}' has an unreadable {}
+            raise InformixError(_m(264, source, _SNAPSHOT_MANIFEST_NAME))
+        return parsed
 
     def _publish_unl_initialization(self, table: Table, scope: str, boundary: int) -> str:
         # Docstring: Publish the durable initialization record at an operator-supplied ``boundary``.

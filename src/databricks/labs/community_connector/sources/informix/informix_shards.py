@@ -516,6 +516,31 @@ def _schema_fingerprint(table: Table) -> str:
     return hashlib.sha256(repr(parts).encode("utf-8")).hexdigest()
 
 
+class _ShardBuffer(deque):
+    # Docstring: A table's buffered transactions, with the change records they hold counted
+    # (at least one each), for cdc.shared.buffer.max.records.
+
+    def __init__(self, transactions=()) -> None:
+        super().__init__()
+        self.records = 0
+        for tx in transactions:
+            self.append(tx)
+
+    @staticmethod
+    def _size(tx) -> int:
+        records = getattr(tx, "records", None)
+        return max(1, len(records)) if isinstance(records, (tuple, list)) else 1
+
+    def append(self, x) -> None:
+        super().append(x)
+        self.records += self._size(x)
+
+    def popleft(self):
+        tx = super().popleft()
+        self.records -= self._size(tx)
+        return tx
+
+
 class _SharedCdcShard:
     # Docstring: One shard of the sharded daemon-reader CDC pool.
     #
@@ -533,6 +558,9 @@ class _SharedCdcShard:
         # highest commit_lsn appended per table: dedups re-delivery and lets a lagging
         # or late subscriber replay its own history exactly once.
         self.cursors: dict[str, int] = {}
+        # The highest commit of a read that offered a table every transaction it holds:
+        # one at or below it, read again, offers the table nothing (see read_after).
+        self.examined: dict[str, int] = {}
         self.shared_restart: int | None = None
         # coherent snapshot, published atomically at the end of each read cycle
         self.schema: dict[str, "Table"] = {}
@@ -647,6 +675,7 @@ class _SharedCdcShard:
                 # start the table over from its floor, on direct reads until covered again.
                 self.buffers.pop(identity, None)
                 self.cursors.pop(identity, None)
+                self.examined.pop(identity, None)
                 existing = None
             entry = {
                 "table": table,
@@ -666,7 +695,7 @@ class _SharedCdcShard:
             # Drop what the consumer has durably consumed, as a view does. A consumer on
             # direct reads (the shard not ready, or the table not yet covered) gets no view,
             # so without this its buffer could reach the cap and stop the shard reading.
-            buf = self.buffers.setdefault(identity, deque())
+            buf = self.buffers.setdefault(identity, _ShardBuffer())
             while buf and buf[0].commit_lsn <= checkpoint_commit_lsn:
                 buf.popleft()
             # Lower the shared read cursor to admit a newly subscribed or lagging
@@ -688,6 +717,7 @@ class _SharedCdcShard:
 
         self.buffers.pop(identity, None)
         self.cursors.pop(identity, None)
+        self.examined.pop(identity, None)
         self.catalog.force_check()
 
     def poll(self, identity, table, capture, checkpoint_commit_lsn, floor_lsn, owner=None):
@@ -774,7 +804,7 @@ class _SharedCdcShard:
 
     def _evict_locked(self, identity):
         self.subscribers.pop(identity, None)
-        for store in (self.buffers, self.cursors, self.schema, self.open_begins):
+        for store in (self.buffers, self.cursors, self.examined, self.schema, self.open_begins):
             store.pop(identity, None)
 
     def ingest(self, raw, schema_map, min_lsn, current_lsn, read_start, captures=None):
@@ -812,16 +842,7 @@ class _SharedCdcShard:
                 for identity, sub in self.subscribers.items()
                 if not self._covered(sub) and read_start > sub["floor"]
             }
-            for tx in committed:
-                for identity, sub in self.subscribers.items():
-                    if identity in stale or tx.commit_lsn <= self.cursors.get(identity, 0):
-                        continue
-                    if any(
-                        _record_matches(record, sub["table"])
-                        for record in itertools.chain(tx.records, tx.spilled)
-                    ):
-                        self.buffers.setdefault(identity, deque()).append(tx)
-                        self.cursors[identity] = tx.commit_lsn
+            self._offer_locked(committed, schema_map, stale)
             # A subscriber is covered once a read that captured it was activated at or
             # below its floor: from then on its buffer holds everything above the floor.
             for identity in schema_map:
@@ -896,6 +917,52 @@ class _SharedCdcShard:
             self.ready = True
             self.condition.notify_all()
         return self.caught_up
+
+    def _offer_locked(self, committed, schema_map, stale) -> None:
+        # Docstring: Hand each table the read captured its transactions past its cursor,
+        # and record how far it has been offered them (see read_after). Only those tables:
+        # another holds no record of the read, and a record naming no table matched every
+        # table. Caller holds the lock.
+
+        offered = [
+            (identity, sub)
+            for identity, sub in self.subscribers.items()
+            if identity in schema_map and identity not in stale
+        ]
+        for tx in committed:
+            for identity, sub in offered:
+                if tx.commit_lsn <= self.cursors.get(identity, 0):
+                    continue
+                if any(
+                    _record_matches(record, sub["table"])
+                    for record in itertools.chain(tx.records, tx.spilled)
+                ):
+                    self.buffers.setdefault(identity, _ShardBuffer()).append(tx)
+                    self.cursors[identity] = tx.commit_lsn
+        if committed:
+            for identity, _sub in offered:
+                self.examined[identity] = max(
+                    self.examined.get(identity, 0), committed[-1].commit_lsn
+                )
+
+    def read_after(self, identities) -> int | None:
+        # Docstring: The commit a read for ``identities`` may read past, or None when one of
+        # them has gone: each transaction committed at or below it was offered to every one
+        # of them by an earlier read, or is at or below its checkpoint.
+        #
+        # The read restarts at the oldest open BEGIN, and reads again every transaction
+        # committed since. Counted toward its bounds, they ended it before anything new,
+        # every time, once they outnumbered cdc.max.poll.records: the shard stayed there,
+        # even after the open transaction had committed, past where every read stopped.
+
+        with self.condition:
+            values = []
+            for identity in identities:
+                entry = self.subscribers.get(identity)
+                if entry is None:
+                    return None
+                values.append(max(self.examined.get(identity, 0), int(entry["checkpoint"])))
+            return min(values, default=None)
 
     def mark_unready(self):
         with self.condition:
@@ -1248,8 +1315,11 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
                 ):
                     return
             with shard.condition:
+                # By the change records held, as the option says: by transactions, a slow
+                # reader's buffer of large ones held many times the cap in rows.
                 throttled = have_subscribers and any(
-                    len(buf) >= shard.buffer_cap for buf in shard.buffers.values()
+                    getattr(buf, "records", len(buf)) >= shard.buffer_cap
+                    for buf in shard.buffers.values()
                 )
                 restart = shard.shared_restart
                 identities = [(identity, sub["table"]) for identity, sub in subscribers.items()]
@@ -1287,6 +1357,7 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
                     shard.timeout_seconds,
                     shard.max_records,
                     table=subscribers[next(iter(schema_map))]["table"],
+                    after=shard.read_after(schema_map),
                 )
                 caught_up = shard.ingest(raw, schema_map, min_lsn, current_lsn, restart, captures)
             except Exception:  # noqa: BLE001 - surfaced by degrading to direct reads

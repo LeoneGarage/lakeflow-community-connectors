@@ -3794,9 +3794,10 @@ class WorkspaceFilesApiTests(unittest.TestCase):
 
         def fake_urlopen(request, timeout=None):
             calls.append(request.get_header("Authorization"))
-            if outcomes[len(calls) - 1] == "401":
+            outcome = outcomes[len(calls) - 1]
+            if outcome in ("401", "503"):
                 raise lakebase_state.urllib.error.HTTPError(
-                    request.full_url, 401, "unauthorized", {}, io.BytesIO(b"expired")
+                    request.full_url, int(outcome), "refused", {}, io.BytesIO(b"expired")
                 )
             return _FakeHttpResponse(b"body")
 
@@ -3811,6 +3812,21 @@ class WorkspaceFilesApiTests(unittest.TestCase):
             self.assertEqual(client.get("/Volumes/c/s/v/x"), b"body")
         provider.refresh.assert_called_once_with("dapi-old")
         self.assertEqual(calls, ["Bearer dapi-old", "Bearer dapi-new"])
+
+    def test_a_401_on_the_last_attempt_is_retried_with_the_replaced_token(self):
+        # The one retry with a replaced token took an attempt of its own: on the last one
+        # it ended the loop unsent, and the request failed as the 503s before it.
+        provider = mock.Mock()
+        provider.bearer.side_effect = ["dapi-old"] * 4 + ["dapi-new"]
+        client = lakebase_state.WorkspaceFilesApi("https://ws", provider)
+        fake_urlopen, calls = self._unauthorized_then(["503", "503", "503", "401", "ok"])
+        with (
+            mock.patch.object(lakebase_state.urllib.request, "urlopen", fake_urlopen),
+            mock.patch.object(lakebase_state.time, "sleep"),
+        ):
+            self.assertEqual(client.get("/Volumes/c/s/v/x"), b"body")
+        provider.refresh.assert_called_once_with("dapi-old")
+        self.assertEqual(calls[-1], "Bearer dapi-new")
 
     def test_a_second_401_stands(self):
         provider = mock.Mock()

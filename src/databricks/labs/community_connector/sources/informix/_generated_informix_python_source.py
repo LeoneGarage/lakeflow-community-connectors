@@ -3515,7 +3515,10 @@ def register_lakeflow_source(spark):
                 url += "?overwrite=true"
             last_error: Exception | None = None
             refreshed = False
-            for attempt in range(_FILES_API_ATTEMPTS):
+            # The one retry with a replaced token takes no attempt of its own: taken on the last
+            # one, it ended the loop unsent, as a failure of the error before it.
+            attempt = 0
+            while attempt < _FILES_API_ATTEMPTS:
                 try:
                     bearer = self._credential.bearer()
                 except Exception as error:
@@ -3581,6 +3584,7 @@ def register_lakeflow_source(spark):
                     last_error = error
                 if attempt + 1 < _FILES_API_ATTEMPTS:
                     time.sleep(min(1.5 * (2**attempt), 8.0))
+                attempt += 1
             raise LakebaseStateError(
                 f"{method} files {volume_path} failed after {_FILES_API_ATTEMPTS} attempts"
             ) from last_error
@@ -12579,6 +12583,31 @@ def register_lakeflow_source(spark):
         return hashlib.sha256(repr(parts).encode("utf-8")).hexdigest()
 
 
+    class _ShardBuffer(deque):
+        # Docstring: A table's buffered transactions, with the change records they hold counted
+        # (at least one each), for cdc.shared.buffer.max.records.
+
+        def __init__(self, transactions=()) -> None:
+            super().__init__()
+            self.records = 0
+            for tx in transactions:
+                self.append(tx)
+
+        @staticmethod
+        def _size(tx) -> int:
+            records = getattr(tx, "records", None)
+            return max(1, len(records)) if isinstance(records, (tuple, list)) else 1
+
+        def append(self, x) -> None:
+            super().append(x)
+            self.records += self._size(x)
+
+        def popleft(self):
+            tx = super().popleft()
+            self.records -= self._size(tx)
+            return tx
+
+
     class _SharedCdcShard:
         # Docstring: One shard of the sharded daemon-reader CDC pool.
         #
@@ -12596,6 +12625,9 @@ def register_lakeflow_source(spark):
             # highest commit_lsn appended per table: dedups re-delivery and lets a lagging
             # or late subscriber replay its own history exactly once.
             self.cursors: dict[str, int] = {}
+            # The highest commit of a read that offered a table every transaction it holds:
+            # one at or below it, read again, offers the table nothing (see read_after).
+            self.examined: dict[str, int] = {}
             self.shared_restart: int | None = None
             # coherent snapshot, published atomically at the end of each read cycle
             self.schema: dict[str, "Table"] = {}
@@ -12710,6 +12742,7 @@ def register_lakeflow_source(spark):
                     # start the table over from its floor, on direct reads until covered again.
                     self.buffers.pop(identity, None)
                     self.cursors.pop(identity, None)
+                    self.examined.pop(identity, None)
                     existing = None
                 entry = {
                     "table": table,
@@ -12729,7 +12762,7 @@ def register_lakeflow_source(spark):
                 # Drop what the consumer has durably consumed, as a view does. A consumer on
                 # direct reads (the shard not ready, or the table not yet covered) gets no view,
                 # so without this its buffer could reach the cap and stop the shard reading.
-                buf = self.buffers.setdefault(identity, deque())
+                buf = self.buffers.setdefault(identity, _ShardBuffer())
                 while buf and buf[0].commit_lsn <= checkpoint_commit_lsn:
                     buf.popleft()
                 # Lower the shared read cursor to admit a newly subscribed or lagging
@@ -12751,6 +12784,7 @@ def register_lakeflow_source(spark):
 
             self.buffers.pop(identity, None)
             self.cursors.pop(identity, None)
+            self.examined.pop(identity, None)
             self.catalog.force_check()
 
         def poll(self, identity, table, capture, checkpoint_commit_lsn, floor_lsn, owner=None):
@@ -12837,7 +12871,7 @@ def register_lakeflow_source(spark):
 
         def _evict_locked(self, identity):
             self.subscribers.pop(identity, None)
-            for store in (self.buffers, self.cursors, self.schema, self.open_begins):
+            for store in (self.buffers, self.cursors, self.examined, self.schema, self.open_begins):
                 store.pop(identity, None)
 
         def ingest(self, raw, schema_map, min_lsn, current_lsn, read_start, captures=None):
@@ -12875,16 +12909,7 @@ def register_lakeflow_source(spark):
                     for identity, sub in self.subscribers.items()
                     if not self._covered(sub) and read_start > sub["floor"]
                 }
-                for tx in committed:
-                    for identity, sub in self.subscribers.items():
-                        if identity in stale or tx.commit_lsn <= self.cursors.get(identity, 0):
-                            continue
-                        if any(
-                            _record_matches(record, sub["table"])
-                            for record in itertools.chain(tx.records, tx.spilled)
-                        ):
-                            self.buffers.setdefault(identity, deque()).append(tx)
-                            self.cursors[identity] = tx.commit_lsn
+                self._offer_locked(committed, schema_map, stale)
                 # A subscriber is covered once a read that captured it was activated at or
                 # below its floor: from then on its buffer holds everything above the floor.
                 for identity in schema_map:
@@ -12959,6 +12984,52 @@ def register_lakeflow_source(spark):
                 self.ready = True
                 self.condition.notify_all()
             return self.caught_up
+
+        def _offer_locked(self, committed, schema_map, stale) -> None:
+            # Docstring: Hand each table the read captured its transactions past its cursor,
+            # and record how far it has been offered them (see read_after). Only those tables:
+            # another holds no record of the read, and a record naming no table matched every
+            # table. Caller holds the lock.
+
+            offered = [
+                (identity, sub)
+                for identity, sub in self.subscribers.items()
+                if identity in schema_map and identity not in stale
+            ]
+            for tx in committed:
+                for identity, sub in offered:
+                    if tx.commit_lsn <= self.cursors.get(identity, 0):
+                        continue
+                    if any(
+                        _record_matches(record, sub["table"])
+                        for record in itertools.chain(tx.records, tx.spilled)
+                    ):
+                        self.buffers.setdefault(identity, _ShardBuffer()).append(tx)
+                        self.cursors[identity] = tx.commit_lsn
+            if committed:
+                for identity, _sub in offered:
+                    self.examined[identity] = max(
+                        self.examined.get(identity, 0), committed[-1].commit_lsn
+                    )
+
+        def read_after(self, identities) -> int | None:
+            # Docstring: The commit a read for ``identities`` may read past, or None when one of
+            # them has gone: each transaction committed at or below it was offered to every one
+            # of them by an earlier read, or is at or below its checkpoint.
+            #
+            # The read restarts at the oldest open BEGIN, and reads again every transaction
+            # committed since. Counted toward its bounds, they ended it before anything new,
+            # every time, once they outnumbered cdc.max.poll.records: the shard stayed there,
+            # even after the open transaction had committed, past where every read stopped.
+
+            with self.condition:
+                values = []
+                for identity in identities:
+                    entry = self.subscribers.get(identity)
+                    if entry is None:
+                        return None
+                    values.append(max(self.examined.get(identity, 0), int(entry["checkpoint"])))
+                return min(values, default=None)
 
         def mark_unready(self):
             with self.condition:
@@ -13311,8 +13382,11 @@ def register_lakeflow_source(spark):
                     ):
                         return
                 with shard.condition:
+                    # By the change records held, as the option says: by transactions, a slow
+                    # reader's buffer of large ones held many times the cap in rows.
                     throttled = have_subscribers and any(
-                        len(buf) >= shard.buffer_cap for buf in shard.buffers.values()
+                        getattr(buf, "records", len(buf)) >= shard.buffer_cap
+                        for buf in shard.buffers.values()
                     )
                     restart = shard.shared_restart
                     identities = [(identity, sub["table"]) for identity, sub in subscribers.items()]
@@ -13350,6 +13424,7 @@ def register_lakeflow_source(spark):
                         shard.timeout_seconds,
                         shard.max_records,
                         table=subscribers[next(iter(schema_map))]["table"],
+                        after=shard.read_after(schema_map),
                     )
                     caught_up = shard.ingest(raw, schema_map, min_lsn, current_lsn, restart, captures)
                 except Exception:  # noqa: BLE001 - surfaced by degrading to direct reads
@@ -17243,6 +17318,10 @@ def register_lakeflow_source(spark):
                                 raise
                             if attempt >= _SLOT_CLAIM_RECONNECTS:
                                 raise
+                            # Closed by the client, it still held its descriptor until collected.
+                            if connection is not None:
+                                with contextlib.suppress(Exception):
+                                    connection.close()
                             self._lakebase_conn = None
                             remaining = (
                                 None if turnover else max(limit - (time.monotonic() - started), 1.0)
@@ -22053,7 +22132,12 @@ def register_lakeflow_source(spark):
             except (ValueError, UnicodeDecodeError) as error:
                 # 264: snapshot.source '{}' has an unreadable {}
                 raise InformixError(_m(264, source, _SNAPSHOT_MANIFEST_NAME)) from error
-            return parsed if isinstance(parsed, dict) else None
+            if not isinstance(parsed, dict):
+                # Malformed too: taken for absent, the snapshot pinned itself instead of the
+                # boundary the manifest was there to give.
+                # 264: snapshot.source '{}' has an unreadable {}
+                raise InformixError(_m(264, source, _SNAPSHOT_MANIFEST_NAME))
+            return parsed
 
         def _publish_unl_initialization(self, table: Table, scope: str, boundary: int) -> str:
             # Docstring: Publish the durable initialization record at an operator-supplied ``boundary``.
@@ -23249,6 +23333,55 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/informix/sqli.py
     ########################################################
 
+    _KEEPALIVE_OPTIONS = (
+        ("TCP_KEEPIDLE", 15),
+        ("TCP_KEEPALIVE", 15),  # macOS's name for the idle time
+        ("TCP_KEEPINTVL", 5),
+        ("TCP_KEEPCNT", 3),
+        ("TCP_USER_TIMEOUT", 30000),
+    )
+
+
+    def _set_keepalives(sock: socket.socket) -> None:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for name, value in _KEEPALIVE_OPTIONS:
+            option = getattr(socket, name, None)
+            if option is not None:
+                with contextlib.suppress(OSError):
+                    sock.setsockopt(socket.IPPROTO_TCP, option, value)
+
+
+    class _PageDelivery:
+        # Docstring: execute_pages' rows, cut into pages of ``page_size`` for its consumer.
+        # ``failed`` says the consumer raised: its error is its own (a Volume or Files API
+        # write), not a lost SQLI connection.
+
+        def __init__(self, page_size: int, consumer: Callable[[list], None]) -> None:
+            self.page_size = page_size
+            self.consumer = consumer
+            self.pending: list[dict[str, object]] = []
+            self.failed = False
+
+        def take(self, batch: list[dict[str, object]]) -> None:
+            self.pending.extend(batch)
+            while len(self.pending) >= self.page_size:
+                page = self.pending[: self.page_size]
+                del self.pending[: self.page_size]
+                self._deliver(page)
+
+        def finish(self) -> None:
+            if self.pending:
+                page, self.pending = self.pending, []
+                self._deliver(page)
+
+        def _deliver(self, page: list[dict[str, object]]) -> None:
+            try:
+                self.consumer(page)
+            except BaseException:
+                self.failed = True
+                raise
+
+
     @dataclass(eq=False, repr=False)
     class InformixSqliClient:
         hostname: str
@@ -23410,6 +23543,7 @@ def register_lakeflow_source(spark):
             try:
                 raw.settimeout(min(self.socket_timeout, max(0.001, deadline - time.monotonic())))
                 raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                _set_keepalives(raw)
                 if self.tls:
                     connection = context.wrap_socket(raw, server_hostname=host)
                 self._socket = connection
@@ -23840,14 +23974,9 @@ def register_lakeflow_source(spark):
             if _statement_keyword(sql) in _NON_ROW_STATEMENTS:
                 raise ValueError("execute_pages requires a row-producing statement")
             _, output_stream = self._require_open()
-            pending: list[dict[str, object]] = []
-
-            def consume(batch: list[dict[str, object]]) -> None:
-                pending.extend(batch)
-                while len(pending) >= page_size:
-                    page = pending[:page_size]
-                    del pending[:page_size]
-                    page_consumer(page)
+            pages = _PageDelivery(page_size, page_consumer)
+            # Once the statement is released the session is as good as before.
+            released = False
 
             with self._lock:
                 try:
@@ -23856,10 +23985,10 @@ def register_lakeflow_source(spark):
                     )
                     output_stream.flush()
                     description, initial, _ = self._read_query_group(None)
-                    consume(initial)
+                    pages.take(initial)
                     if description is None:
-                        if pending:
-                            page_consumer(pending)
+                        released = True
+                        pages.finish()
                         return
                     cursor_name = f"lc_{description.statement_id}"
                     variable = self._variable_tuples(description)
@@ -23886,23 +24015,25 @@ def register_lakeflow_source(spark):
                         )
                     output_stream.flush()
                     _, batch, exhausted = self._read_query_group(description)
-                    consume(batch)
+                    pages.take(batch)
                     while not exhausted:
                         output_stream.write(encode_fetch(description.statement_id))
                         output_stream.flush()
                         _, batch, exhausted = self._read_query_group(description)
-                        consume(batch)
+                        pages.take(batch)
                     output_stream.write(encode_close_release(description.statement_id))
                     output_stream.flush()
                     self._read_query_group(description)
                     output_stream.write(encode_close_release(description.statement_id, release=True))
                     output_stream.flush()
                     self._read_query_group(description)
-                    if pending:
-                        page_consumer(pending)
+                    released = True
+                    pages.finish()
                 except Exception as error:
-                    self._poison()
-                    _raise_connection_loss(error)
+                    if not released:
+                        self._poison()
+                    if not pages.failed:
+                        _raise_connection_loss(error)
                     raise
 
         def execute_command(self, sql: str) -> None:
@@ -24517,6 +24648,14 @@ def register_lakeflow_source(spark):
                 held_bytes: dict[int, int] = {}
                 truncated = False
                 completed_transactions = 0
+                # Finished transactions no caller can use: rolled back, or committed at or below
+                # ``after``, which the stream served already. Each by its BEGIN's LSN, as
+                # Informix reuses transaction IDs; their records go once they are a good share
+                # of the poll's (_compact_finished).
+                begins: dict[int, int] = {}
+                finished: set[tuple[int, int]] = set()
+                finished_records = 0
+                finished_bytes = 0
                 metadata_labels: set[int] = set()
                 # Every captured table's catalog entry, read in one batch when the first
                 # metadata record arrives. Full-row logging is on for each of them by then, so
@@ -24581,6 +24720,38 @@ def register_lakeflow_source(spark):
                     ):
                         _spill_open(open_transactions.largest())
 
+                def _compact_finished() -> None:
+                    # A poll restarted at an old open BEGIN reads again every transaction the
+                    # stream served since, and a rolled-back one serves nobody. Kept, their
+                    # records reached a poll bound before anything new: the poll ended there,
+                    # or failed (54), at every poll, and a shared shard, which re-reads from
+                    # the same BEGIN, never got past them again. They go before a bound
+                    # ends the poll, once they are a quarter of what it holds, so that a pass
+                    # over the records always frees a good part of them.
+                    nonlocal retained_bytes, finished_records, finished_bytes
+                    if not finished or (
+                        finished_records * 4 < len(records)
+                        and not (max_poll_bytes and finished_bytes * 4 >= retained_bytes)
+                    ):
+                        return
+                    dropping: dict[int, bool] = {}
+                    kept = []
+                    for item in records:
+                        if "tx_id" not in item:
+                            kept.append(item)
+                            continue
+                        owner = int(item.get("tx_id") or 0)
+                        if item["op"] == "BEGIN":
+                            dropping[owner] = (owner, int(item["lsn"])) in finished
+                        if not dropping.get(owner):
+                            kept.append(item)
+                        elif item["op"] in {"COMMIT", "ROLLBACK"}:
+                            dropping[owner] = False
+                    records[:] = kept
+                    retained_bytes -= finished_bytes
+                    finished.clear()
+                    finished_records = finished_bytes = 0
+
                 # cdc.max.records is a soft boundary: once crossed, finish every
                 # transaction already observed so a transaction larger than the
                 # native boundary can make progress. An idle open transaction is
@@ -24635,6 +24806,7 @@ def register_lakeflow_source(spark):
                                 held = int(record.get("tx_id") or 0)
                                 held_bytes[held] = held_bytes.get(held, 0) + size
                         if max_poll_bytes and retained_bytes > max_poll_bytes:
+                            _compact_finished()
                             _spill_to_bound(lambda: retained_bytes > max_poll_bytes)
                         if max_poll_bytes and retained_bytes > max_poll_bytes:
                             _stop_at_poll_bound(f"cdc.max.poll.bytes={max_poll_bytes}")
@@ -24669,6 +24841,7 @@ def register_lakeflow_source(spark):
                         if label and 1 <= label <= len(tables):
                             record["table"] = tables[label - 1]["logical_identity"]
                         if len(records) >= max_poll_records:
+                            _compact_finished()
                             _spill_to_bound(lambda: len(records) >= max_poll_records)
                         if len(records) >= max_poll_records:
                             _stop_at_poll_bound(f"cdc.max.poll.records={max_poll_records}")
@@ -24705,6 +24878,7 @@ def register_lakeflow_source(spark):
                         if record["op"] == "BEGIN":
                             open_transactions.begin(tx_id)
                             held_bytes.pop(tx_id, None)
+                            begins[tx_id] = int(record["lsn"])
                         elif record["op"] in _DATA_OPS and not spilling:
                             open_transactions.append(tx_id, int(record["lsn"]))
                             if spill is not None and open_transactions.held(tx_id) > spill.threshold:
@@ -24714,13 +24888,22 @@ def register_lakeflow_source(spark):
                             if spilling:
                                 spill.discard(tx_id, int(record["lsn"]))
                         elif record["op"] in {"COMMIT", "ROLLBACK"}:
+                            held = open_transactions.held(tx_id)
                             open_transactions.finish(tx_id)
-                            held_bytes.pop(tx_id, None)
+                            freed = held_bytes.pop(tx_id, 0)
+                            begin = begins.pop(tx_id, None)
                             if spilling and record["op"] == "ROLLBACK":
                                 spill.drop(tx_id)
                             elif spilling:
                                 # Ahead of the COMMIT, so the transaction carries its pages.
                                 records[-1:-1] = spill.finish(tx_id, int(record["lsn"]))
+                            elif begin is not None and (
+                                record["op"] == "ROLLBACK"
+                                or (after is not None and int(record["lsn"]) <= after)
+                            ):
+                                finished.add((tx_id, begin))
+                                finished_records += held + 2
+                                finished_bytes += freed
                         while (
                             spill is not None
                             and open_transactions.buffered > max_transaction_records

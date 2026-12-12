@@ -52,6 +52,20 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
         with open(os.path.join(source, "_manifest.json"), "w") as handle:
             json.dump(fields, handle)
 
+    def test_a_manifest_that_is_not_an_object_fails_closed(self):
+        # Valid JSON that is no object was taken for no manifest at all: the snapshot
+        # pinned itself instead of the boundary the manifest was there to give.
+        for content in ("[]", "null", '"boundary"'):
+            with self.subTest(content):
+                source = self._source("1|alpha|\n")
+                with open(os.path.join(source, "_manifest.json"), "w") as handle:
+                    handle.write(content)
+                with self.assertRaisesRegex(InformixError, "unreadable _manifest.json"):
+                    rows, _ = self.connector(FakeBridge()).read_table(
+                        "app.orders", {}, {"snapshot.source": source}
+                    )
+                    list(rows)
+
     def test_unl_row_commit_time_from_manifest_boundary_time(self):
         # A file-source snapshot has no live boundary to query, so `r` rows take their
         # commit time from the extract's _manifest.json boundary_time (epoch seconds).

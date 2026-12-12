@@ -96,6 +96,59 @@ from databricks.labs.community_connector.sources.informix.sqli_codec import (
     redirect_host_key,
 )
 
+# A path that drops packets without a reset left a CDC read blocked for its whole socket
+# timeout, which grows to cdc.timeout for each record a read waits for (21 minutes at the
+# defaults), while the slot heartbeat kept the lease. A silent peer now ends the
+# connection in about 30 s, as the Lakebase connections do; a live server answers the
+# probes however long its read waits. Each option only where the platform has it.
+_KEEPALIVE_OPTIONS = (
+    ("TCP_KEEPIDLE", 15),
+    ("TCP_KEEPALIVE", 15),  # macOS's name for the idle time
+    ("TCP_KEEPINTVL", 5),
+    ("TCP_KEEPCNT", 3),
+    ("TCP_USER_TIMEOUT", 30000),
+)
+
+
+def _set_keepalives(sock: socket.socket) -> None:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for name, value in _KEEPALIVE_OPTIONS:
+        option = getattr(socket, name, None)
+        if option is not None:
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, option, value)
+
+
+class _PageDelivery:
+    # Docstring: execute_pages' rows, cut into pages of ``page_size`` for its consumer.
+    # ``failed`` says the consumer raised: its error is its own (a Volume or Files API
+    # write), not a lost SQLI connection.
+
+    def __init__(self, page_size: int, consumer: Callable[[list], None]) -> None:
+        self.page_size = page_size
+        self.consumer = consumer
+        self.pending: list[dict[str, object]] = []
+        self.failed = False
+
+    def take(self, batch: list[dict[str, object]]) -> None:
+        self.pending.extend(batch)
+        while len(self.pending) >= self.page_size:
+            page = self.pending[: self.page_size]
+            del self.pending[: self.page_size]
+            self._deliver(page)
+
+    def finish(self) -> None:
+        if self.pending:
+            page, self.pending = self.pending, []
+            self._deliver(page)
+
+    def _deliver(self, page: list[dict[str, object]]) -> None:
+        try:
+            self.consumer(page)
+        except BaseException:
+            self.failed = True
+            raise
+
 
 @dataclass(eq=False, repr=False)
 class InformixSqliClient:
@@ -258,6 +311,7 @@ class InformixSqliClient:
         try:
             raw.settimeout(min(self.socket_timeout, max(0.001, deadline - time.monotonic())))
             raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            _set_keepalives(raw)
             if self.tls:
                 connection = context.wrap_socket(raw, server_hostname=host)
             self._socket = connection
@@ -688,14 +742,9 @@ class InformixSqliClient:
         if _statement_keyword(sql) in _NON_ROW_STATEMENTS:
             raise ValueError("execute_pages requires a row-producing statement")
         _, output_stream = self._require_open()
-        pending: list[dict[str, object]] = []
-
-        def consume(batch: list[dict[str, object]]) -> None:
-            pending.extend(batch)
-            while len(pending) >= page_size:
-                page = pending[:page_size]
-                del pending[:page_size]
-                page_consumer(page)
+        pages = _PageDelivery(page_size, page_consumer)
+        # Once the statement is released the session is as good as before.
+        released = False
 
         with self._lock:
             try:
@@ -704,10 +753,10 @@ class InformixSqliClient:
                 )
                 output_stream.flush()
                 description, initial, _ = self._read_query_group(None)
-                consume(initial)
+                pages.take(initial)
                 if description is None:
-                    if pending:
-                        page_consumer(pending)
+                    released = True
+                    pages.finish()
                     return
                 cursor_name = f"lc_{description.statement_id}"
                 variable = self._variable_tuples(description)
@@ -734,23 +783,25 @@ class InformixSqliClient:
                     )
                 output_stream.flush()
                 _, batch, exhausted = self._read_query_group(description)
-                consume(batch)
+                pages.take(batch)
                 while not exhausted:
                     output_stream.write(encode_fetch(description.statement_id))
                     output_stream.flush()
                     _, batch, exhausted = self._read_query_group(description)
-                    consume(batch)
+                    pages.take(batch)
                 output_stream.write(encode_close_release(description.statement_id))
                 output_stream.flush()
                 self._read_query_group(description)
                 output_stream.write(encode_close_release(description.statement_id, release=True))
                 output_stream.flush()
                 self._read_query_group(description)
-                if pending:
-                    page_consumer(pending)
+                released = True
+                pages.finish()
             except Exception as error:
-                self._poison()
-                _raise_connection_loss(error)
+                if not released:
+                    self._poison()
+                if not pages.failed:
+                    _raise_connection_loss(error)
                 raise
 
     def execute_command(self, sql: str) -> None:

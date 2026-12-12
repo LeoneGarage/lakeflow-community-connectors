@@ -14,6 +14,7 @@ import pickle
 import random as random_module
 import tempfile
 import time
+import types
 import unittest
 from decimal import Decimal
 from unittest import mock
@@ -916,6 +917,100 @@ class SharedCdcShardTests(unittest.TestCase):
         shard.configure(timeout_seconds=5, max_records=256, **base)
         shard.configure(timeout_seconds=30, max_records=64, **base)
         self.assertEqual((shard.timeout_seconds, shard.max_records), (5, 256))
+
+    def test_a_shard_read_reads_past_what_it_offered_every_table_already(self):
+        # A shard restarts at the oldest open BEGIN, and read again every transaction that
+        # committed since. Counted toward cdc.max.poll.records, they ended each read before
+        # anything new once they outnumbered it: the shard stayed there for good. A read now
+        # reads past what every table it captures was offered, or holds at its checkpoint.
+        shard = self._shard_with_two_tables()
+        self.assertEqual(shard.read_after(self._schema_map()), 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        self.assertEqual(shard.read_after(self._schema_map()), 105)
+        late = Table.parse(_table(name="late"), "demo")
+        shard.subscribe(late.native_identity, late, _capture_descriptor(late), 50, 40)
+        both = {**self._schema_map(), late.native_identity: late}
+        self.assertEqual(shard.read_after(both), 50)
+        # A table started over (its capture changed) is offered its history again.
+        shard.subscribe(self.id_a, self.table_a, {"changed": True}, 30, 20)
+        self.assertEqual(shard.read_after(self._schema_map()), 30)
+        self.assertIsNone(shard.read_after({"demo:app.gone": late}))
+
+    def test_the_shard_daemon_reads_past_what_it_offered(self):
+        class Stop(BaseException):
+            pass
+
+        reads = []
+
+        class Reader:
+            _bridge = types.SimpleNamespace(minimum_lsn=lambda: 1, current_lsn=lambda: 500)
+
+            def _read_changes_with_reconnect(self, captures, restart, *_args, table, after=None):
+                reads.append((restart, after))
+                raise Stop
+
+            def close(self):
+                pass
+
+        shard = self._shard_with_two_tables()
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.shared_restart = 100  # held back by a transaction still open
+        shard.reader_factory = Reader
+        with (
+            mock.patch.object(
+                informix_module, "_shard_schema_map", return_value=(self._schema_map(), [])
+            ),
+            self.assertRaises(Stop),
+        ):
+            informix_module._run_shared_cdc_shard(shard, None)
+        self.assertEqual(reads, [(100, 105)])
+
+    def test_a_read_offers_its_transactions_only_to_the_tables_it_captured(self):
+        # A table subscribed while a read was in flight, which the read did not capture,
+        # was offered its transactions anyway: a record naming no table matched it.
+        shard = self._shard_with_two_tables()
+        stream = [
+            {"op": "BEGIN", "tx_id": 1, "lsn": 100},
+            {"op": "TRUNCATE", "tx_id": 1, "lsn": 101},
+            {"op": "COMMIT", "tx_id": 1, "lsn": 102},
+            {"op": "TIMEOUT", "lsn": 103},
+        ]
+        shard.ingest(stream, {self.id_a: self.table_a}, 1, 103, 0)
+        self.assertEqual([tx.tx_id for tx in shard.buffers[self.id_a]], [1])
+        self.assertEqual(list(shard.buffers.get(self.id_b, ())), [])
+
+    def test_a_shard_buffer_is_capped_by_the_change_records_it_holds(self):
+        # cdc.shared.buffer.max.records counted transactions: a slow reader's buffer of
+        # large ones held many times the cap in rows before the shard stopped reading.
+        class Throttled(BaseException):
+            pass
+
+        class Read(BaseException):
+            pass
+
+        def reader():
+            raise Read
+
+        shard = self._shard_with_two_tables()
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        large = informix_module.CommittedTransaction(
+            9, 200, 210, 200, tuple({"op": "INSERT", "lsn": 201 + i} for i in range(5))
+        )
+        shard.buffers[self.id_a].append(large)
+        self.assertEqual(shard.buffers[self.id_a].records, 6)
+        shard.buffer_cap = 3
+        shard.reader_factory = reader
+        with (
+            mock.patch.object(shard.condition, "wait", side_effect=Throttled),
+            self.assertRaises(Throttled),
+        ):
+            informix_module._run_shared_cdc_shard(shard, None)
+        # Taken by its reader, the buffer holds no more than the cap: the shard reads.
+        shard.buffers[self.id_a].popleft()
+        shard.buffers[self.id_a].popleft()
+        self.assertEqual(shard.buffers[self.id_a].records, 0)
+        with self.assertRaises(Read):
+            informix_module._run_shared_cdc_shard(shard, None)
 
     def _shard_with_two_tables(self):
         shard = _SharedCdcShard()

@@ -1054,7 +1054,10 @@ class WorkspaceFilesApi:
             url += "?overwrite=true"
         last_error: Exception | None = None
         refreshed = False
-        for attempt in range(_FILES_API_ATTEMPTS):
+        # The one retry with a replaced token takes no attempt of its own: taken on the last
+        # one, it ended the loop unsent, as a failure of the error before it.
+        attempt = 0
+        while attempt < _FILES_API_ATTEMPTS:
             try:
                 bearer = self._credential.bearer()
             except Exception as error:
@@ -1120,6 +1123,7 @@ class WorkspaceFilesApi:
                 last_error = error
             if attempt + 1 < _FILES_API_ATTEMPTS:
                 time.sleep(min(1.5 * (2**attempt), 8.0))
+            attempt += 1
         raise LakebaseStateError(
             f"{method} files {volume_path} failed after {_FILES_API_ATTEMPTS} attempts"
         ) from last_error
