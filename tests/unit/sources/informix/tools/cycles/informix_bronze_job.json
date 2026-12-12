@@ -1,16 +1,30 @@
 {
   "name": "Informix bronze",
   "max_concurrent_runs": 1,
-  "parameters": [{"name": "full_refresh", "default": "false"}],
+  "parameters": [{"name": "full_refresh", "default": "false"}, {"name": "mode", "default": "triggered"}],
   "environments": [{"environment_key": "default", "spec": {"environment_version": "2"}}],
   "tasks": [
     {
+      "task_key": "stop_streaming",
+      "environment_key": "default",
+      "spark_python_task": {
+        "python_file": "<Git folder>/tests/unit/sources/informix/tools/cycles/pipeline_mode_test_tool.py",
+        "parameters": ["--mode", "{{job.parameters.mode}}", "--phase", "stop", "--bronze-pipeline-id", "<informix-pipeline id>", "--changes-pipeline-id", "<informix-changes-pipeline id>", "--silver-pipeline-id", "<informix-silver-pipeline id>"]
+      }
+    },
+    {
       "task_key": "is_full_refresh",
+      "depends_on": [{"task_key": "stop_streaming"}],
       "condition_task": {"op": "NOT_EQUAL", "left": "{{job.parameters.full_refresh}}", "right": "false"}
     },
     {
-      "task_key": "bronze_update",
+      "task_key": "is_triggered",
       "depends_on": [{"task_key": "is_full_refresh", "outcome": "false"}],
+      "condition_task": {"op": "EQUAL_TO", "left": "{{tasks.stop_streaming.values.run_triggered}}", "right": "true"}
+    },
+    {
+      "task_key": "bronze_update",
+      "depends_on": [{"task_key": "is_triggered", "outcome": "true"}],
       "pipeline_task": {"pipeline_id": "<informix-pipeline id>", "full_refresh": false}
     },
     {
@@ -52,6 +66,21 @@
       "task_key": "silver_after_refresh",
       "depends_on": [{"task_key": "changes_with_corrections"}],
       "pipeline_task": {"pipeline_id": "<informix-silver-pipeline id>", "full_refresh": false}
+    },
+    {
+      "task_key": "is_streaming",
+      "depends_on": [{"task_key": "is_triggered", "outcome": "false"}, {"task_key": "silver_update"}, {"task_key": "silver_after_refresh"}],
+      "run_if": "AT_LEAST_ONE_SUCCESS",
+      "condition_task": {"op": "EQUAL_TO", "left": "{{job.parameters.mode}}", "right": "streaming"}
+    },
+    {
+      "task_key": "start_streaming",
+      "depends_on": [{"task_key": "is_streaming", "outcome": "true"}],
+      "environment_key": "default",
+      "spark_python_task": {
+        "python_file": "<Git folder>/tests/unit/sources/informix/tools/cycles/pipeline_mode_test_tool.py",
+        "parameters": ["--mode", "{{job.parameters.mode}}", "--phase", "start", "--bronze-pipeline-id", "<informix-pipeline id>", "--changes-pipeline-id", "<informix-changes-pipeline id>", "--silver-pipeline-id", "<informix-silver-pipeline id>"]
+      }
     }
   ]
 }
