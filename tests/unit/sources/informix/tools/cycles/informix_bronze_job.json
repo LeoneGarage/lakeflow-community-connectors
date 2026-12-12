@@ -9,7 +9,7 @@
       "environment_key": "default",
       "spark_python_task": {
         "python_file": "<Git folder>/tests/unit/sources/informix/tools/cycles/pipeline_mode_test_tool.py",
-        "parameters": ["--mode", "{{job.parameters.mode}}", "--phase", "stop", "--bronze-pipeline-id", "<informix-pipeline id>", "--changes-pipeline-id", "<informix-changes-pipeline id>", "--silver-pipeline-id", "<informix-silver-pipeline id>"]
+        "parameters": ["--mode", "{{job.parameters.mode}}", "--phase", "stop", "--full-refresh", "{{job.parameters.full_refresh}}", "--bronze-pipeline-id", "<informix-pipeline id>", "--changes-pipeline-id", "<informix-changes-pipeline id>", "--silver-pipeline-id", "<informix-silver-pipeline id>"]
       }
     },
     {

@@ -226,6 +226,35 @@ class RunTriggeredTests(unittest.TestCase):
         self.assertEqual(values, {"run_triggered": "true"})
         self.assertFalse(client.looked_up("/api/2.1/unity-catalog/tables"))
 
+    def test_stopped_mode_stops_streaming_and_runs_nothing_else(self):
+        client = FakeClient({
+            BRONZE: {"continuous": True, "update": update("b1", True, "RUNNING")},
+            CHANGES: {"continuous": True, "update": update("c1", True, "RUNNING")},
+            SILVER: {},
+        })  # fmt: skip
+        code, out, values = run(
+            client, "--mode", "stopped", "--phase", "stop", *IDS, "--full-refresh", "false"
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(values, {"run_triggered": "false"})
+        self.assertEqual(client.posts("/stop"), [BRONZE, CHANGES])
+        self.assertTrue(all(not p["continuous"] for p in client.pipelines.values()))
+        self.assertFalse(client.looked_up("/api/2.1/unity-catalog/tables"))
+        self.assertIn("nothing else runs", out)
+
+    def test_stopped_mode_with_a_full_refresh_is_refused_before_anything_changes(self):
+        # Anything but false, as the job's is_full_refresh condition reads it.
+        for value in ("true", "tw060", "False", ""):
+            client = FakeClient({BRONZE: {"continuous": True,
+                                          "update": update("b1", True, "RUNNING")},
+                                 CHANGES: {}, SILVER: {}})  # fmt: skip
+            code, out, values = run(
+                client, "--mode", "stopped", "--phase", "stop", *IDS, "--full-refresh", value
+            )
+            self.assertEqual(code, 1, value)
+            self.assertIn("refused: mode stopped runs nothing", out)
+            self.assertEqual((client.calls, values), ([], {}))
+
     def test_streaming_starts_straight_away_when_every_table_exists(self):
         client = idle()
         code, out, values = run(client, "--mode", "streaming", "--phase", "stop", *IDS)
@@ -323,18 +352,19 @@ class StartTests(unittest.TestCase):
 
 class ArgumentTests(unittest.TestCase):
     def test_a_mode_the_job_condition_would_not_match_is_refused(self):
-        for mode in ("Streaming", "continuous", "", " streaming"):
+        for mode in ("Streaming", "continuous", "", " streaming", "Stopped", "stop"):
             client = idle()
             code, out, values = run(client, "--mode", mode, "--phase", "stop", *IDS)
             self.assertEqual(code, 1, mode)
             self.assertIn("refused", out)
             self.assertEqual((client.calls, values), ([], {}))
 
-    def test_start_in_triggered_mode_is_refused(self):
-        client = idle()
-        code, out, _ = run(client, "--mode", "triggered", "--phase", "start", *IDS)
-        self.assertEqual(code, 1)
-        self.assertEqual(client.calls, [])
+    def test_start_in_triggered_or_stopped_mode_is_refused(self):
+        for mode in ("triggered", "stopped"):
+            client = idle()
+            code, out, _ = run(client, "--mode", mode, "--phase", "start", *IDS)
+            self.assertEqual(code, 1, mode)
+            self.assertEqual(client.calls, [])
 
     def test_a_dry_run_changes_nothing(self):
         for phase, mode, pipelines in (
@@ -425,6 +455,12 @@ class JobTests(unittest.TestCase):
             self.assertEqual(args[args.index("--phase") + 1], phase)
             for flag, pipeline in pipelines.items():
                 self.assertEqual(args[args.index(flag) + 1], pipeline)
+        # The stop refuses stopped mode with a full refresh, reading the same value.
+        stop = self.tasks["stop_streaming"]["spark_python_task"]["parameters"]
+        self.assertEqual(
+            stop[stop.index("--full-refresh") + 1],
+            self.condition("is_full_refresh")[1],
+        )
 
 
 if __name__ == "__main__":

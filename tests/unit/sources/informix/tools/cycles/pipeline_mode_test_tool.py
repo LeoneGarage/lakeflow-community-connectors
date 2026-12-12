@@ -1,25 +1,30 @@
 """The bronze job's mode: every run stops streaming first, a streaming run starts it again.
 
-    pipeline_mode_test_tool.py --mode <triggered|streaming> --phase <stop|start>
+    pipeline_mode_test_tool.py --mode <triggered|streaming|stopped> --phase <stop|start>
                                --bronze-pipeline-id <id> --changes-pipeline-id <id>
-                               --silver-pipeline-id <id> [--dry-run]
+                               --silver-pipeline-id <id> [--full-refresh <value>] [--dry-run]
 
 ``--mode`` is the bronze job's mode parameter. With ``triggered`` (the default) the job runs
 as it always has: its updates run to their end and the run is over. With ``streaming`` it
 leaves its pipelines streaming: each runs a continuous update after the job run has ended,
-retrying failures as a production pipeline does, until the next job run.
+retrying failures as a production pipeline does, until the next job run. With ``stopped``
+it only stops streaming: the stop below is the whole run, and the pipelines are left
+triggered and idle. A full refresh with it (``--full-refresh``, the job's full_refresh
+parameter: anything but ``false``, as the job's condition reads it) is refused before
+anything changes.
 
 Every run first stops streaming (``--phase stop``, before anything else): each pipeline is
 set to triggered (its continuous setting false), a continuous update still running is
-stopped, and a triggered one is waited for, until each pipeline is idle. A full refresh, in
-either mode, then runs its triggered steps: it needs streaming stopped, since the changes
-pipeline's running flow would read bronze's refreshed snapshot as more of the old epoch,
-instead of the next update starting the new epoch's flow and its corrections.
+stopped, and a triggered one is waited for, until each pipeline is idle. A full refresh,
+in triggered or streaming mode, then runs its triggered steps: it needs streaming stopped,
+since the changes pipeline's running flow would read bronze's refreshed snapshot as more of
+the old epoch, instead of the next update starting the new epoch's flow and its
+corrections.
 
 The stop also tells the job whether its triggered updates run (task value
 ``run_triggered``, ``true`` or ``false``, which the job's is_triggered condition reads):
-always in triggered mode; in streaming mode only when a table the pipelines read is
-missing. The changes pipeline reads, for each table silver's SQL names
+always in triggered mode, never in stopped mode; in streaming mode only when a table the
+pipelines read is missing. The changes pipeline reads, for each table silver's SQL names
 (``changes.silver_sql``, parsed as changes_sql does), bronze's ``<table><suffix>``, and keeps
 ``<table>_changes``, which silver reads; all in ``bronze_schema``. Started together, a
 pipeline would start before the one it reads had made its tables, as on a first run or for
@@ -50,7 +55,7 @@ try:
 except ImportError:  # imported as cycles.pipeline_mode_test_tool, by the tests
     from cycles import changes_sql
 
-MODES = ("triggered", "streaming")
+MODES = ("triggered", "streaming", "stopped")
 FINAL_STATES = ("COMPLETED", "FAILED", "CANCELED")
 POLL_SECONDS = 15
 POLL_ERRORS = 10
@@ -191,6 +196,9 @@ def run_triggered(client, mode: str, changes_pipeline_id: str) -> bool:
     if mode == "triggered":
         print(f"{_now()} triggered mode: the triggered updates run")
         return True
+    if mode == "stopped":
+        print(f"{_now()} stopped mode: nothing runs after the stop")
+        return False
     missing = missing_tables(client, changes_pipeline_id)
     if missing:
         shown = ", ".join(missing[:10]) + (
@@ -270,11 +278,19 @@ def main(argv=None, client=None, set_task_value=None) -> int:
     parser.add_argument("--bronze-pipeline-id", required=True)
     parser.add_argument("--changes-pipeline-id", required=True)
     parser.add_argument("--silver-pipeline-id", required=True)
+    parser.add_argument("--full-refresh", default="false")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     # Exactly as the job's condition compares it: a value it would not match is refused.
     if args.mode not in MODES:
-        print(f"refused: mode {args.mode!r}: give triggered or streaming")
+        print(f"refused: mode {args.mode!r}: give triggered, streaming or stopped")
+        return 1
+    # As the job's is_full_refresh condition reads it: anything but false is a full refresh.
+    if args.mode == "stopped" and args.full_refresh != "false":
+        print(
+            f"refused: mode stopped runs nothing, but full_refresh is {args.full_refresh!r}: "
+            "give full_refresh false, or mode triggered or streaming"
+        )
         return 1
     if args.phase == "start" and args.mode != "streaming":
         print(f"refused: mode {args.mode}: nothing streams")
@@ -301,6 +317,7 @@ def main(argv=None, client=None, set_task_value=None) -> int:
         print(
             "streaming stopped: every pipeline is triggered and idle; "
             f"{TASK_VALUE}={str(triggered).lower()}"
+            + ("; nothing else runs" if args.mode == "stopped" else "")
         )
     else:
         print("streaming: every pipeline runs a continuous update")
