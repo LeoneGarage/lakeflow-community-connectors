@@ -775,7 +775,7 @@ class StreamRestartContractTests(LakeflowContractCase):
         shard.subscribe(
             identity, table, capture, int(checkpoint["commit_lsn"]), floor, connector._shard_owner
         )
-        raw = [{**r, "table": table.identity} if r["op"] in _DATA_OPS else dict(r) for r in stream]
+        raw = [{"table": table.identity, **r} if r["op"] in _DATA_OPS else dict(r) for r in stream]
         shard.ingest(
             raw + [{"op": "TIMEOUT", "lsn": 170}],
             {identity: table},
@@ -805,6 +805,50 @@ class StreamRestartContractTests(LakeflowContractCase):
         batches = self._read_all(connector, first)
 
         self.assertEqual([i for i, _ in self._landed(batches)], [2, 3, 4])
+
+    def test_a_shard_poll_cut_inside_another_tables_change_restarts_below_its_begin(self):
+        # A multi-table shard: O began (110) before tw214's A committed (130) and was handed
+        # over after it, with a change to another table only, when the poll stopped. Its
+        # tw214 change (115) is still to come, so tw214's restart stays at O's BEGIN, not
+        # A's restart (120): a direct read from there gets it back.
+        stream = [
+            _logged("A", "BEGIN", 120),
+            _logged("A", "INSERT", 121, {"id": 1, "value": "a"}),
+            _logged("A", "COMMIT", 130),
+            _logged("O", "BEGIN", 110),
+            _logged("O", "INSERT", 115, {"id": 5, "value": "o"}),
+            _logged("O", "COMMIT", 140),
+        ]
+        bridge = _LogReaderBridge(stream)
+        connector, checkpoint = self._snapshot(
+            bridge, shared_cdc=True, **{"cdc.shared.session": "process"}
+        )
+        table = connector._table("app.tw214", dict(self._OPTIONS))
+        cut = [*stream[:4], {**_logged("O", "INSERT", 112, {"id": 9}), "table": "demo:app.other"}]
+        shard = self._shard_with(connector, cut, table, checkpoint)
+        shard_records = [r for r in cut if r.get("table") != "demo:app.other"]
+        self.assertEqual(len(shard_records), 4)
+
+        with mock.patch.object(informix_module, "_shared_cdc_shard", lambda *a, **k: shard):
+            rows, first = connector.read_table("app.tw214", checkpoint, dict(self._OPTIONS))
+        self.assertEqual([r["id"] for r in rows], [1])
+        self.assertEqual(first["begin_lsn"], "110")
+        _read_cdc_directly(connector)
+        self.assertEqual([i for i, _ in self._landed(self._read_all(connector, first))], [5])
+
+    def test_a_shard_counts_an_update_whose_after_image_is_still_to_come_as_open(self):
+        # The poll stopped between an UPDATE's before and after images, the transaction's
+        # only change to the table so far: it is the table's open transaction all the same.
+        bridge = _LogReaderBridge([])
+        connector, checkpoint = self._snapshot(
+            bridge, shared_cdc=True, **{"cdc.shared.session": "process"}
+        )
+        table = connector._table("app.tw214", dict(self._OPTIONS))
+        before = {**_logged("O", "BEFORE_UPDATE", 112), "before": {"id": 5, "value": "o"}}
+        shard = self._shard_with(connector, [_logged("O", "BEGIN", 110), before], table, checkpoint)
+
+        self.assertEqual(shard.open_begins[table.native_identity], 110)
+        self.assertEqual(shard.open_floor, 110)
 
     def test_interleaved_deletes_of_a_keyless_append_table_land_across_a_budget_boundary(self):
         # tw318: only DELETEs, each landing a d tombstone. Two purges that began before the

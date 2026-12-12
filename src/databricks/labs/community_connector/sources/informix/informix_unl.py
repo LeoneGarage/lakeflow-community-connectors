@@ -780,11 +780,12 @@ class _UnlMixin:
                 # refresh
                 raise InformixError(_m(271, path, table.exposed_name, skipped, start_record))
             reader = [key, start_record, records]
-        try:
-            raw_records = list(itertools.islice(reader[2], limit) if limit else reader[2])
-        except BaseException:
-            self._unl_gzip_reader = None
-            raise
+        # Detached until the window is shaped: reading it advances the open iterator past
+        # the window, and shaping reads the manifest, which a dropped mount can fail. A
+        # retry in place (_plan_with_mount_retry) then reopens the file and skips to
+        # start_record, instead of reading on from where this attempt left the iterator.
+        self._unl_gzip_reader = None
+        raw_records = list(itertools.islice(reader[2], limit) if limit else reader[2])
         exhausted = limit is None or len(raw_records) < limit
         rows = self._shape_unl_records(table, table_options, snapshot_lsn, raw_records)
         reader[1] = start_record + len(raw_records)

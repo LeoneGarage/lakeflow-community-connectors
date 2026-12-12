@@ -597,6 +597,29 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
         with self.assertRaisesRegex(InformixError, "part-000.unl.gz changed size"):
             self.connector(FakeBridge()).latest_offset("app.orders", options, offset)
 
+    def test_a_gzip_window_whose_shaping_failed_reads_the_same_records_again(self):
+        # Shaping reads the manifest, so a dropped mount can fail it after the window's
+        # records were taken from the open file; the plan is then retried in place
+        # (_plan_with_mount_retry), and must read that window again, not the next one.
+        source = self._gzip_source(self._FIVE_RECORDS)
+        options = {"snapshot.source": source}
+        connector = self.connector(FakeBridge())
+        table = connector._table("app.orders", options)
+        split = connector._unl_all_splits(table, options)[0]
+        first, _, _ = connector._read_unl_gzip_window(table, options, 90, split, 0, 2)
+
+        with (
+            mock.patch.object(
+                connector, "_shape_unl_records", side_effect=OSError("transport endpoint")
+            ),
+            self.assertRaises(OSError),
+        ):
+            connector._read_unl_gzip_window(table, options, 90, split, 2, 2)
+        second, exhausted, read = connector._read_unl_gzip_window(table, options, 90, split, 2, 2)
+
+        self.assertEqual([row["id"] for row in first + second], [1, 2, 3, 4])
+        self.assertEqual((exhausted, read), (False, 2))
+
     def test_a_gzip_skip_past_the_end_of_the_file_fails_closed(self):
         # Backstop beneath the manifest: the reopen-and-skip never serves past a file
         # that holds fewer records than the checkpoint has served.

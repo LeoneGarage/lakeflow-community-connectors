@@ -1172,8 +1172,11 @@ class _IndexScanMixin:
 
         kept = []
         for tx in transactions:
+            # A spilled transaction's records aren't here to judge one by one: any window
+            # still open that it committed before the end of is refused, as a chunk holds the
+            # changes that committed before its window as well as some of those during it.
             if any(_record_matches(part, table) for part in tx.spilled) and (
-                not copy["done"] or any(w[3] < tx.commit_lsn <= w[4] for w in windows)
+                not copy["done"] or any(tx.commit_lsn <= w[4] for w in windows)
             ):
                 # 494: Informix incremental copy of '{}', which lands as a change log, cannot
                 # judge a transaction over cdc.spill.records while the copy runs; raise

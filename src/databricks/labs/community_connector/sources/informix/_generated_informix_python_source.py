@@ -4834,14 +4834,18 @@ def register_lakeflow_source(spark):
         # update, whose scope, request and credentials are other ones, and a worker that kept
         # the earlier update's would read under its scope and with a token since expired.
 
+        workspace = state.get("workspace") or {}
+        _CAPTURED_WORKSPACE.update(workspace)
         if state.get("scope"):
             _INFORMIX_REGISTRATION_CONTEXT["scope"] = state["scope"]
             _INFORMIX_REGISTRATION_CONTEXT["request"] = state.get("request")
             _INFORMIX_REGISTRATION_CONTEXT["reset_at"] = state.get("reset_at")
             # Whole: merged in, an earlier update's token stayed where this one carried none.
-            _CAPTURED_WORKSPACE.clear()
-        if state.get("workspace"):
-            _CAPTURED_WORKSPACE.update(state["workspace"])
+            # Replaced in place, the carried keys first: emptied and then filled, it read as
+            # no credentials in between to a thread reading them (lakebase_workspace's
+            # _workspace_credentials), which then fell back to the SDK's own.
+            for key in [key for key in _CAPTURED_WORKSPACE if key not in workspace]:
+                _CAPTURED_WORKSPACE.pop(key, None)
 
 
     def _informix_available_now_base(base: type, spark_session: Any | None = None) -> type:
@@ -10801,7 +10805,10 @@ def register_lakeflow_source(spark):
                 width, pad = int(literals[0]), literals[1]
                 if len(text) >= width:
                     return text[:width]
-                fill = (pad * width)[: width - len(text)]
+                # Only as many repeats as the gap takes: the width runs to 32767, and the whole
+                # width's worth of a pad was built for every row.
+                needed = width - len(text)
+                fill = (pad * -(-needed // len(pad)))[:needed] if pad else ""
                 return fill + text if name == "LPAD" else text + fill
             # MASK keeps the last ``keep`` characters; a value no longer than that is
             # masked whole, so a short value does not pass through unmasked.
@@ -12383,6 +12390,10 @@ def register_lakeflow_source(spark):
         reached_lsn: int | None = None
         # Where that idle read started (the shard's restart LSN), or None.
         read_start_lsn: int | None = None
+        # The oldest BEGIN of every transaction the read left open, whatever tables it has
+        # shown so far, or None: one can still hold changes to this table it hasn't read yet,
+        # so a checkpoint's restart stays at or below it (see _read_stream_batch).
+        open_floor: int | None = None
 
 
     def _table_id(table: Table) -> int | None:
@@ -12566,6 +12577,7 @@ def register_lakeflow_source(spark):
             self.read_start_lsn: int | None = None
             self.caught_up = False
             self.open_begins: dict[str, int | None] = {}
+            self.open_floor: int | None = None
             self.ready = False
             # daemon configuration, set by the first subscriber
             self.reader_factory: Callable[[], Any] | None = None
@@ -12774,6 +12786,7 @@ def register_lakeflow_source(spark):
                     open_begin=self.open_begins.get(identity),
                     reached_lsn=self.reached_lsn if caught_up else None,
                     read_start_lsn=self.read_start_lsn if caught_up else None,
+                    open_floor=self.open_floor,
                 )
 
         # ---- daemon side --------------------------------------------------------
@@ -12891,11 +12904,19 @@ def register_lakeflow_source(spark):
                         for item in buffer.open.values()
                         if any(
                             _record_matches(record, sub["table"])
-                            for record in itertools.chain(item.records, item.spilling)
+                            for record in itertools.chain(
+                                item.records,
+                                item.spilling,
+                                # An UPDATE's before image, its after image not read yet.
+                                () if item.pending_before is None else (item.pending_before,),
+                            )
                         )
                     ]
                     open_begins[identity] = min(begins) if begins else None
-                self.open_begins = open_begins
+                # Each table's open BEGIN counts only the transactions that have shown it a
+                # change; one cut off by the poll can hold more, of any table, past where the
+                # read stopped. The restart a table checkpoints stays below all of them.
+                self.open_begins, self.open_floor = open_begins, global_open
                 self.schema = dict(schema_map)
                 self.min_lsn = min_lsn
                 # current_lsn was sampled before the read, which can then reach further, into the
@@ -13424,6 +13445,7 @@ def register_lakeflow_source(spark):
             "open_begin": view.open_begin,
             "reached_lsn": view.reached_lsn,
             "read_start_lsn": view.read_start_lsn,
+            "open_floor": view.open_floor,
         }
 
 
@@ -13438,6 +13460,7 @@ def register_lakeflow_source(spark):
             open_begin=data["open_begin"],
             reached_lsn=data["reached_lsn"],
             read_start_lsn=data.get("read_start_lsn"),
+            open_floor=data.get("open_floor", data["open_begin"]),
         )
 
 
@@ -17617,6 +17640,8 @@ def register_lakeflow_source(spark):
                             ceiling=slot_count,
                             waiter_class=self._connection_waiter_class(),
                         )
+                    # The lease runs from the claim's renewed_at, no earlier than this.
+                    claimed_at = time.monotonic()
                     slot = acquire_slot(
                         connection,
                         namespace,
@@ -17639,7 +17664,7 @@ def register_lakeflow_source(spark):
                         lost = functools.partial(self._poison_connection_slot_lease, slot, stop)
                         heartbeat = threading.Thread(
                             target=self._heartbeat_connection_slot,
-                            args=(slot, stop, lost),
+                            args=(slot, stop, lost, claimed_at),
                             daemon=True,
                             name="informix-lakebase-slot-heartbeat",
                         )
@@ -17696,6 +17721,7 @@ def register_lakeflow_source(spark):
             slot: Any,
             stop: threading.Event,
             on_lease_lost: Callable[[], None] | None = None,
+            claimed_at: float | None = None,
         ) -> None:
             # Docstring: Renew a Postgres lease until released, poisoning it if renewal fails.
             #
@@ -17715,8 +17741,10 @@ def register_lakeflow_source(spark):
             # The lease runs from its last renewal: Postgres frees the slot for another
             # reader that long after renewed_at. Timed from the first failed renewal instead,
             # at least a heartbeat later, the transport outlived the lease by up to a minute.
-            # Started here, as the slot was just acquired.
-            renewed = time.monotonic()
+            # Each renewal counts from when it began: Postgres stamps renewed_at as it runs, so
+            # timed from its return, a slow one overstated the lease left by its round trip.
+            # The first from the claim's start (``claimed_at``), else from here.
+            renewed = time.monotonic() if claimed_at is None else claimed_at
             try:
                 while not stop.wait(_CONNECTION_SLOT_HEARTBEAT_SECONDS):
                     try:
@@ -17728,6 +17756,7 @@ def register_lakeflow_source(spark):
                         # Taken before the renewal, so work done during it counts at the next.
                         progressed = getattr(self, "_slot_progressed", False)
                         self._slot_progressed = False
+                        attempt = time.monotonic()
                         try:
                             held = (
                                 heartbeat_slot(connection, slot, progressed=True)
@@ -17743,7 +17772,7 @@ def register_lakeflow_source(spark):
                             # belongs to someone else. Nothing to retry.
                             report_lease_lost()
                             return
-                        renewed = time.monotonic()
+                        renewed = attempt
                     except Exception:
                         now = time.monotonic()
                         try:
@@ -17790,7 +17819,9 @@ def register_lakeflow_source(spark):
             self._connection_slot_heartbeat_stop = None
             self._connection_slot_heartbeat = None
             if stop is not None:
-                stop.set()
+                # Under the lock a heartbeat reports a lost lease with: once set, it reports none.
+                with getattr(self, "_lease_signal_lock", None) or contextlib.nullcontext():
+                    stop.set()
             if heartbeat is not None and heartbeat is not threading.current_thread():
                 # Returns as soon as the thread exits, so an ordinary release pays
                 # nothing. The bound matters only if a renewal is mid-flight, and the
@@ -17840,13 +17871,17 @@ def register_lakeflow_source(spark):
                 held = getattr(self, "_lakebase_slot", None)
                 return slot is not None and ((stop is not None and stop.is_set()) or held is not slot)
 
-            if superseded():
-                return
             lease_lost = getattr(self, "_connection_lease_lost", None)
-            if lease_lost is not None:
-                # Publish loss before waiting. The active operation can finish its
-                # bounded socket work, but its wrapper must discard the result.
-                lease_lost.set()
+            # Checked and published as one, against a release stopping this heartbeat: one
+            # that checked first and published after release_connection had cleared the loss
+            # left it standing for the next read, whose first operation then failed on it.
+            with getattr(self, "_lease_signal_lock", None) or contextlib.nullcontext():
+                if superseded():
+                    return
+                if lease_lost is not None:
+                    # Publish loss before waiting. The active operation can finish its
+                    # bounded socket work, but its wrapper must discard the result.
+                    lease_lost.set()
             operation_lock = getattr(self, "_operation_lock", None)
             context: Any = contextlib.nullcontext()
             # Whether an operation is still in flight when the transport is closed under it.
@@ -17951,6 +17986,7 @@ def register_lakeflow_source(spark):
                     self._lease_loss_unseen = False
                     if not self._connected:
                         self._release_connection_slot()
+                        self._clear_released_lease_loss()
                         return
                     # Publish the backlog hint here: this is the last point at which
                     # the connection is still live *and* the slot is still held, which
@@ -17966,6 +18002,20 @@ def register_lakeflow_source(spark):
                     finally:
                         self._connected = False
                         self._release_connection_slot()
+                        self._clear_released_lease_loss()
+
+        def _clear_released_lease_loss(self) -> None:
+            # Docstring: Clear a lost lease a heartbeat published before the release stopped it.
+            #
+            # release_connection clears the loss on entry, but the heartbeat it then stops
+            # may have published one in between. Once the stop is set (under the same lock)
+            # it publishes none, so clearing after the release leaves nothing standing.
+
+            lease_lost = getattr(self, "_connection_lease_lost", None)
+            with getattr(self, "_lease_signal_lock", None) or contextlib.nullcontext():
+                if lease_lost is not None:
+                    lease_lost.clear()
+                self._lease_loss_unseen = False
 
         def reset_transport(self) -> None:
             # Docstring: Drop a dead SQLI transport but keep the connection slot held.
@@ -20162,8 +20212,11 @@ def register_lakeflow_source(spark):
 
             kept = []
             for tx in transactions:
+                # A spilled transaction's records aren't here to judge one by one: any window
+                # still open that it committed before the end of is refused, as a chunk holds the
+                # changes that committed before its window as well as some of those during it.
                 if any(_record_matches(part, table) for part in tx.spilled) and (
-                    not copy["done"] or any(w[3] < tx.commit_lsn <= w[4] for w in windows)
+                    not copy["done"] or any(tx.commit_lsn <= w[4] for w in windows)
                 ):
                     # 494: Informix incremental copy of '{}', which lands as a change log, cannot
                     # judge a transaction over cdc.spill.records while the copy runs; raise
@@ -22462,11 +22515,12 @@ def register_lakeflow_source(spark):
                     # refresh
                     raise InformixError(_m(271, path, table.exposed_name, skipped, start_record))
                 reader = [key, start_record, records]
-            try:
-                raw_records = list(itertools.islice(reader[2], limit) if limit else reader[2])
-            except BaseException:
-                self._unl_gzip_reader = None
-                raise
+            # Detached until the window is shaped: reading it advances the open iterator past
+            # the window, and shaping reads the manifest, which a dropped mount can fail. A
+            # retry in place (_plan_with_mount_retry) then reopens the file and skips to
+            # start_record, instead of reading on from where this attempt left the iterator.
+            self._unl_gzip_reader = None
+            raw_records = list(itertools.islice(reader[2], limit) if limit else reader[2])
             exhausted = limit is None or len(raw_records) < limit
             rows = self._shape_unl_records(table, table_options, snapshot_lsn, raw_records)
             reader[1] = start_record + len(raw_records)
@@ -23548,7 +23602,7 @@ def register_lakeflow_source(spark):
         # pylint: disable-next=too-many-statements
         def execute(
             self, sql: str, parameters: tuple = (), max_result_bytes: int | None = None
-        ) -> list[tuple]:
+        ) -> list[dict[str, object]]:
             # Connector queries are fixed templates. Literalizing their bounded scalar
             # values avoids depending on the separate input-parameter descriptor that
             # the native protocol uses to choose VARCHAR bind widths.
@@ -23623,13 +23677,7 @@ def register_lakeflow_source(spark):
                         append_batch(batch)
                         if exhausted:
                             break
-                    output_stream.write(encode_close_release(description.statement_id))
-                    output_stream.flush()
-                    self._read_query_group(description)
-                    output_stream.write(encode_close_release(description.statement_id, release=True))
-                    output_stream.flush()
-                    self._read_query_group(description)
-                    return rows
+                    return self._close_query(description, rows, output_stream)
                 except Exception as error:
                     self._poison()
                     _raise_connection_loss(error)
@@ -24205,6 +24253,9 @@ def register_lakeflow_source(spark):
             self._connect_lock = threading.Lock()
             self._operation_lock = threading.RLock()
             self._connection_lease_lost = threading.Event()
+            # Orders a heartbeat's report of a lost lease against a release stopping it: held
+            # for those flag and event updates alone, never across I/O or a join.
+            self._lease_signal_lock = threading.Lock()
             self._connection_slot: str | None = None
             self._connection_slot_heartbeat_stop: threading.Event | None = None
             self._connection_slot_heartbeat: threading.Thread | None = None
@@ -30012,21 +30063,29 @@ def register_lakeflow_source(spark):
 
             def sweeps_earlier_updates() -> bool:
                 # One process an update revokes the earlier updates' tokens: the first to
-                # take the update's claim in Lakebase.
+                # take the update's claim in Lakebase. The provider asks at its first mint,
+                # from whichever thread mints first -- a drain worker's, a stage uploader's --
+                # so the claim takes a connection of its own: the reader's may be in use on
+                # the reader's thread, and a psycopg connection can't be shared between
+                # threads. A reader with no state handle yet isn't provisioned one from here;
+                # not knowing, its process sweeps.
                 current = reader()
-                if current is None:
+                state = None if current is None else getattr(current, "_lakebase_state", None)
+                if state is None:
                     return True
                 root = current._table_state_keys_for("")[0]
                 claim = f"{root}/staging-token-sweep/{pipeline_id}/{update_id}"
-                return current._state_op_with_reconnect(
-                    lambda: claim_staging_sweep(
-                        current._lakebase_connection(),
+                connection = state.connect()
+                try:
+                    return claim_staging_sweep(
+                        connection,
                         current._lakebase_state_namespace(),
                         claim,
                         _STAGING_TOKEN_SWEEP_CLAIM_SECONDS,
-                    ),
-                    operation="staging token sweep claim",
-                )
+                    )
+                finally:
+                    with contextlib.suppress(Exception):
+                        connection.close()
 
             # One provider, and so one token, for this process and update: a drain worker
             # makes a reader a table and a shard daemon one a burst, and each minting its own
@@ -32182,6 +32241,8 @@ def register_lakeflow_source(spark):
                     shared_view.open_begin,
                     shared_view.reached_lsn,
                 )
+                # A shard's open BEGIN is this table's; its restart floor is every table's.
+                open_floor = shared_view.open_floor
             elif (past_step and replay_stop is None) or (
                 replay_stop is not None and replay_stop <= int(checkpoint["commit_lsn"])
             ):
@@ -32194,6 +32255,7 @@ def register_lakeflow_source(spark):
                 # schema) has no transaction to read either: none commits after its start and
                 # at or before its stop.
                 committed, caught_up, open_begin, reached = [], False, None, None
+                open_floor = None
             else:
                 # A replay of a step that read changes reads its committed range, every change
                 # of which was committed while the step's generation was live. It captures with
@@ -32215,6 +32277,8 @@ def register_lakeflow_source(spark):
                 )
                 table = self._refresh_table_schema(table, fingerprint)
                 committed, caught_up, open_begin, reached = _transaction_batch(raw_records)
+                # A direct read captures this table alone: its open transactions are its own.
+                open_floor = open_begin
             recovered = self._drop_scanned_changes(
                 table, checkpoint, options, _recover(committed, checkpoint), reached
             )
@@ -32373,9 +32437,11 @@ def register_lakeflow_source(spark):
                 # never got back the changes logged below the restart: rows lost between one
                 # batch and the next on a busy log, with every offset contiguous. Restarted at
                 # its BEGIN, the transactions already served there are left out by commit LSN.
+                # On a shard, a transaction left open may not have shown this table its changes
+                # yet: the floor counts every open one.
                 unprocessed = [tx.begin_lsn for tx in recovered[consumed:]]
-                if open_begin is not None:
-                    unprocessed.append(open_begin)
+                if open_floor is not None:
+                    unprocessed.append(open_floor)
                 oldest = min(unprocessed, default=None)
                 if oldest is not None and oldest < int(end["begin_lsn"]):
                     end = {**end, "begin_lsn": str(oldest)}

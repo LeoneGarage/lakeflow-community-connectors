@@ -591,7 +591,7 @@ class InformixSqliClient:
     # pylint: disable-next=too-many-statements
     def execute(
         self, sql: str, parameters: tuple = (), max_result_bytes: int | None = None
-    ) -> list[tuple]:
+    ) -> list[dict[str, object]]:
         # Connector queries are fixed templates. Literalizing their bounded scalar
         # values avoids depending on the separate input-parameter descriptor that
         # the native protocol uses to choose VARCHAR bind widths.
@@ -666,13 +666,7 @@ class InformixSqliClient:
                     append_batch(batch)
                     if exhausted:
                         break
-                output_stream.write(encode_close_release(description.statement_id))
-                output_stream.flush()
-                self._read_query_group(description)
-                output_stream.write(encode_close_release(description.statement_id, release=True))
-                output_stream.flush()
-                self._read_query_group(description)
-                return rows
+                return self._close_query(description, rows, output_stream)
             except Exception as error:
                 self._poison()
                 _raise_connection_loss(error)

@@ -157,6 +157,41 @@ class StagingContractTests(LakeflowContractCase):
         # Never shipped to a worker: a provider holds a token and a lock.
         self.assertEqual(pickle.loads(pickle.dumps(informix_module._STAGING_PROVIDERS)), {})
 
+    def test_the_staging_sweep_claim_asks_on_a_connection_of_its_own(self):
+        # The provider asks at its first mint, from whichever thread mints first (a drain
+        # worker's, an uploader's), through the reader that last took it up: that reader's
+        # own connection may be in use on its thread, and psycopg's can't be shared.
+        options = {"lakebase.workspace.host": "https://ws", "lakebase.workspace.token": "t"}
+        scope = "94368468-bc2d-4797-868d-0cb9e19a5610_@_33333333-3333-4333-8333-333333333333"
+        connector = self.connector(FakeBridge(), **options)
+        connector.set_registration_scope(scope)
+        provider = connector._build_staging_credential_provider(required=True)
+        opened = []
+
+        class Connection:
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        class State:
+            def connect(self):
+                opened.append(Connection())
+                return opened[-1]
+
+        connector._lakebase_connection = mock.Mock(side_effect=AssertionError("its own"))
+        connector._lakebase_state = State()
+        with mock.patch.object(informix_module, "claim_staging_sweep", return_value=False) as claim:
+            self.assertFalse(provider._sweeps_earlier_updates())
+        self.assertIs(claim.call_args.args[0], opened[0])
+        self.assertTrue(opened[0].closed)
+        # A reader with no state handle yet doesn't provision one from another thread: not
+        # knowing, its process sweeps.
+        connector._lakebase_state = None
+        with mock.patch.object(informix_module, "claim_staging_sweep") as claim:
+            self.assertTrue(provider._sweeps_earlier_updates())
+        claim.assert_not_called()
+
     def test_stale_index_scan_progress_is_swept_with_the_staging(self):
         # A finished scan's progress goes when its stream commits; that of a dropped
         # table, a deleted pipeline, or a stream outside a pipeline stayed for good. A

@@ -354,6 +354,10 @@ class _SharedCdcSnapshot:
     reached_lsn: int | None = None
     # Where that idle read started (the shard's restart LSN), or None.
     read_start_lsn: int | None = None
+    # The oldest BEGIN of every transaction the read left open, whatever tables it has
+    # shown so far, or None: one can still hold changes to this table it hasn't read yet,
+    # so a checkpoint's restart stays at or below it (see _read_stream_batch).
+    open_floor: int | None = None
 
 
 def _table_id(table: Table) -> int | None:
@@ -537,6 +541,7 @@ class _SharedCdcShard:
         self.read_start_lsn: int | None = None
         self.caught_up = False
         self.open_begins: dict[str, int | None] = {}
+        self.open_floor: int | None = None
         self.ready = False
         # daemon configuration, set by the first subscriber
         self.reader_factory: Callable[[], Any] | None = None
@@ -745,6 +750,7 @@ class _SharedCdcShard:
                 open_begin=self.open_begins.get(identity),
                 reached_lsn=self.reached_lsn if caught_up else None,
                 read_start_lsn=self.read_start_lsn if caught_up else None,
+                open_floor=self.open_floor,
             )
 
     # ---- daemon side --------------------------------------------------------
@@ -862,11 +868,19 @@ class _SharedCdcShard:
                     for item in buffer.open.values()
                     if any(
                         _record_matches(record, sub["table"])
-                        for record in itertools.chain(item.records, item.spilling)
+                        for record in itertools.chain(
+                            item.records,
+                            item.spilling,
+                            # An UPDATE's before image, its after image not read yet.
+                            () if item.pending_before is None else (item.pending_before,),
+                        )
                     )
                 ]
                 open_begins[identity] = min(begins) if begins else None
-            self.open_begins = open_begins
+            # Each table's open BEGIN counts only the transactions that have shown it a
+            # change; one cut off by the poll can hold more, of any table, past where the
+            # read stopped. The restart a table checkpoints stays below all of them.
+            self.open_begins, self.open_floor = open_begins, global_open
             self.schema = dict(schema_map)
             self.min_lsn = min_lsn
             # current_lsn was sampled before the read, which can then reach further, into the
@@ -1395,6 +1409,7 @@ def _wire_view(view: "_SharedCdcSnapshot") -> dict[str, Any]:
         "open_begin": view.open_begin,
         "reached_lsn": view.reached_lsn,
         "read_start_lsn": view.read_start_lsn,
+        "open_floor": view.open_floor,
     }
 
 
@@ -1409,6 +1424,7 @@ def _unwire_view(data: dict[str, Any]) -> "_SharedCdcSnapshot":
         open_begin=data["open_begin"],
         reached_lsn=data["reached_lsn"],
         read_start_lsn=data.get("read_start_lsn"),
+        open_floor=data.get("open_floor", data["open_begin"]),
     )
 
 

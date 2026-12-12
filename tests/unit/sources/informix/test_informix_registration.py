@@ -432,6 +432,49 @@ class RegistrationContractTests(LakeflowContractCase):
             )
             self.assertEqual(module._CAPTURED_WORKSPACE, {"host": "https://ws", "token": "t"})
 
+    def test_a_registration_never_leaves_the_credentials_empty_while_it_replaces_them(self):
+        # Unpickled on a worker thread while another reads the credentials: emptied and
+        # then filled, they read as none in between, and that reader fell back to the SDK's
+        # own, which serverless workers lack.
+        install = informix_module._install_registration
+        seen = []
+
+        class Watched(dict):
+            def _saw(self):
+                seen.append(dict(self))
+
+            def clear(self):
+                super().clear()
+                self._saw()
+
+            def update(self, *args, **kwargs):
+                super().update(*args, **kwargs)
+                self._saw()
+
+            def pop(self, *args):
+                value = super().pop(*args)
+                self._saw()
+                return value
+
+            def __setitem__(self, key, value):
+                super().__setitem__(key, value)
+                self._saw()
+
+            def __delitem__(self, key):
+                super().__delitem__(key)
+                self._saw()
+
+        watched = Watched(host="https://ws", token="old", extra="x")
+        with (
+            mock.patch.dict(informix_module._INFORMIX_REGISTRATION_CONTEXT, {"scope": None}),
+            mock.patch.dict(install.__globals__, {"_CAPTURED_WORKSPACE": watched}),
+        ):
+            install({"scope": "b" * 32, "workspace": {"host": "https://ws", "token": "new"}})
+
+        self.assertEqual(dict(watched), {"host": "https://ws", "token": "new"})
+        self.assertTrue(seen)
+        self.assertTrue(all(state.get("host") and state.get("token") for state in seen), seen)
+
     def test_a_connector_from_the_package_carries_the_registration_to_executors(self):
         # An executor is handed readers, not the class, and imports the module afresh: the
         # connector's pickled state brings what the driver gathered.

@@ -1966,3 +1966,36 @@ class IncrementalSnapshotTests(unittest.TestCase):
                 connector._drop_copied_changes(table, copy, {}, [tx])
             kept, _marks = connector._drop_copied_changes(table, {**copy, "done": True}, {}, [tx])
         self.assertEqual(kept, [tx])
+
+    def test_a_finished_copy_refuses_a_spilled_transaction_an_open_window_holds(self):
+        # The copy is done but a window is still open: its chunk, read ahead of the stream,
+        # holds the changes committed before the window, which the stream drops record by
+        # record. A spilled transaction can't be judged so, from before or during the window;
+        # one after every open window is the stream's alone.
+        connector = self.connector(FakeBridge())
+        table = Table.parse(_table(), "demo")
+        copy = {
+            "max_pk": [9],
+            "last_pk": [9],
+            "done": True,
+            "boundary_lsn": "100",
+            "exact": ["s" * 32, "t" * 32],
+            "windows": [[0, None, None, "200", "300"]],
+        }
+        part = {"op": "SPILLED", "identity": table.native_identity, "table": table.identity}
+
+        def spilled(commit_lsn):
+            return informix_module.CommittedTransaction(
+                7, 100, commit_lsn, 100, (), spilled=(part,)
+            )
+
+        with mock.patch.object(informix_module, "_record_matches", return_value=True):
+            for commit_lsn in (150, 200, 250, 300):
+                with (
+                    self.subTest(commit_lsn=commit_lsn),
+                    self.assertRaisesRegex(informix_module.InformixError, "cdc.spill.records"),
+                ):
+                    connector._drop_copied_changes(table, copy, {}, [spilled(commit_lsn)])
+            after = spilled(301)
+            kept, _marks = connector._drop_copied_changes(table, copy, {}, [after])
+        self.assertEqual(kept, [after])

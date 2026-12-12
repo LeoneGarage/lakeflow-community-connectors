@@ -985,14 +985,18 @@ def _install_registration(state: dict[str, Any]) -> None:
     # update, whose scope, request and credentials are other ones, and a worker that kept
     # the earlier update's would read under its scope and with a token since expired.
 
+    workspace = state.get("workspace") or {}
+    _CAPTURED_WORKSPACE.update(workspace)
     if state.get("scope"):
         _INFORMIX_REGISTRATION_CONTEXT["scope"] = state["scope"]
         _INFORMIX_REGISTRATION_CONTEXT["request"] = state.get("request")
         _INFORMIX_REGISTRATION_CONTEXT["reset_at"] = state.get("reset_at")
         # Whole: merged in, an earlier update's token stayed where this one carried none.
-        _CAPTURED_WORKSPACE.clear()
-    if state.get("workspace"):
-        _CAPTURED_WORKSPACE.update(state["workspace"])
+        # Replaced in place, the carried keys first: emptied and then filled, it read as
+        # no credentials in between to a thread reading them (lakebase_workspace's
+        # _workspace_credentials), which then fell back to the SDK's own.
+        for key in [key for key in _CAPTURED_WORKSPACE if key not in workspace]:
+            _CAPTURED_WORKSPACE.pop(key, None)
 
 
 def _informix_available_now_base(base: type, spark_session: Any | None = None) -> type:

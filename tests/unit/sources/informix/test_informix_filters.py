@@ -1045,6 +1045,31 @@ class RowFilterTests(_TableOptionTestCase):
                 predicate = informix_module._row_filter_predicate(self.filtered_table(text, raw))
                 self.assertIs(informix_module._row_filter_matches(predicate, row), expected)
 
+    def test_lpad_and_rpad_fill_only_the_gap(self):
+        # The fill is built from as many pad repeats as the gap takes, not the whole width's
+        # worth of the pad: the same text as before for every pad, an empty one included.
+        def old(name, text, width, pad):
+            if len(text) >= width:
+                return text[:width]
+            fill = (pad * width)[: width - len(text)]
+            return fill + text if name == "LPAD" else text + fill
+
+        for name in ("LPAD", "RPAD"):
+            for text, width, pad in (
+                ("ab", 5, ".-"),
+                ("ab", 6, ".-"),
+                ("", 7, "xyz"),
+                ("abc", 2, "*"),
+                ("abc", 3, "*"),
+                ("ab", 5, ""),
+                ("ab", 32767, "\u00e0b"),
+            ):
+                with self.subTest(name=name, text=text, width=width, pad=pad):
+                    self.assertEqual(
+                        informix_module._apply_function(name, text, [str(width), pad], {}),
+                        old(name, text, width, pad),
+                    )
+
     def test_invalid_function_filters_fail(self):
         raw = self._function_table()
         for text, message in (

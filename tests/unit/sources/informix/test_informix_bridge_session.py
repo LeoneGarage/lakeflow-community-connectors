@@ -1668,6 +1668,43 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
         self.assertTrue(bridge._connected)
         self.assertFalse(bridge._connection_lease_lost.is_set())
 
+    def test_a_lease_loss_published_while_the_release_ran_does_not_outlive_it(self):
+        # The heartbeat found its lease held, then published the loss after
+        # release_connection had cleared it, before the release stopped it: the loss stood
+        # for the next read, whose first operation would fail on it.
+        bridge = self._bridge()
+        first, second = object(), object()
+        stop = threading.Event()
+        bridge._lakebase_slot = first
+        bridge._connection_slot_heartbeat_stop = stop
+        bridge._connection_slot_heartbeat = None
+        bridge._lakebase_connection = mock.Mock()
+        bridge._connected = True
+        poisoner = threading.Thread(target=bridge._poison_connection_slot_lease, args=(first, stop))
+
+        def close():
+            # Between the release's clear and its stop: the heartbeat reports, then waits
+            # for the operation lock this thread holds.
+            poisoner.start()
+            self.assertTrue(bridge._connection_lease_lost.wait(5))
+
+        bridge.transport = mock.Mock(close=mock.Mock(side_effect=close))
+        later = mock.Mock()
+        with (
+            mock.patch.object(informix_module, "release_slot"),
+            mock.patch.object(bridge, "_publish_connection_backlog_hint"),
+        ):
+            bridge._operation_lock.acquire()
+            bridge.release_connection()
+            bridge._lakebase_slot, bridge.transport, bridge._connected = second, later, True
+            self.assertFalse(bridge._connection_lease_lost.is_set())
+            bridge._operation_lock.release()
+            poisoner.join(5)
+
+        self.assertFalse(poisoner.is_alive())
+        later.close.assert_not_called()
+        self.assertFalse(bridge._connection_lease_lost.is_set())
+
     def test_a_holders_work_is_counted_once_at_its_next_renewal(self):
         # A drain's staged pages are the pool's progress for the readers waiting for a slot
         # behind it; work done during a renewal counts at the one after.
@@ -1769,6 +1806,41 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
         heartbeat = informix_module._CONNECTION_SLOT_HEARTBEAT_SECONDS
         self.assertEqual(reported, [lease - heartbeat])
         self.assertEqual(timeouts, [lease - heartbeat * n for n in range(1, len(timeouts) + 1)])
+
+    def test_a_slow_renewal_counts_the_lease_from_when_it_started(self):
+        # Postgres stamps renewed_at as the renewal runs, so the lease runs from no later
+        # than the renewal's start: timed from its return instead, a renewal that took 40 s
+        # had the heartbeat give the lease up after Postgres could have freed the slot.
+        bridge = self._bridge()
+        heartbeat = informix_module._CONNECTION_SLOT_HEARTBEAT_SECONDS
+        lease = informix_module._CONNECTION_SLOT_LEASE_SECONDS
+        reported, starts, clock = [], [], [0.0]
+        stop = threading.Event()
+        state = mock.Mock()
+        state.connect.return_value = mock.Mock(closed=False)
+        bridge._lakebase = lambda: state
+
+        def wait(_seconds):
+            clock[0] += heartbeat
+            return False
+
+        def renew(_connection, _slot, **_kwargs):
+            starts.append(clock[0])
+            if len(starts) > 1:
+                raise OSError("Lakebase unreachable")
+            clock[0] += 40.0
+            return True
+
+        stop.wait = wait
+        with (
+            mock.patch.object(informix_module.time, "monotonic", lambda: clock[0]),
+            mock.patch.object(informix_module, "heartbeat_slot", side_effect=renew),
+        ):
+            bridge._heartbeat_connection_slot(object(), stop, lambda: reported.append(clock[0]))
+
+        self.assertEqual(len(reported), 1)
+        # Before Postgres can free the slot: a lease after the successful renewal began.
+        self.assertLess(reported[0], starts[0] + lease)
 
     def test_releasing_a_slot_stops_its_heartbeat_thread(self):
         # The regression: release freed the slot but left the heartbeat running.

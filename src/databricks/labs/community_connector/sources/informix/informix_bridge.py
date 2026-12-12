@@ -175,6 +175,9 @@ class PurePythonInformixBridge(
         self._connect_lock = threading.Lock()
         self._operation_lock = threading.RLock()
         self._connection_lease_lost = threading.Event()
+        # Orders a heartbeat's report of a lost lease against a release stopping it: held
+        # for those flag and event updates alone, never across I/O or a join.
+        self._lease_signal_lock = threading.Lock()
         self._connection_slot: str | None = None
         self._connection_slot_heartbeat_stop: threading.Event | None = None
         self._connection_slot_heartbeat: threading.Thread | None = None

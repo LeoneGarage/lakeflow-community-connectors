@@ -124,7 +124,10 @@ def _apply_function(name: str, value: Any, literals: list, context: dict) -> Any
             width, pad = int(literals[0]), literals[1]
             if len(text) >= width:
                 return text[:width]
-            fill = (pad * width)[: width - len(text)]
+            # Only as many repeats as the gap takes: the width runs to 32767, and the whole
+            # width's worth of a pad was built for every row.
+            needed = width - len(text)
+            fill = (pad * -(-needed // len(pad)))[:needed] if pad else ""
             return fill + text if name == "LPAD" else text + fill
         # MASK keeps the last ``keep`` characters; a value no longer than that is
         # masked whole, so a short value does not pass through unmasked.

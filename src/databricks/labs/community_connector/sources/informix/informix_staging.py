@@ -159,21 +159,29 @@ class _StagingMixin:
 
         def sweeps_earlier_updates() -> bool:
             # One process an update revokes the earlier updates' tokens: the first to
-            # take the update's claim in Lakebase.
+            # take the update's claim in Lakebase. The provider asks at its first mint,
+            # from whichever thread mints first -- a drain worker's, a stage uploader's --
+            # so the claim takes a connection of its own: the reader's may be in use on
+            # the reader's thread, and a psycopg connection can't be shared between
+            # threads. A reader with no state handle yet isn't provisioned one from here;
+            # not knowing, its process sweeps.
             current = reader()
-            if current is None:
+            state = None if current is None else getattr(current, "_lakebase_state", None)
+            if state is None:
                 return True
             root = current._table_state_keys_for("")[0]
             claim = f"{root}/staging-token-sweep/{pipeline_id}/{update_id}"
-            return current._state_op_with_reconnect(
-                lambda: claim_staging_sweep(
-                    current._lakebase_connection(),
+            connection = state.connect()
+            try:
+                return claim_staging_sweep(
+                    connection,
                     current._lakebase_state_namespace(),
                     claim,
                     _STAGING_TOKEN_SWEEP_CLAIM_SECONDS,
-                ),
-                operation="staging token sweep claim",
-            )
+                )
+            finally:
+                with contextlib.suppress(Exception):
+                    connection.close()
 
         # One provider, and so one token, for this process and update: a drain worker
         # makes a reader a table and a shard daemon one a burst, and each minting its own
