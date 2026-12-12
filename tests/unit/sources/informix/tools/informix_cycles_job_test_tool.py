@@ -3,7 +3,7 @@
 # laptop attached. Each cycle: restart the demo Informix container and wait for its CDC
 # workload; run informix-pipeline in triggered updates only, a full refresh and then one
 # update after another, each to its end, until TRIGGERED_MINUTES have passed since the
-# workload started and one of them started after the workload had ended, at least 31
+# workload started and one of them started after the workload had ended, at least 33
 # minutes after it started (the workload runs 30); compare counts, and if they differ run
 # one more triggered update and compare again; then compare the data. No update is
 # continuous: a triggered update ends once each flow has read up to the position the update
@@ -127,8 +127,9 @@ UPDATE_CAP_SECONDS = 3600
 # The workload runs 30 minutes. An update counts as started after it only once its process
 # has gone and this long has passed since it started; one started sooner is followed by one
 # more, so the cycle's final update reads a workload that has completed. The process check
-# alone let the final one start at 30.0 minutes.
-FINAL_RUN_SECONDS = 31 * 60
+# alone let the final one start at 30.0 minutes, and 31 minutes still left the cycles one
+# update short on 2026-12-12.
+FINAL_RUN_SECONDS = 33 * 60
 SMOKE = dbutils.widgets.get("smoke") == "true"
 PIPELINE_NAME = dbutils.widgets.get("pipeline_name")
 CHANGES_PIPELINE_NAME = dbutils.widgets.get("changes_pipeline_name")
