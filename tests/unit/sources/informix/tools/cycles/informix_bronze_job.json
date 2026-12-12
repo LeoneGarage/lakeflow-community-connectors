@@ -40,7 +40,11 @@
     {
       "task_key": "catch_up_bronze",
       "depends_on": [{"task_key": "is_full_refresh", "outcome": "true"}],
-      "pipeline_task": {"pipeline_id": "<informix-pipeline id>", "full_refresh": false}
+      "environment_key": "default",
+      "spark_python_task": {
+        "python_file": "<Git folder>/tests/unit/sources/informix/tools/cycles/bronze_refresh_test_tool.py",
+        "parameters": ["--pipeline-id", "<informix-pipeline id>", "--tables", "{{job.parameters.full_refresh}}", "--suffix", "_log", "--catch-up"]
+      }
     },
     {
       "task_key": "catch_up_changes",

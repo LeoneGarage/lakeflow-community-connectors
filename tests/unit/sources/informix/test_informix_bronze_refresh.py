@@ -42,7 +42,11 @@ class FakeClient:
         raise AssertionError(f"unexpected call {method} {path}")
 
     def started(self):
-        return [body for method, path, body in self.calls if path.endswith("/updates")]
+        return [
+            body
+            for method, path, body in self.calls
+            if method == "POST" and path.endswith("/updates")
+        ]
 
 
 def run(client, tables, *extra):
@@ -136,6 +140,143 @@ class MainTests(unittest.TestCase):
         self.assertFalse([call for call in client.calls if call[1].endswith("/stop")])
 
 
+ALL = ["tw060_log", "tw201_log", "tw318_log"]
+
+
+def refresh(state, tables=None, **more):
+    """An update record: a full refresh of every table, or of ``tables``."""
+    if tables is None:
+        return {"state": state, "full_refresh": True, **more}
+    return {"state": state, "full_refresh": False, "full_refresh_selection": tables, **more}
+
+
+def triggered(state, tables=None):
+    """An update record: a triggered update of every table, or of ``tables``."""
+    update = {"state": state, "full_refresh": False}
+    return {**update, "refresh_selection": tables} if tables else update
+
+
+class CatchUpClient(FakeClient):
+    """Adds the pipeline's updates, newest first, in pages, and its schema's tables."""
+
+    def __init__(self, updates=(), page=100, **kwargs):
+        super().__init__(tables=ALL, **kwargs)
+        self.updates, self.page = list(updates), page
+
+    def do(self, method, path, body=None, query=None):
+        if path == "/api/2.1/unity-catalog/tables":
+            self.calls.append((method, path, query))
+            other = [{"name": "tw060_changes", "pipeline_id": "changes"}]
+            return {"tables": [{"name": t, "pipeline_id": PIPELINE} for t in ALL] + other}
+        if method == "GET" and path == f"/api/2.0/pipelines/{PIPELINE}/updates":
+            self.calls.append((method, path, query))
+            start = int(query.get("page_token") or 0)
+            chunk = self.updates[start : start + self.page]
+            more = start + self.page < len(self.updates)
+            return {
+                "updates": chunk,
+                **({"next_page_token": str(start + self.page)} if more else {}),
+            }
+        return super().do(method, path, body)
+
+
+def catch_up(client, tables, *extra):
+    return run(client, tables, "--catch-up", *extra)
+
+
+class CatchUpTests(unittest.TestCase):
+    def test_no_interrupted_refresh_catches_up_every_table(self):
+        client = CatchUpClient([triggered("COMPLETED"), refresh("COMPLETED")])
+        code, out = catch_up(client, "true")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(client.started(), [{}])
+        self.assertIn("catch-up completed", out)
+
+    def test_a_cancelled_whole_refresh_rerun_whole_catches_up_nothing(self):
+        client = CatchUpClient([refresh("CANCELED"), triggered("COMPLETED")])
+        code, out = catch_up(client, "true")
+        self.assertEqual((code, client.started()), (0, []))
+        self.assertIn("nothing to catch up", out)
+        self.assertIn("tw060_log, tw201_log, tw318_log", out)
+
+    def test_an_interrupted_table_this_run_refreshes_is_left_out(self):
+        client = CatchUpClient([refresh("CANCELED", ["tw060_log"])])
+        code, out = catch_up(client, "true")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(client.started(), [{"refresh_selection": ["tw201_log", "tw318_log"]}])
+
+    def test_an_interrupted_table_this_run_leaves_alone_still_catches_up(self):
+        # Its catch-up is what finishes it: this run refreshes tw060 only.
+        client = CatchUpClient([refresh("CANCELED")])
+        code, out = catch_up(client, "tw060")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(client.started(), [{"refresh_selection": ["tw201_log", "tw318_log"]}])
+
+    def test_a_failed_refresh_counts_as_interrupted(self):
+        client = CatchUpClient([refresh("FAILED", ["tw201_log"])])
+        code, _ = catch_up(client, "tw201")
+        self.assertEqual(client.started(), [{"refresh_selection": ["tw060_log", "tw318_log"]}])
+        self.assertEqual(code, 0)
+
+    def test_an_update_completed_since_finished_the_snapshot(self):
+        for since in (triggered("COMPLETED"), triggered("COMPLETED", ["tw060_log"])):
+            client = CatchUpClient([since, refresh("CANCELED", ["tw060_log"])])
+            code, out = catch_up(client, "true")
+            self.assertEqual((code, client.started()), (0, [{}]), out)
+
+    def test_an_update_since_that_did_not_complete_or_ran_others_did_not(self):
+        for since in (triggered("CANCELED"), triggered("FAILED"),
+                      triggered("COMPLETED", ["tw201_log"])):  # fmt: skip
+            client = CatchUpClient([since, refresh("CANCELED", ["tw060_log"])])
+            code, out = catch_up(client, "true")
+            self.assertEqual(code, 0, out)
+            self.assertEqual(client.started(), [{"refresh_selection": ["tw201_log", "tw318_log"]}])
+
+    def test_a_later_completed_refresh_supersedes_an_interrupted_one(self):
+        client = CatchUpClient([refresh("COMPLETED", ["tw060_log"]), refresh("CANCELED")])
+        code, out = catch_up(client, "true")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(client.started(), [{"refresh_selection": ["tw060_log"]}])
+
+    def test_validation_and_running_updates_are_not_refreshes(self):
+        client = CatchUpClient([
+            refresh("RUNNING"), refresh("CANCELED", validate_only=True), refresh("COMPLETED"),
+        ])  # fmt: skip
+        code, _ = catch_up(client, "true")
+        self.assertEqual((code, client.started()), (0, [{}]))
+
+    def test_an_interrupted_refresh_pages_back_is_found(self):
+        updates = [triggered("CANCELED")] * 250 + [refresh("CANCELED", ["tw318_log"])]
+        client = CatchUpClient(updates)
+        code, _ = catch_up(client, "true")
+        self.assertEqual(code, 0)
+        self.assertEqual(client.started(), [{"refresh_selection": ["tw060_log", "tw201_log"]}])
+
+    def test_the_search_stops_once_every_table_was_read_since(self):
+        client = CatchUpClient([triggered("COMPLETED")] + [refresh("CANCELED")] * 300, page=10)
+        catch_up(client, "true")
+        lists = [c for c in client.calls if c[1].endswith("/updates") and c[0] == "GET"]
+        self.assertEqual(len(lists), 1)
+
+    def test_a_catch_up_that_does_not_complete_fails_the_task(self):
+        client = CatchUpClient([], states=("RUNNING", "FAILED"))
+        code, out = catch_up(client, "true")
+        self.assertEqual(code, 1)
+        self.assertIn("the catch-up u1 is FAILED", out)
+
+    def test_an_unknown_table_starts_no_catch_up(self):
+        client = CatchUpClient([])
+        code, out = catch_up(client, "tw999")
+        self.assertEqual((code, client.started()), (1, []))
+        self.assertIn("refused", out)
+
+    def test_a_dry_run_starts_no_catch_up(self):
+        client = CatchUpClient([refresh("CANCELED", ["tw060_log"])])
+        code, out = catch_up(client, "true", "--dry-run")
+        self.assertEqual((code, client.started()), (0, []))
+        self.assertIn("catch-up of tw201_log, tw318_log", out)
+
+
 class JobTests(unittest.TestCase):
     def test_the_bronze_job_runs_the_full_refresh_through_the_tool(self):
         job = json.loads((_TOOLS / "cycles" / "informix_bronze_job.json").read_text())
@@ -154,6 +295,21 @@ class JobTests(unittest.TestCase):
         )
         self.assertEqual(tasks["bronze_full_refresh"]["environment_key"], "default")
         self.assertEqual([env["environment_key"] for env in job["environments"]], ["default"])
+
+    def test_the_bronze_catch_up_runs_through_the_tool_on_the_same_tables(self):
+        job = json.loads((_TOOLS / "cycles" / "informix_bronze_job.json").read_text())
+        tasks = {task["task_key"]: task for task in job["tasks"]}
+        catch_up = tasks["catch_up_bronze"]
+        self.assertEqual(
+            catch_up["depends_on"], [{"task_key": "is_full_refresh", "outcome": "true"}]
+        )
+        self.assertEqual(catch_up["environment_key"], "default")
+        python = catch_up["spark_python_task"]
+        refresh = tasks["bronze_full_refresh"]["spark_python_task"]
+        self.assertEqual(python["python_file"], refresh["python_file"])
+        self.assertEqual(python["parameters"], [*refresh["parameters"], "--catch-up"])
+        # Best effort: the changes catch-up runs whatever became of it.
+        self.assertEqual(tasks["catch_up_changes"]["run_if"], "ALL_DONE")
 
 
 if __name__ == "__main__":
