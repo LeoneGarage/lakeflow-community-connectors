@@ -194,6 +194,12 @@ class SqliDescriptorNotImplemented(SqliProtocolError):
     pass
 
 
+class SqliResultLimitExceeded(SqliProtocolError):
+    # Docstring: A result outgrew the bound its caller set (snapshot.max.bytes,
+    # metadata.max.bytes): the same statement outgrows it again, so no reconnect retries it.
+    pass
+
+
 class _DeadlineReader:
     # Docstring: Apply one absolute login deadline to every underlying stream read.
 
@@ -773,6 +779,7 @@ CONFIGURATION_ERRORS = (
     SqliUnsupportedAuthentication,
     SqliDescriptorNotImplemented,
     SqliInvalidCaFile,
+    SqliResultLimitExceeded,
     FileNotFoundError,
     IsADirectoryError,
     NotADirectoryError,

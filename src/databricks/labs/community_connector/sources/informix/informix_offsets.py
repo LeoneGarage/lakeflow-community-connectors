@@ -29,6 +29,8 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _SEED_FLOOR_FIELD,
     InformixError,
     _m,
+    _sql_identifier,
+    _sql_name,
 )
 from databricks.labs.community_connector.sources.informix.informix_registration import Table
 from databricks.labs.community_connector.sources.informix.informix_shards import (
@@ -50,6 +52,31 @@ from databricks.labs.community_connector.sources.informix.informix_unload import
     _transforms_cleanup_only,
     _widened,
 )
+from databricks.labs.community_connector.sources.informix.sqli_codec import (
+    datetime_order_preserving_cast,
+)
+
+# Every width a DATETIME key's order-preserving cast takes, one per qualifier.
+_CHUNK_CAST_WIDTHS = frozenset(
+    int(cast.rsplit("(", 1)[1].rstrip(")"))
+    for start in (0, 2, 4, 6, 8, 10)
+    for end in range(start, 16)
+    if (cast := datetime_order_preserving_cast("c", (start << 8) | end)) is not None
+)
+
+
+def _chunk_expr_written(key: str, value: str) -> bool:
+    # Docstring: Whether ``value`` is the cast the connector writes for key column ``key``
+    # (_incremental_datetime_chunk_exprs), its name as sent then or before quoted names.
+    #
+    # A copy pages by its checkpoint's own expressions, sent as they are in its SELECT,
+    # WHERE and ORDER BY: any other text there was SQL the checkpoint had brought.
+
+    return any(
+        value == f"CAST({render(key)} AS CHAR({width}))"
+        for render in (_sql_name, _sql_identifier)
+        for width in _CHUNK_CAST_WIDTHS
+    )
 
 
 # pylint: disable-next=too-many-branches,too-many-locals,too-many-statements
@@ -604,6 +631,11 @@ def _validated_offset(offset: dict[str, Any]) -> dict[str, Any]:
         ):
             # 411: Informix incremental snapshot chunk_exprs must map strings to strings
             raise ValueError(_m(411))
+        for key, value in (chunk_exprs or {}).items():
+            if not _chunk_expr_written(key, value):
+                # 501: Informix incremental snapshot chunk_exprs holds {!r} for key column {!r},
+                # not a cast the connector writes
+                raise ValueError(_m(501, value, key))
         snapshot_filter = incremental.get("snapshot_filter")
         if snapshot_filter is not None:
             if not isinstance(snapshot_filter, str):

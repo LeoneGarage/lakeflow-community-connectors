@@ -3328,7 +3328,17 @@ def register_lakeflow_source(spark):
                 if self._token is None:
                     # First mint uses the carried bootstrap credential; a failure here is
                     # fatal for REST and surfaces as StagingTokenUnavailable to the caller.
-                    self._mint(self._bootstrap_token)
+                    # After a refresh that failed (see refresh), the minting token still held
+                    # goes first, as there: the bootstrap credential lasts about two days, and
+                    # a reader running longer, through a passing control-plane failure, was
+                    # left on that expired credential for good while its chain was still good.
+                    if self._minter:
+                        try:
+                            self._mint(self._minter)
+                        except Exception:  # pylint: disable=broad-except
+                            self._mint(self._bootstrap_token)
+                    else:
+                        self._mint(self._bootstrap_token)
                 elif now - self._minted_at >= self._refresh_after and now >= self._refresh_retry_at:
                     try:
                         self._mint(self._minter or self._bootstrap_token)
@@ -3975,7 +3985,10 @@ def register_lakeflow_source(spark):
     def _update_reset(pipeline_id: str, update: dict[str, Any]) -> bool:
         # Docstring: Whether an update's events show it past RESETTING, which empties the targets.
 
-        for event in pipeline_events(pipeline_id, str(update.get("start_time"))) or ():
+        if not update.get("start_time"):
+            # Never started, so never past RESETTING: asked from 'None', the events API refused.
+            return False
+        for event in pipeline_events(pipeline_id, str(update["start_time"])) or ():
             origin = event.get("origin") if isinstance(event.get("origin"), dict) else {}
             if origin.get("update_id") != update.get("update_id"):
                 continue
@@ -9624,6 +9637,12 @@ def register_lakeflow_source(spark):
         pass
 
 
+    class SqliResultLimitExceeded(SqliProtocolError):
+        # Docstring: A result outgrew the bound its caller set (snapshot.max.bytes,
+        # metadata.max.bytes): the same statement outgrows it again, so no reconnect retries it.
+        pass
+
+
     class _DeadlineReader:
         # Docstring: Apply one absolute login deadline to every underlying stream read.
 
@@ -10203,6 +10222,7 @@ def register_lakeflow_source(spark):
         SqliUnsupportedAuthentication,
         SqliDescriptorNotImplemented,
         SqliInvalidCaFile,
+        SqliResultLimitExceeded,
         FileNotFoundError,
         IsADirectoryError,
         NotADirectoryError,
@@ -13756,7 +13776,8 @@ def register_lakeflow_source(spark):
                 except BaseException:
                     connection.close()
                     raise
-                endpoints.clients[key] = connection
+                with endpoints.lock:
+                    endpoints.clients[key] = connection
             try:
                 connection.send(request)
                 if not connection.poll(_HOST_SHARD_REPLY_SECONDS):
@@ -13764,7 +13785,8 @@ def register_lakeflow_source(spark):
                     raise TimeoutError(_m(148))
                 return connection.recv()
             except BaseException:
-                endpoints.clients.pop(key, None)
+                with endpoints.lock:
+                    endpoints.clients.pop(key, None)
                 try:
                     connection.close()
                 except OSError:
@@ -13827,9 +13849,12 @@ def register_lakeflow_source(spark):
         # moved back (an older open transaction the view they came from lacked), a new capture
         # (they were decoded under the old one), or a poll without a view, starts over with
         # the whole buffer; leading drops them.
-        held_commit, held_floor, held_capture, held = endpoints.mirrors.pop(
-            (key, identity, owner), (commit, floor, capture, ())
-        )
+        # Under the lock, as _host_shard_forget_other_scopes looks the mirrors over: another
+        # thread's poll changing them while it did failed that poll.
+        with endpoints.lock:
+            held_commit, held_floor, held_capture, held = endpoints.mirrors.pop(
+                (key, identity, owner), (commit, floor, capture, ())
+            )
         if key in endpoints.leading or endpoints.unavailable:
             return _host_shard_own_poll(endpoints, *local)
         if (
@@ -13875,7 +13900,8 @@ def register_lakeflow_source(spark):
             return None
         view = _unwire_view(payload)
         committed = [tx for tx in held if tx.commit_lsn > commit] + view.committed
-        endpoints.mirrors[(key, identity, owner)] = (commit, floor, capture, tuple(committed))
+        with endpoints.lock:
+            endpoints.mirrors[(key, identity, owner)] = (commit, floor, capture, tuple(committed))
         return replace(view, committed=committed)
 
 
@@ -14237,6 +14263,9 @@ def register_lakeflow_source(spark):
             if self._started:
                 self._queue.put(None)
                 self._thread.join()
+                # Joined: another close or shutdown has no worker to send the end to, and its
+                # end would wait for room in the queue for good.
+                self._started = False
             if self._error is not None:
                 raise self._error
 
@@ -14250,6 +14279,7 @@ def register_lakeflow_source(spark):
             if self._started:
                 self._queue.put(None)
                 self._thread.join()
+                self._started = False
 
 
     class _DeferredStagedPage:
@@ -17109,7 +17139,9 @@ def register_lakeflow_source(spark):
                         **({"key_descending": list(key_descending)} if key_descending else {}),
                     )
                     has_more = len(page) > page_capacity
-                    if has_more and max_rows and remaining_rows == 0:
+                    if has_more and max_rows and total_rows + page_capacity >= max_rows:
+                        # A row past this page is a row past the limit: known now, not after
+                        # staging the page and asking again for the one row.
                         # 52: Initial snapshot exceeds snapshot.max.rows={}
                         raise InformixError(_m(52, max_rows))
                     accepted = page[:page_capacity]
@@ -18532,6 +18564,29 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/informix/informix_offsets.py
     ########################################################
 
+    _CHUNK_CAST_WIDTHS = frozenset(
+        int(cast.rsplit("(", 1)[1].rstrip(")"))
+        for start in (0, 2, 4, 6, 8, 10)
+        for end in range(start, 16)
+        if (cast := datetime_order_preserving_cast("c", (start << 8) | end)) is not None
+    )
+
+
+    def _chunk_expr_written(key: str, value: str) -> bool:
+        # Docstring: Whether ``value`` is the cast the connector writes for key column ``key``
+        # (_incremental_datetime_chunk_exprs), its name as sent then or before quoted names.
+        #
+        # A copy pages by its checkpoint's own expressions, sent as they are in its SELECT,
+        # WHERE and ORDER BY: any other text there was SQL the checkpoint had brought.
+
+        return any(
+            value == f"CAST({render(key)} AS CHAR({width}))"
+            for render in (_sql_name, _sql_identifier)
+            for width in _CHUNK_CAST_WIDTHS
+        )
+
+
+    # pylint: disable-next=too-many-branches,too-many-locals,too-many-statements
     def _ensure_compatible_schema_change(
         previous: Table,
         current: Table,
@@ -19083,6 +19138,11 @@ def register_lakeflow_source(spark):
             ):
                 # 411: Informix incremental snapshot chunk_exprs must map strings to strings
                 raise ValueError(_m(411))
+            for key, value in (chunk_exprs or {}).items():
+                if not _chunk_expr_written(key, value):
+                    # 501: Informix incremental snapshot chunk_exprs holds {!r} for key column {!r},
+                    # not a cast the connector writes
+                    raise ValueError(_m(501, value, key))
             snapshot_filter = incremental.get("snapshot_filter")
             if snapshot_filter is not None:
                 if not isinstance(snapshot_filter, str):
@@ -23707,13 +23767,13 @@ def register_lakeflow_source(spark):
                         if max_result_bytes is not None:
                             retained_bytes += _retained_size(batch)
                         if max_result_bytes is not None and retained_bytes > max_result_bytes:
-                            raise SqliProtocolError(
+                            raise SqliResultLimitExceeded(
                                 f"SQLI result exceeded max_result_bytes={max_result_bytes}"
                             )
                         rows.extend(batch)
 
                     if max_result_bytes is not None and retained_bytes > max_result_bytes:
-                        raise SqliProtocolError(
+                        raise SqliResultLimitExceeded(
                             f"SQLI result exceeded max_result_bytes={max_result_bytes}"
                         )
                     if description is None:
@@ -24159,9 +24219,11 @@ def register_lakeflow_source(spark):
                     pass
             for stream in (self._input, self._output):
                 if stream is not None:
+                    # A buffered stream another thread is still in can refuse with a ValueError
+                    # or a RuntimeError: neither may keep the socket below from closing.
                     try:
                         stream.close()
-                    except OSError:
+                    except (OSError, ValueError, RuntimeError):
                         pass
             if self._socket is not None:
                 try:
@@ -24191,6 +24253,7 @@ def register_lakeflow_source(spark):
         "SqliProtocolError",
         "SqliTransportError",
         "SqliRedirect",
+        "SqliResultLimitExceeded",
         "SqliUnsupportedAuthentication",
         "add_informix_exception_note",
         "decode_char",
@@ -24505,6 +24568,19 @@ def register_lakeflow_source(spark):
                         _m(55, bound, completed_transactions),
                     )
 
+                def _spill_to_bound(over: Callable[[], bool]) -> None:
+                    # A bound reached before any transaction completed would fail the poll (54)
+                    # where a spill makes room: spilled, an open transaction's changes leave
+                    # this poll's records and their bytes. Largest first, as the transaction
+                    # bound spills. Once one has completed, the poll ends there as before.
+                    while (
+                        not completed_transactions
+                        and spill is not None
+                        and over()
+                        and open_transactions.held(open_transactions.largest())
+                    ):
+                        _spill_open(open_transactions.largest())
+
                 # cdc.max.records is a soft boundary: once crossed, finish every
                 # transaction already observed so a transaction larger than the
                 # native boundary can make progress. An idle open transaction is
@@ -24559,6 +24635,8 @@ def register_lakeflow_source(spark):
                                 held = int(record.get("tx_id") or 0)
                                 held_bytes[held] = held_bytes.get(held, 0) + size
                         if max_poll_bytes and retained_bytes > max_poll_bytes:
+                            _spill_to_bound(lambda: retained_bytes > max_poll_bytes)
+                        if max_poll_bytes and retained_bytes > max_poll_bytes:
                             _stop_at_poll_bound(f"cdc.max.poll.bytes={max_poll_bytes}")
                             truncated = True
                             break
@@ -24591,6 +24669,8 @@ def register_lakeflow_source(spark):
                         if label and 1 <= label <= len(tables):
                             record["table"] = tables[label - 1]["logical_identity"]
                         if len(records) >= max_poll_records:
+                            _spill_to_bound(lambda: len(records) >= max_poll_records)
+                        if len(records) >= max_poll_records:
                             _stop_at_poll_bound(f"cdc.max.poll.records={max_poll_records}")
                             truncated = True
                             break
@@ -24613,7 +24693,12 @@ def register_lakeflow_source(spark):
                         if record["op"] not in {"METADATA", "TIMEOUT"}:
                             budget_records += 1
                         if record["op"] == "COMMIT":
-                            completed_transactions += 1
+                            # Progress is a commit past the one the poll must read past: those
+                            # at or below it were served, and the stream drops them. Counted,
+                            # a bound reached on them ended the poll with nothing it could
+                            # serve, and the stream returned its start for good, as if caught up.
+                            if after is None or int(record["lsn"]) > after:
+                                completed_transactions += 1
                             passed = passed or int(record["lsn"]) > after
                             if until is not None and int(record["lsn"]) > until:
                                 halted = True
@@ -31668,12 +31753,17 @@ def register_lakeflow_source(spark):
                 required = (
                     ["upsert"] if self._append_only_table(table, options) else ["upsert", "delete"]
                 )
-                for run, (run_scope, *_) in finished:
+                for run, (run_scope, _begin, commit_lsn, _first) in finished:
                     record = {
                         **self._spill_run_record(native, run_scope, run),
                         "done": {channel: True},
                         "required": required,
                     }
+                    if commit_lsn is not None:
+                        # The commit this channel knows, served or listed: the poll's own write
+                        # of it is best-effort, and a channel that never served the run (a
+                        # reader started since) finishes it by the record's commit alone.
+                        record["commit_lsn"] = str(commit_lsn)
                     key = self._spill_run_key(native, run_scope, run)
                     marked = self._state(
                         merge_spill_run,

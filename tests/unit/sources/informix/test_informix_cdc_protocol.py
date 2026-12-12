@@ -770,6 +770,52 @@ class CdcProtocolContractTests(LakeflowContractCase):
         ):
             bridge.read_changes([capture], 90, 1, 2)
 
+    def test_a_poll_bound_reached_on_commits_already_served_is_no_progress(self):
+        # A stream restarts at the oldest BEGIN it has yet to process, which an open
+        # transaction holds far below its checkpoint's commit: the commits in between were
+        # served, and the stream drops them. Counted as progress, a bound reached on them
+        # ended the poll with nothing to serve, and the stream returned its start, which
+        # an update took for caught up, at every poll.
+        chunk = [
+            {"op": "BEGIN", "tx_id": 1, "lsn": 100},
+            {"op": "INSERT", "tx_id": 1, "lsn": 101},
+            {"op": "BEGIN", "tx_id": 2, "lsn": 102},
+            {"op": "INSERT", "tx_id": 2, "lsn": 103},
+            {"op": "COMMIT", "tx_id": 2, "lsn": 104},
+            {"op": "BEGIN", "tx_id": 3, "lsn": 105},
+            {"op": "INSERT", "tx_id": 3, "lsn": 106},
+            {"op": "COMMIT", "tx_id": 3, "lsn": 107},
+        ]
+        capture = {
+            "identity": "demo:app.orders",
+            "logical_identity": "demo.app.orders",
+            "columns": ["id"],
+            "descriptors": [{"name": "id", "type_name": "INTEGER"}],
+        }
+
+        def poll(after, bound):
+            bridge = object.__new__(PurePythonInformixBridge)
+            bridge.options = {"cdc.max.poll.records": str(bound)}
+            bridge.transport = FakeCdcTransport([chunk])
+            bridge.cdc_read_after = after
+            with (
+                mock.patch.object(informix_module, "CdcFrameParser", RecordParser),
+                mock.patch.object(
+                    informix_module,
+                    "decode_frame",
+                    side_effect=lambda frame, labels, **_: dict(frame),
+                ),
+            ):
+                return bridge.read_changes([capture], 100, 1, 2)
+
+        with self.assertRaisesRegex(
+            InformixError, "cdc.max.poll.records=6 before any transaction completed"
+        ):
+            poll(104, 6)
+        # A commit past it is progress, as is any commit of a poll with nothing to read past.
+        self.assertEqual([tx.tx_id for tx in _committed_transactions(poll(104, 8))], [2, 3])
+        self.assertEqual([tx.tx_id for tx in _committed_transactions(poll(None, 6))], [2])
+
     def test_staged_serve_detects_drift_when_the_refresh_interval_elapses(self):
         # With the interval elapsed (forced to 0 = every page), a resumed snapshot re-reads
         # the live schema and still aborts on drift on a non-first page: the guard is

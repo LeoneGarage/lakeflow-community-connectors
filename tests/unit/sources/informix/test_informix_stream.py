@@ -156,6 +156,33 @@ class StreamContractTests(LakeflowContractCase):
         self.assertEqual(self._spill_record(later, key)["done"], {"upsert": True})
         self.assertIsNone(self._spill_record(later, gone))
 
+    def test_a_channel_finishing_a_run_records_the_commit_the_poll_failed_to(self):
+        # A poll records a spilled run's commit in Lakebase best-effort. When that write
+        # failed, the channel that served the run finished it, by the commit it served,
+        # without recording it: the other channel's later reader found no commit and left
+        # the run, and its pages, for the retention sweep.
+        connector = self.connector(FakeBridge(), registration_scope="spill-commit-lost")
+        table = connector._table("app.orders", {})
+        changes = [
+            {"op": "INSERT", "tx_id": 7, "lsn": 102 + i, "table": table.identity, "row": {"id": i}}
+            for i in range(3)
+        ]
+        with mock.patch.object(
+            informix_module, "merge_spill_run", side_effect=OSError("Lakebase unreachable")
+        ):
+            part, _, key = self._spilled_run(connector, table, changes, commit=110)
+        self.assertNotIn("commit_lsn", self._spill_record(connector, key))
+        connector._note_spilled_runs(
+            [part], informix_module.CommittedTransaction(7, 101, 110, 101, ()), False
+        )
+        checkpoint = {"commit_lsn": "110", "begin_lsn": "110"}
+        connector._settle_spilled_runs(table, checkpoint, {}, False)
+        self.assertEqual(self._spill_record(connector, key)["commit_lsn"], "110")
+
+        deletes = self.connector(FakeBridge(), registration_scope="spill-commit-lost")
+        deletes._settle_spilled_runs(table, checkpoint, {}, True)
+        self.assertEqual(self._spill_record(deletes, key)["done"], {"upsert": True, "delete": True})
+
     def test_a_listed_spilled_run_is_finished_by_its_commit_not_its_begin(self):
         # Informix can hand a channel a transaction whose BEGIN lies below the channel's
         # restart LSN (its first captured change came later), so a run found in Lakebase

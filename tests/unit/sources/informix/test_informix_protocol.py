@@ -660,6 +660,22 @@ class SqliPacketTests(unittest.TestCase):
         ):
             self.assertEqual(client.execute("SELECT 1 FROM systables"), [])
 
+    def test_a_result_past_its_byte_bound_is_not_retried_by_a_reconnect(self):
+        # snapshot.max.bytes and metadata.max.bytes bound a statement's result. Taken for a
+        # broken stream, the overflow reconnected and ran the same statement again, five
+        # times with backoff, outgrowing the bound each time.
+        client = InformixSqliClient("host", 9088, "db", "user", "password")
+        with (
+            patch.object(client, "_require_open", return_value=(io.BytesIO(), io.BytesIO())),
+            patch.object(
+                client, "_read_query_group", return_value=(None, [{"v": "x" * 1000}], False)
+            ),
+            self.assertRaisesRegex(_sqli.SqliProtocolError, "max_result_bytes=10") as raised,
+        ):
+            client.execute("SELECT v FROM t", max_result_bytes=10)
+        self.assertIsInstance(raised.exception, _sqli.SqliResultLimitExceeded)
+        self.assertFalse(_sqli.reconnectable_error(raised.exception))
+
     def test_text_after_login_goes_both_ways_in_the_database_codeset(self):
         # Informix converts no text between the client's locale and the database's (probed
         # on 14.10): a Latin-1 database's text arrives as Latin-1 bytes whatever
@@ -858,6 +874,21 @@ class SqliPacketTests(unittest.TestCase):
             client.close(abrupt=abrupt)
             self.assertEqual(calls, expected)
             self.assertEqual(client.state, ConnectionState.CLOSED)
+
+    def test_a_stream_that_refuses_to_close_leaves_the_socket_closed_still(self):
+        # A buffered stream another thread is still in can refuse a close with a
+        # ValueError or a RuntimeError: out of close(), the socket was never closed.
+        for refusal in (ValueError("I/O operation on closed file"), RuntimeError("reentrant")):
+            with self.subTest(type(refusal).__name__):
+                stream, sock = Mock(), Mock()
+                stream.close.side_effect = refusal
+                client = InformixSqliClient("host", 9088, "db", "user", "password")
+                client._input, client._output, client._socket = stream, Mock(), sock
+                client.state = ConnectionState.DATABASE_OPEN
+                client.close(abrupt=True)
+                sock.close.assert_called_once_with()
+                self.assertIsNone(client._socket)
+                self.assertEqual(client.state, ConnectionState.CLOSED)
 
     def test_connector_sql_renders_a_boolean_as_its_informix_literal(self):
         # Informix has no cast from an integer to a BOOLEAN: its literals are 't' and 'f'.

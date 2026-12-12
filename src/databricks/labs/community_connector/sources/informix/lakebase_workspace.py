@@ -867,7 +867,17 @@ class StagingCredentialProvider:
             if self._token is None:
                 # First mint uses the carried bootstrap credential; a failure here is
                 # fatal for REST and surfaces as StagingTokenUnavailable to the caller.
-                self._mint(self._bootstrap_token)
+                # After a refresh that failed (see refresh), the minting token still held
+                # goes first, as there: the bootstrap credential lasts about two days, and
+                # a reader running longer, through a passing control-plane failure, was
+                # left on that expired credential for good while its chain was still good.
+                if self._minter:
+                    try:
+                        self._mint(self._minter)
+                    except Exception:  # pylint: disable=broad-except
+                        self._mint(self._bootstrap_token)
+                else:
+                    self._mint(self._bootstrap_token)
             elif now - self._minted_at >= self._refresh_after and now >= self._refresh_retry_at:
                 try:
                     self._mint(self._minter or self._bootstrap_token)

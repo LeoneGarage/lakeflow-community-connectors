@@ -397,12 +397,17 @@ class _StreamMixin:
             required = (
                 ["upsert"] if self._append_only_table(table, options) else ["upsert", "delete"]
             )
-            for run, (run_scope, *_) in finished:
+            for run, (run_scope, _begin, commit_lsn, _first) in finished:
                 record = {
                     **self._spill_run_record(native, run_scope, run),
                     "done": {channel: True},
                     "required": required,
                 }
+                if commit_lsn is not None:
+                    # The commit this channel knows, served or listed: the poll's own write
+                    # of it is best-effort, and a channel that never served the run (a
+                    # reader started since) finishes it by the record's commit alone.
+                    record["commit_lsn"] = str(commit_lsn)
                 key = self._spill_run_key(native, run_scope, run)
                 marked = self._state(
                     merge_spill_run,

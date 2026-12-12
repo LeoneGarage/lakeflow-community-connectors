@@ -3460,6 +3460,25 @@ class StagingCredentialProviderTests(unittest.TestCase):
         self.assertEqual(provider.bearer(), "dapi-2")  # a fresh mint, not the old token
         self.assertFalse(provider.rejected)
 
+    def test_a_failed_replacement_mints_through_the_chain_once_it_recovers(self):
+        # Past the bootstrap credential's two days, a 401 met a passing control-plane
+        # failure: the replacement failed and dropped the token. The next bearer() minted
+        # through the expired bootstrap credential alone, every time, while the minting
+        # token it still held was good: the reader stayed off REST for good.
+        api = _StagingTokenApi()
+        provider, _ = self._provider(api, clock=lambda: 0.0)
+        self.assertEqual(provider.bearer(), "dapi-1")
+        api.dead_credentials.add("bootstrap-token")
+        api.create_error = 503
+        with self.assertRaises(lakebase_state.WorkspaceHttpError):
+            provider.refresh("dapi-1")
+        self.assertTrue(provider.rejected)
+
+        api.create_error = None
+        self.assertEqual(provider.bearer(), "dapi-2")
+        self.assertEqual(api.minter_tokens, ["bootstrap-token", "mint-1"])
+        self.assertFalse(provider.rejected)
+
     def test_refresh_failure_keeps_the_current_token(self):
         api = _StagingTokenApi()
         now = {"t": 0.0}

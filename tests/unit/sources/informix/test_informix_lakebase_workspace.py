@@ -494,3 +494,13 @@ class LakebaseWorkspaceContractTests(LakeflowContractCase):
             self.assertEqual(informix_module._last_reset("p"), 0.01)
         with mock.patch.object(informix_module, "pipeline_updates", return_value=None):
             self.assertIsNone(informix_module._last_reset("p"))
+        # An update that never started has no events to ask for: asked from 'None', the
+        # events API refused the filter.
+        never = {**update("never", 60), "start_time": None}
+        with (
+            mock.patch.object(informix_module, "pipeline_updates", return_value=[never]),
+            mock.patch.object(
+                informix_module, "pipeline_events", side_effect=AssertionError("asked")
+            ),
+        ):
+            self.assertIsNone(informix_module._last_reset("p"))

@@ -339,7 +339,7 @@ class StagingContractTests(LakeflowContractCase):
         start = _incremental_reader_offset()
         start["incremental"] = {
             **start["incremental"],
-            "chunk_exprs": {"id": "expr(id)"},
+            "chunk_exprs": {"id": "CAST(id AS CHAR(19))"},
             "scope": hashlib.sha256(b"earlier update").hexdigest()[:32],
         }
         seen = []
@@ -361,7 +361,7 @@ class StagingContractTests(LakeflowContractCase):
             mock.patch.object(connector, "_refresh_table_schema", return_value=table),
         ):
             connector._read_incremental(table, start, {})
-        self.assertEqual(seen, [{"id": "expr(id)"}])
+        self.assertEqual(seen, [{"id": "CAST(id AS CHAR(19))"}])
 
     def test_snapshot_page_composite_key_carries_first_rows_directive(self):
         # tw305's shape: a two-column key paged by the OR-form keyset. The

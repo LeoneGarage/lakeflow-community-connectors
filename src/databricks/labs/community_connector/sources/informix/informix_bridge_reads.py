@@ -1109,7 +1109,9 @@ class _BridgeReadMixin:
                     **({"key_descending": list(key_descending)} if key_descending else {}),
                 )
                 has_more = len(page) > page_capacity
-                if has_more and max_rows and remaining_rows == 0:
+                if has_more and max_rows and total_rows + page_capacity >= max_rows:
+                    # A row past this page is a row past the limit: known now, not after
+                    # staging the page and asking again for the one row.
                     # 52: Initial snapshot exceeds snapshot.max.rows={}
                     raise InformixError(_m(52, max_rows))
                 accepted = page[:page_capacity]

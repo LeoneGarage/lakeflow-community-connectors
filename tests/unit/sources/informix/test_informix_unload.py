@@ -211,6 +211,53 @@ class UnloadContractTests(LakeflowContractCase):
             [(8, 0), (7, 1)],
         )
 
+    def test_a_poll_bound_reached_before_any_commit_spills_open_transactions_first(self):
+        # Spilled, an open transaction's changes leave the poll's records and their bytes. A
+        # bound reached with nothing committed failed the poll (54), for interleaved
+        # transactions each below cdc.spill.records, or a wide one below it, where a spill
+        # made the room.
+        def change(tx_id, lsn):
+            row = {"id": lsn, "value": "x" * 200}
+            return {"op": "INSERT", "tx_id": tx_id, "lsn": lsn, "label": 1, "row": row}
+
+        def size(record):
+            return len(record) + informix_module._deep_size(dict(record))
+
+        stream = [
+            {"op": "BEGIN", "tx_id": 7, "lsn": 100},
+            change(7, 101),
+            change(7, 102),
+            {"op": "BEGIN", "tx_id": 8, "lsn": 103},
+            change(8, 104),
+            change(8, 105),
+            change(7, 106),
+            {"op": "COMMIT", "tx_id": 8, "lsn": 107},
+            {"op": "COMMIT", "tx_id": 7, "lsn": 108},
+        ]
+        for name, bound in (
+            ("cdc.max.poll.records", 6),
+            ("cdc.max.poll.bytes", sum(size(record) for record in stream[:6])),
+        ):
+            with self.subTest(name):
+                written = []
+                spill = informix_module._CdcSpill(
+                    100,
+                    lambda native, table, run, page, rows: written.extend(rows),
+                    lambda *args: None,
+                    {"demo.app.orders": "layout"},
+                    "scope",
+                    {"demo.app.orders": "demo:app.orders"},
+                )
+                records = _spill_poll(stream, [self._ORDERS_CAPTURE], spill, **{name: bound})
+                # Progress: transaction 8 commits, each of its changes once, in memory or on
+                # the spill's pages; the poll may end at the bound after it, as before.
+                committed = _committed_transactions(records)
+                self.assertEqual([tx.tx_id for tx in committed][:1], [8])
+                self.assertTrue(written)
+                held = [r["lsn"] for r in committed[0].records if r["op"] == "INSERT"]
+                spilled = [r["lsn"] for r in written if r["tx_id"] == 8]
+                self.assertEqual(sorted(held + spilled), [104, 105])
+
     def test_snapshot_stage_typed_values_round_trip(self):
         value = {
             "decimal": Decimal("12.3400"),

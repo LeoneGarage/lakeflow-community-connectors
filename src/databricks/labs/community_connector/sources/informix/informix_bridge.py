@@ -345,6 +345,19 @@ class PurePythonInformixBridge(
                     _m(55, bound, completed_transactions),
                 )
 
+            def _spill_to_bound(over: Callable[[], bool]) -> None:
+                # A bound reached before any transaction completed would fail the poll (54)
+                # where a spill makes room: spilled, an open transaction's changes leave
+                # this poll's records and their bytes. Largest first, as the transaction
+                # bound spills. Once one has completed, the poll ends there as before.
+                while (
+                    not completed_transactions
+                    and spill is not None
+                    and over()
+                    and open_transactions.held(open_transactions.largest())
+                ):
+                    _spill_open(open_transactions.largest())
+
             # cdc.max.records is a soft boundary: once crossed, finish every
             # transaction already observed so a transaction larger than the
             # native boundary can make progress. An idle open transaction is
@@ -399,6 +412,8 @@ class PurePythonInformixBridge(
                             held = int(record.get("tx_id") or 0)
                             held_bytes[held] = held_bytes.get(held, 0) + size
                     if max_poll_bytes and retained_bytes > max_poll_bytes:
+                        _spill_to_bound(lambda: retained_bytes > max_poll_bytes)
+                    if max_poll_bytes and retained_bytes > max_poll_bytes:
                         _stop_at_poll_bound(f"cdc.max.poll.bytes={max_poll_bytes}")
                         truncated = True
                         break
@@ -431,6 +446,8 @@ class PurePythonInformixBridge(
                     if label and 1 <= label <= len(tables):
                         record["table"] = tables[label - 1]["logical_identity"]
                     if len(records) >= max_poll_records:
+                        _spill_to_bound(lambda: len(records) >= max_poll_records)
+                    if len(records) >= max_poll_records:
                         _stop_at_poll_bound(f"cdc.max.poll.records={max_poll_records}")
                         truncated = True
                         break
@@ -453,7 +470,12 @@ class PurePythonInformixBridge(
                     if record["op"] not in {"METADATA", "TIMEOUT"}:
                         budget_records += 1
                     if record["op"] == "COMMIT":
-                        completed_transactions += 1
+                        # Progress is a commit past the one the poll must read past: those
+                        # at or below it were served, and the stream drops them. Counted,
+                        # a bound reached on them ended the poll with nothing it could
+                        # serve, and the stream returned its start for good, as if caught up.
+                        if after is None or int(record["lsn"]) > after:
+                            completed_transactions += 1
                         passed = passed or int(record["lsn"]) > after
                         if until is not None and int(record["lsn"]) > until:
                             halted = True

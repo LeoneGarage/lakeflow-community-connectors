@@ -122,7 +122,10 @@ _RESET_STATES = frozenset({"SETTING_UP_TABLES", "RUNNING", "STOPPING", "COMPLETE
 def _update_reset(pipeline_id: str, update: dict[str, Any]) -> bool:
     # Docstring: Whether an update's events show it past RESETTING, which empties the targets.
 
-    for event in pipeline_events(pipeline_id, str(update.get("start_time"))) or ():
+    if not update.get("start_time"):
+        # Never started, so never past RESETTING: asked from 'None', the events API refused.
+        return False
+    for event in pipeline_events(pipeline_id, str(update["start_time"])) or ():
         origin = event.get("origin") if isinstance(event.get("origin"), dict) else {}
         if origin.get("update_id") != update.get("update_id"):
             continue

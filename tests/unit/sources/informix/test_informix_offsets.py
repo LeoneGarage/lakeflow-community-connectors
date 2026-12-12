@@ -55,6 +55,34 @@ class OffsetsContractTests(LakeflowContractCase):
         with self.assertRaisesRegex(ValueError, "row_filter's grammar does not hold.*full refresh"):
             _validated_offset(offset)
 
+    def test_a_copys_chunk_expressions_are_the_casts_the_connector_writes(self):
+        # A copy pages by its checkpoint's own chunk_exprs, sent as they stand in its SELECT,
+        # WHERE and ORDER BY. snapshot_filter is parsed again; these were taken as any text.
+        for name, value in (
+            ("ts", "CAST(ts AS CHAR(19))"),
+            ("Ts", 'CAST("Ts" AS CHAR(25))'),
+            ("order", 'CAST("order" AS CHAR(10))'),  # sent bare before quoted names
+            ("order", "CAST(order AS CHAR(10))"),
+            ("Ts", "CAST(Ts AS CHAR(19))"),
+        ):
+            with self.subTest(value):
+                offset = _incremental_reader_offset(90)
+                offset["incremental"]["chunk_exprs"] = {name: value}
+                validated = _validated_offset(offset)
+                self.assertEqual(validated["incremental"]["chunk_exprs"], {name: value})
+        for name, value in (
+            ("ts", "CAST(ts AS CHAR(19)) OR 1=1"),
+            ("ts", "(SELECT FIRST 1 tabname FROM systables)"),
+            ("ts", "CAST(ts AS CHAR(3))"),
+            ("ts", "CAST(other AS CHAR(19))"),
+            ("a+b", "CAST(a+b AS CHAR(19))"),
+        ):
+            with self.subTest(value):
+                offset = _incremental_reader_offset(90)
+                offset["incremental"]["chunk_exprs"] = {name: value}
+                with self.assertRaisesRegex(ValueError, "not a cast the connector writes"):
+                    _validated_offset(offset)
+
     def test_backlog_rank_is_bounded_and_monotonic(self):
         # Ranks must stay bounded (cheap to compare, safe to persist) and never
         # decrease as backlog grows, or the bias would be arbitrary.

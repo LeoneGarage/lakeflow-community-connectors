@@ -319,7 +319,8 @@ def _host_shard_request(endpoints: _HostShardEndpoints, key: tuple, request: dic
             except BaseException:
                 connection.close()
                 raise
-            endpoints.clients[key] = connection
+            with endpoints.lock:
+                endpoints.clients[key] = connection
         try:
             connection.send(request)
             if not connection.poll(_HOST_SHARD_REPLY_SECONDS):
@@ -327,7 +328,8 @@ def _host_shard_request(endpoints: _HostShardEndpoints, key: tuple, request: dic
                 raise TimeoutError(_m(148))
             return connection.recv()
         except BaseException:
-            endpoints.clients.pop(key, None)
+            with endpoints.lock:
+                endpoints.clients.pop(key, None)
             try:
                 connection.close()
             except OSError:
@@ -390,9 +392,12 @@ def _host_shard_poll(
     # moved back (an older open transaction the view they came from lacked), a new capture
     # (they were decoded under the old one), or a poll without a view, starts over with
     # the whole buffer; leading drops them.
-    held_commit, held_floor, held_capture, held = endpoints.mirrors.pop(
-        (key, identity, owner), (commit, floor, capture, ())
-    )
+    # Under the lock, as _host_shard_forget_other_scopes looks the mirrors over: another
+    # thread's poll changing them while it did failed that poll.
+    with endpoints.lock:
+        held_commit, held_floor, held_capture, held = endpoints.mirrors.pop(
+            (key, identity, owner), (commit, floor, capture, ())
+        )
     if key in endpoints.leading or endpoints.unavailable:
         return _host_shard_own_poll(endpoints, *local)
     if (
@@ -438,7 +443,8 @@ def _host_shard_poll(
         return None
     view = _unwire_view(payload)
     committed = [tx for tx in held if tx.commit_lsn > commit] + view.committed
-    endpoints.mirrors[(key, identity, owner)] = (commit, floor, capture, tuple(committed))
+    with endpoints.lock:
+        endpoints.mirrors[(key, identity, owner)] = (commit, floor, capture, tuple(committed))
     return replace(view, committed=committed)
 
 
@@ -800,6 +806,9 @@ class _AsyncStagePipeline:
         if self._started:
             self._queue.put(None)
             self._thread.join()
+            # Joined: another close or shutdown has no worker to send the end to, and its
+            # end would wait for room in the queue for good.
+            self._started = False
         if self._error is not None:
             raise self._error
 
@@ -813,6 +822,7 @@ class _AsyncStagePipeline:
         if self._started:
             self._queue.put(None)
             self._thread.join()
+            self._started = False
 
 
 class _DeferredStagedPage:

@@ -611,6 +611,38 @@ class HostShardLeakTests(unittest.TestCase):
         with self.assertRaises(EOFError):
             follower.recv()
 
+    def test_a_poll_changes_the_shared_mirrors_only_under_the_endpoints_lock(self):
+        # Every poll looks the mirrors over under the lock for an earlier update's
+        # (_host_shard_forget_other_scopes): one on another thread changing them outside it
+        # failed that look, "dictionary changed size during iteration".
+        endpoints = informix_module._HostShardEndpoints()
+        held = []
+
+        class Watched(dict):
+            def pop(self, *args):
+                held.append(endpoints.lock.locked())
+                return super().pop(*args)
+
+            def __setitem__(self, key, value):
+                held.append(endpoints.lock.locked())
+                super().__setitem__(key, value)
+
+        endpoints.mirrors = Watched()
+        view = informix_module._SharedCdcSnapshot(_table(), "f", 0, 10, [], True, None)
+        with (
+            mock.patch.object(informix_module, "_host_shard_try_lead", return_value=False),
+            mock.patch.object(
+                informix_module, "_host_shard_request", return_value=("ok", "payload")
+            ),
+            mock.patch.object(informix_module, "_unwire_view", return_value=view),
+            mock.patch.object(informix_module, "_wire_table", return_value={}),
+        ):
+            for _ in range(2):
+                informix_module._host_shard_poll(
+                    self.KEY, lambda: None, self.CONFIG, "t", _table(), {}, 0, 0, endpoints, "o"
+                )
+        self.assertEqual(held, [True, True, True, True])
+
     def test_a_new_update_drops_what_this_process_held_for_the_last_ones_shards(self):
         # A warm worker's next update polls shards under another scope: the last update's
         # mirrors, connections and locks went nowhere. Another endpoint's are its own.
@@ -1499,6 +1531,27 @@ class AsyncStagePipelineTests(unittest.TestCase):
         pipeline = informix_module._AsyncStagePipeline(boom)
         pipeline.submit(10, 0, [{"id": 0}])
         pipeline.shutdown()  # must join without raising, so a primary error can win
+
+    def test_a_shutdown_after_a_close_that_raised_or_another_shutdown_returns(self):
+        # A close that raises the worker's error is followed by a shutdown on the way out
+        # (_stage_snapshot_pages). Each sent the joined worker an end it never took: a
+        # third had no room in the queue of one, and waited for good.
+        def boom(_lsn, _index, _rows):
+            raise InformixError("upload failed")
+
+        pipeline = informix_module._AsyncStagePipeline(boom)
+        pipeline.submit(10, 0, [{"id": 0}])
+        with self.assertRaisesRegex(InformixError, "upload failed"):
+            pipeline.close()
+        done = threading.Event()
+
+        def again():
+            pipeline.shutdown()
+            pipeline.shutdown()
+            done.set()
+
+        threading.Thread(target=again, daemon=True).start()
+        self.assertTrue(done.wait(5), "a repeated shutdown waited for good")
 
     def test_shutdown_uploads_no_page_still_queued(self):
         # The fetch failed with page 0 uploading and page 1 queued: page 1 is not uploaded

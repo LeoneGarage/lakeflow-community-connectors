@@ -48,6 +48,7 @@ from databricks.labs.community_connector.sources.informix.sqli_codec import (
     SqliInvalidCaFile,
     SqliProtocolError,
     SqliRedirect,
+    SqliResultLimitExceeded,
     SqliSessionRejected,
     SqliTransportError,
     SqliUnsupportedAuthentication,
@@ -614,13 +615,13 @@ class InformixSqliClient:
                     if max_result_bytes is not None:
                         retained_bytes += _retained_size(batch)
                     if max_result_bytes is not None and retained_bytes > max_result_bytes:
-                        raise SqliProtocolError(
+                        raise SqliResultLimitExceeded(
                             f"SQLI result exceeded max_result_bytes={max_result_bytes}"
                         )
                     rows.extend(batch)
 
                 if max_result_bytes is not None and retained_bytes > max_result_bytes:
-                    raise SqliProtocolError(
+                    raise SqliResultLimitExceeded(
                         f"SQLI result exceeded max_result_bytes={max_result_bytes}"
                     )
                 if description is None:
@@ -1066,9 +1067,11 @@ class InformixSqliClient:
                 pass
         for stream in (self._input, self._output):
             if stream is not None:
+                # A buffered stream another thread is still in can refuse with a ValueError
+                # or a RuntimeError: neither may keep the socket below from closing.
                 try:
                     stream.close()
-                except OSError:
+                except (OSError, ValueError, RuntimeError):
                     pass
         if self._socket is not None:
             try:
@@ -1098,6 +1101,7 @@ __all__ = [
     "SqliProtocolError",
     "SqliTransportError",
     "SqliRedirect",
+    "SqliResultLimitExceeded",
     "SqliUnsupportedAuthentication",
     "add_informix_exception_note",
     "decode_char",

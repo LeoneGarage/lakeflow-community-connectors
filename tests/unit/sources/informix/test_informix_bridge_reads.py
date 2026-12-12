@@ -18,6 +18,38 @@ from informix_test_support import (
 )
 
 
+class SnapshotRowLimitTests(unittest.TestCase):
+    def test_a_row_past_a_full_page_fails_the_snapshot_before_staging_it(self):
+        # Each page is read with one row more than it takes. That row past a page that
+        # fills snapshot.max.rows is a row past the limit: the snapshot staged the page
+        # anyway, then asked again for one row, and only then failed.
+        table = [{"id": n} for n in range(1, 6)]
+        staged, asked = [], []
+
+        def snapshot_page(identity, columns, keys, after, limit, max_bytes, **_):
+            asked.append(limit)
+            return [row for row in table if after is None or row["id"] > after[0]][:limit]
+
+        bridge = object.__new__(PurePythonInformixBridge)
+        bridge.options = {}
+        bridge._connected = True
+        bridge.snapshot_page = snapshot_page
+        bridge.boundary_lsn = lambda: 5
+        bridge._repeatable_read_transaction = lambda isolation: contextlib.nullcontext()
+        with self.assertRaisesRegex(InformixError, "exceeds snapshot.max.rows=3"):
+            bridge.consistent_snapshot(
+                "demo.app.orders",
+                ["id"],
+                ["id"],
+                2,
+                3,
+                0,
+                page_consumer=lambda lsn, index, rows: staged.append([r["id"] for r in rows]),
+            )
+        self.assertEqual(staged, [[1, 2]])
+        self.assertEqual(asked, [3, 2])
+
+
 class BridgeReadsContractTests(LakeflowContractCase):
     """The contract suite's tests of bridge_reads: run against the in-memory bridge."""
 
