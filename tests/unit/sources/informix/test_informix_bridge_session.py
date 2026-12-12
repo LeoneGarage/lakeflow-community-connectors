@@ -194,7 +194,7 @@ class BridgeSessionContractTests(LakeflowContractCase):
         bridge._connection_lease_lost.set()
         bridge._lease_loss_unseen = True
         bridge._connected = False
-        bridge._release_connection_slot = lambda: None
+        bridge._release_connection_slot = lambda **_: None
         bridge.release_connection()
         self.assertFalse(bridge._connection_lease_lost.is_set())
         self.assertFalse(bridge._lease_loss_unseen)
@@ -412,7 +412,7 @@ class BridgeSessionContractTests(LakeflowContractCase):
         bridge._connect_lock = threading.RLock()
         bridge._apply_startup_jitter = lambda: None
         released = []
-        bridge._release_connection_slot = lambda: released.append(True)
+        bridge._release_connection_slot = lambda **_: released.append(True)
 
         with self.assertRaisesRegex(InformixError, "DB_LOCALE is"):
             bridge._ensure_connected()
@@ -1545,7 +1545,7 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
     def test_losing_the_lease_closes_the_transport_and_releases_the_slot(self):
         bridge = self._bridge()
         released = []
-        bridge._release_connection_slot = lambda: released.append(True)
+        bridge._release_connection_slot = lambda **_: released.append(True)
 
         bridge._poison_connection_slot_lease()
 
@@ -1555,10 +1555,28 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
         self.assertFalse(bridge._connected)
         self.assertEqual(released, [True])
 
+    def test_a_poisoned_lease_is_let_go_without_postgres(self):
+        # The lease was reclaimed (its release is a no-op, by the epoch guard) or renewals
+        # could not reach Lakebase (it expires within a heartbeat): a release from here
+        # only ran Postgres I/O from the heartbeat thread under the bridge's locks.
+        bridge = self._bridge()
+        slot = object()
+        bridge._lakebase_slot = slot
+        bridge._connection_slot_heartbeat_stop = threading.Event()
+        bridge._connection_slot_heartbeat = None
+        bridge._lakebase_connection = mock.Mock(return_value=mock.Mock(closed=False))
+        with mock.patch.object(informix_module, "release_slot") as release:
+            bridge._poison_connection_slot_lease()
+        release.assert_not_called()
+        bridge._lakebase_connection.assert_not_called()
+        self.assertIsNone(bridge._lakebase_slot)
+        self.assertIsNone(bridge._connection_slot)
+        self.assertFalse(bridge._connected)
+
     def test_lease_loss_is_published_then_cleared(self):
         bridge = self._bridge()
         observed = []
-        bridge._release_connection_slot = lambda: observed.append(
+        bridge._release_connection_slot = lambda **_: observed.append(
             bridge._connection_lease_lost.is_set()
         )
 
@@ -1573,7 +1591,7 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
         bridge = self._bridge()
         bridge.transport.close.side_effect = OSError("already gone")
         released = []
-        bridge._release_connection_slot = lambda: released.append(True)
+        bridge._release_connection_slot = lambda **_: released.append(True)
 
         bridge._poison_connection_slot_lease()
 
@@ -1583,7 +1601,7 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
     def test_poisoning_proceeds_when_the_operation_lock_is_held(self):
         bridge = self._bridge()
         released = []
-        bridge._release_connection_slot = lambda: released.append(True)
+        bridge._release_connection_slot = lambda **_: released.append(True)
         bridge._operation_lock = mock.Mock()
         # Simulate an operation that outlives the bounded wait.
         bridge._operation_lock.acquire.return_value = False
@@ -1604,7 +1622,7 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
         # read without a slot, or take the closed socket for a network drop and retry in
         # place. The loss now stands until an operation has seen it; the next connects.
         bridge = self._bridge()
-        bridge._release_connection_slot = lambda: None
+        bridge._release_connection_slot = lambda **_: None
         started, proceed = threading.Event(), threading.Event()
 
         @informix_module._serialized_sqli_operation

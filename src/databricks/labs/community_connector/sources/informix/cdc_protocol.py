@@ -454,6 +454,10 @@ def decode_packed_decimal(data: bytes, precision: int, scale: int) -> Decimal | 
             if len(value.normalize().as_tuple().digits) > precision:
                 raise CdcProtocolError(f"packed decimal {value} exceeds DECIMAL({precision})")
             return value
+        if not value:
+            # A zero fits every DECIMAL, whatever exponent the wire gives it: read by its
+            # exponent, a zero of DECIMAL(p,p) could look past the integer digits it has none of.
+            return Decimal(0).quantize(Decimal(1).scaleb(-scale))
         result = None
         if value.adjusted() < precision - scale:
             result = value.quantize(Decimal(1).scaleb(-scale))

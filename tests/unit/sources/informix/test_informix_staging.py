@@ -185,12 +185,20 @@ class StagingContractTests(LakeflowContractCase):
             self.assertFalse(provider._sweeps_earlier_updates())
         self.assertIs(claim.call_args.args[0], opened[0])
         self.assertTrue(opened[0].closed)
-        # A reader with no state handle yet doesn't provision one from another thread: not
-        # knowing, its process sweeps.
+        # A reader with no state handle yet, as at a flow process's first stream read (it
+        # mints before anything opens one), asks on a handle made for the claim, not kept
+        # on the reader: taken as "sweep", every flow process of the update swept.
         connector._lakebase_state = None
-        with mock.patch.object(informix_module, "claim_staging_sweep") as claim:
-            self.assertTrue(provider._sweeps_earlier_updates())
-        claim.assert_not_called()
+        own = State()
+        with (
+            mock.patch.object(connector, "_new_lakebase_state", return_value=own) as made,
+            mock.patch.object(informix_module, "claim_staging_sweep", return_value=False) as claim,
+        ):
+            self.assertFalse(provider._sweeps_earlier_updates())
+        made.assert_called_once()
+        self.assertIs(claim.call_args.args[0], opened[-1])
+        self.assertTrue(opened[-1].closed)
+        self.assertIsNone(connector._lakebase_state)
 
     def test_stale_index_scan_progress_is_swept_with_the_staging(self):
         # A finished scan's progress goes when its stream commits; that of a dropped
@@ -217,6 +225,33 @@ class StagingContractTests(LakeflowContractCase):
         self.assertFalse(os.path.exists(paths["old"][1]))
         self.assertTrue(os.path.exists(paths["young"][0]))
         self.assertTrue(os.path.exists(paths["young"][1]))
+
+    def test_a_progress_write_that_fails_leaves_nothing_behind(self):
+        # A record is written to a candidate and renamed: one whose write or rename failed
+        # (a dropped mount) stayed, under a name no sweep took.
+        root = os.path.join(self._shared_state.name, "conn", "tbl", "snapshot-scan")
+        os.makedirs(root)
+        pointer = os.path.join(root, "pipeline.json")
+        with self.assertRaises(TypeError):
+            InformixLakeflowConnect._write_progress_file(pointer, {"bad": object()})
+        self.assertEqual(os.listdir(root), [])
+        # What a write that died before its rename left of a record goes with the stale
+        # records; a young one, perhaps still being written, stays.
+        old, young = time.time() - 9 * 86400, time.time() - 60
+        stale = os.path.join(root, "old-pipeline.json.0123456789abcdef")
+        fresh = os.path.join(root, "new-pipeline.json.fedcba9876543210")
+        other = os.path.join(root, "notes.json.txt")
+        for path, at in ((stale, old), (fresh, young), (other, old)):
+            with open(path, "w") as handle:
+                handle.write("{")
+            os.utime(path, (at, at))
+        InformixLakeflowConnect._sweep_connection_staging(
+            os.path.join(self._shared_state.name, "conn"), 7 * 86400
+        )
+        self.assertEqual(
+            sorted(os.listdir(root)),
+            sorted(["new-pipeline.json.fedcba9876543210", "notes.json.txt"]),
+        )
 
     def test_a_staged_page_is_served_without_the_rows_an_index_scan_read_again(self):
         connector = self.connector()

@@ -6,6 +6,7 @@ import bisect
 import collections
 import json
 import logging
+import math
 import os
 import time
 from dataclasses import replace
@@ -468,6 +469,10 @@ class _IndexScanMixin:
                 return None
             after = bridge.current_lsn()
             total = len(rows)
+            # Held to the limit as every other page is, before it is staged.
+            if max_rows and total > max_rows:
+                # 52: Initial snapshot exceeds snapshot.max.rows={}
+                raise InformixError(_m(52, max_rows))
             if rows:
                 stage_page(boundary, 0, rows)
             pages.append(((), before, after, 0 if rows else None))
@@ -1128,8 +1133,16 @@ class _IndexScanMixin:
             if image is None or row is None:
                 return image is row
             shaped = _framework_row(_coerce_variable_decimal_values(image, table, options))
+            # A NaN is its own value here, as the staged and landed keys take it: unequal to
+            # itself, a staged row with one fitted neither image of the change that made it.
             return all(
                 shaped[name] == value
+                or (
+                    isinstance(value, float)
+                    and isinstance(shaped[name], float)
+                    and math.isnan(value)
+                    and math.isnan(shaped[name])
+                )
                 for name, value in row.items()
                 if name in shaped and name not in connector_columns
             )

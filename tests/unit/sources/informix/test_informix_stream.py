@@ -836,6 +836,44 @@ class StreamRestartContractTests(LakeflowContractCase):
         _read_cdc_directly(connector)
         self.assertEqual([i for i, _ in self._landed(self._read_all(connector, first))], [5])
 
+    def test_a_shard_replay_does_not_land_past_an_open_transaction_of_another_table(self):
+        # The replay's original read went idle at 120 with nothing open. A transaction the
+        # shard holds open since 110 has shown only another table's change so far, so it
+        # may hold this table's too: the replay stays short, as for an open one of its own,
+        # instead of landing on 120 past them.
+        stream = [
+            _logged("A", "BEGIN", 125),
+            _logged("A", "INSERT", 126, {"id": 4, "value": "d"}),
+            _logged("A", "COMMIT", 130),
+        ]
+        bridge = _LogReaderBridge(stream)
+        connector, checkpoint = self._snapshot(
+            bridge, shared_cdc=True, **{"cdc.shared.session": "process"}
+        )
+        table = connector._table("app.tw214", dict(self._OPTIONS))
+        start = {**checkpoint, "commit_lsn": "100", "change_lsn": "100", "begin_lsn": "100"}
+        cut = [
+            _logged("O", "BEGIN", 110),
+            {**_logged("O", "INSERT", 112, {"id": 9}), "table": "demo:app.other"},
+            *stream,
+        ]
+        shard = self._shard_with(connector, cut, table, start)
+        quiet_end = {**start, "commit_lsn": "120", "change_lsn": "120", "begin_lsn": "120"}
+        options = dict(self._OPTIONS)
+        with (
+            mock.patch.object(informix_module, "_shared_cdc_shard", lambda *a, **k: shard),
+            self.assertRaisesRegex(InformixError, "did not reach its committed end LSN 120"),
+        ):
+            list(
+                informix_module._replay_between_offsets(
+                    start,
+                    quiet_end,
+                    lambda offset: connector.read_table("app.tw214", offset, options),
+                    options,
+                    connector.options,
+                )
+            )
+
     def test_a_shard_counts_an_update_whose_after_image_is_still_to_come_as_open(self):
         # The poll stopped between an UPDATE's before and after images, the transaction's
         # only change to the table so far: it is the table's open transaction all the same.

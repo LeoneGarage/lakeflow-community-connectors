@@ -564,6 +564,81 @@ class HostShardRetireRaceTests(unittest.TestCase):
             self.assertIsNot(informix_module._SHARED_CDC_SHARDS[self.KEY], given_up)
 
 
+class HostShardLeakTests(unittest.TestCase):
+    """What a warm worker kept of an earlier update's host-shared shards."""
+
+    KEY = ("namespace", "leak-scope", "upsert", 0)
+    CONFIG = {"timeout_seconds": 5, "max_records": 256, "buffer_cap": 10, "subscriber_ttl": 300.0}
+
+    def test_giving_up_a_lead_ends_the_threads_serving_its_followers(self):
+        # A follower accepted is served by a thread waiting for its next poll, without a
+        # bound; the lead given up closed only the listener, so a follower that never polled
+        # again kept that thread and both ends of its connection for good.
+        import multiprocessing.connection
+
+        directory = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory, True)
+        endpoints = informix_module._HostShardEndpoints(directory)
+
+        def cleanup():
+            informix_module._SHARED_CDC_SHARDS.pop(self.KEY, None)
+            informix_module._SHARED_CDC_THREADS.pop(self.KEY, None)
+            informix_module._host_shard_stop_leading(endpoints, self.KEY)
+
+        self.addCleanup(cleanup)
+        with mock.patch.object(informix_module, "_run_shared_cdc_shard", lambda *_: None):
+            self.assertTrue(
+                informix_module._host_shard_try_lead(endpoints, self.KEY, lambda: None, self.CONFIG)
+            )
+        _lock_path, socket_path, key_path = endpoints.paths(self.KEY)
+        with open(key_path, "rb") as handle:
+            authkey = handle.read()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.connect(socket_path)
+            follower = multiprocessing.connection.Connection(sock.detach())
+        self.addCleanup(follower.close)
+        multiprocessing.connection.answer_challenge(follower, authkey)
+        multiprocessing.connection.deliver_challenge(follower, authkey)
+        deadline = time.monotonic() + 5
+        while not endpoints.leading[self.KEY].get("connections") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(endpoints.leading[self.KEY]["connections"]), 1)
+
+        informix_module._host_shard_stop_leading(endpoints, self.KEY)
+
+        # The serving thread woke and hung up: the follower reads the end of its stream.
+        self.assertTrue(follower.poll(5))
+        with self.assertRaises(EOFError):
+            follower.recv()
+
+    def test_a_new_update_drops_what_this_process_held_for_the_last_ones_shards(self):
+        # A warm worker's next update polls shards under another scope: the last update's
+        # mirrors, connections and locks went nowhere. Another endpoint's are its own.
+        endpoints = informix_module._HostShardEndpoints()
+        old, new = ("namespace", "old", "upsert", 0), ("namespace", "new", "upsert", 0)
+        other = ("another", "old", "upsert", 0)
+        clients = {old: mock.Mock(), other: mock.Mock()}
+        endpoints.clients.update(clients)
+        endpoints.client_locks.update({old: threading.Lock(), other: threading.Lock()})
+        endpoints.mirrors.update(
+            {(old, "t", "o"): (0, 0, {}, ()), (other, "t", "o"): (0, 0, {}, ())}
+        )
+
+        informix_module._host_shard_forget_other_scopes(endpoints, new)
+
+        self.assertEqual(list(endpoints.clients), [other])
+        self.assertEqual(list(endpoints.client_locks), [other])
+        self.assertEqual(list(endpoints.mirrors), [(other, "t", "o")])
+        clients[old].close.assert_called_once_with()
+        clients[other].close.assert_not_called()
+        # The current scope's own are kept.
+        current = mock.Mock()
+        endpoints.clients[new] = current
+        informix_module._host_shard_forget_other_scopes(endpoints, new)
+        self.assertIs(endpoints.clients[new], current)
+        current.close.assert_not_called()
+
+
 class HostSharedCdcTests(unittest.TestCase):
     """cdc.shared.session=host (the default): the flow processes on one host share each
     shard through a leader process, reached over a Unix socket and elected by a lock."""

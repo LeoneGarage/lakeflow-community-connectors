@@ -1967,6 +1967,43 @@ class IncrementalSnapshotTests(unittest.TestCase):
             kept, _marks = connector._drop_copied_changes(table, {**copy, "done": True}, {}, [tx])
         self.assertEqual(kept, [tx])
 
+    def test_a_copy_judges_a_staged_row_holding_a_nan_as_the_row_it_is(self):
+        # NaN is not equal to itself in Python, so a staged row with a NaN fitted neither
+        # image of the change that made it, and the window failed (493) once it closed.
+        connector = self.connector(FakeBridge())
+        raw = _table()
+        raw["columns"].append({"name": "score", "type_name": "FLOAT", "nullable": True})
+        table = Table.parse(raw, "demo")
+        nan = float("nan")
+        held = {"id": 1, "value": "a", "score": nan}
+        copy = {
+            "max_pk": [9],
+            "last_pk": [9],
+            "done": True,
+            "boundary_lsn": "100",
+            "exact": ["s" * 32, "t" * 32],
+            "windows": [[0, None, None, "100", "300"]],
+        }
+        record = {
+            "op": "UPDATE",
+            "tx_id": 7,
+            "lsn": 200,
+            "table": table.identity,
+            "identity": table.native_identity,
+            "before": dict(held),
+            "after": {"id": 1, "value": "b", "score": nan},
+        }
+        tx = informix_module.CommittedTransaction(7, 150, 200, 150, (record,))
+        page = {"rows": informix_module._encode_snapshot_stage_value([held])}
+        with (
+            mock.patch.object(connector, "_read_snapshot_stage_page_record", return_value=page),
+            mock.patch.object(informix_module, "_record_matches", return_value=True),
+        ):
+            kept, marks = connector._drop_copied_changes(table, copy, {}, [tx])
+        # The chunk read the key before this change: the change is the stream's to land.
+        self.assertEqual([t.records for t in kept], [(record,)])
+        self.assertEqual(list(marks[-1][0].values()), [1])
+
     def test_a_finished_copy_refuses_a_spilled_transaction_an_open_window_holds(self):
         # The copy is done but a window is still open: its chunk, read ahead of the stream,
         # holds the changes committed before the window, which the stream drops record by

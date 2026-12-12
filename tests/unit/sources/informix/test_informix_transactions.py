@@ -553,6 +553,20 @@ class TransactionsContractTests(LakeflowContractCase):
         with self.assertRaisesRegex(InformixError, "invalid LSN"):
             TransactionBuffer().feed({"op": "BEGIN", "tx_id": 1, "lsn": -1})
 
+    def test_a_restart_never_lies_above_the_commit_it_follows(self):
+        # Only transactions still open hold the restart below a COMMIT. One that began past
+        # that commit, handed over before it, must not lift the restart above the commit: the
+        # offset would carry begin_lsn > commit_lsn, which no later batch accepts.
+        buffer = TransactionBuffer()
+        buffer.feed({"op": "BEGIN", "tx_id": 1, "lsn": 100})
+        buffer.feed({"op": "INSERT", "tx_id": 1, "lsn": 101, "row": {"id": 1}})
+        buffer.feed({"op": "BEGIN", "tx_id": 2, "lsn": 200})
+        committed = buffer.feed({"op": "COMMIT", "tx_id": 1, "lsn": 150})
+        self.assertEqual((committed.commit_lsn, committed.restart_lsn), (150, 150))
+        buffer.feed({"op": "BEGIN", "tx_id": 3, "lsn": 120})
+        buffer.feed({"op": "INSERT", "tx_id": 3, "lsn": 121, "row": {"id": 3}})
+        self.assertEqual(buffer.feed({"op": "COMMIT", "tx_id": 3, "lsn": 160}).restart_lsn, 160)
+
     def test_transaction_buffer_rejects_duplicate_begin(self):
         buffer = TransactionBuffer()
         buffer.feed({"op": "BEGIN", "tx_id": 1, "lsn": 10})

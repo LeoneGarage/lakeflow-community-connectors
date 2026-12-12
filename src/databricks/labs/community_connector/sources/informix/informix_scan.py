@@ -1192,9 +1192,15 @@ class _ScanMixin:
     def _write_progress_file(path: str, value: dict[str, Any]) -> None:
         # Its directory is made when the scan begins: a page then costs a write and a rename.
         candidate = f"{path}.{secrets.token_hex(8)}"
-        with open(candidate, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, sort_keys=True)
-        os.replace(candidate, path)
+        try:
+            with open(candidate, "w", encoding="utf-8") as handle:
+                json.dump(value, handle, sort_keys=True)
+            os.replace(candidate, path)
+        except BaseException:
+            # Not left behind: no sweep takes a name the record's own isn't.
+            with contextlib.suppress(OSError):
+                os.remove(candidate)
+            raise
 
     def _discard_scan_progress(self, table, scope: str, why: str | None = None) -> None:
         # Docstring: Remove the record of the scan under way for this pipeline, with its

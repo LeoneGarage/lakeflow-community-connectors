@@ -155,6 +155,10 @@ def _host_shard_serve(
             except (OSError, ValueError):
                 return
     finally:
+        with endpoints.lock:
+            leading = endpoints.leading.get(key)
+            if leading is not None:
+                leading.get("connections", set()).discard(connection)
         with contextlib.suppress(OSError):
             connection.close()
 
@@ -204,7 +208,12 @@ def _host_shard_accept(
                     shard.evict(identity)
             return
         failures = 0
-        if key not in endpoints.leading:
+        with endpoints.lock:
+            leading = endpoints.leading.get(key)
+            if leading is not None:
+                # Shut down with the lead (_host_shard_stop_leading).
+                leading.setdefault("connections", set()).add(connection)
+        if leading is None:
             connection.close()
             return
         threading.Thread(
@@ -326,6 +335,35 @@ def _host_shard_request(endpoints: _HostShardEndpoints, key: tuple, request: dic
             raise
 
 
+def _host_shard_forget_other_scopes(endpoints: _HostShardEndpoints, key: tuple) -> None:
+    # Docstring: Drop what this process holds for shards of an earlier update.
+    #
+    # Spark keeps a Python worker for the next update, whose shards' keys carry another
+    # scope (key[1]): the earlier update's mirrors (each up to a shard buffer of
+    # transactions), its connections to their leaders (a descriptor here, and a serving
+    # thread there that waited for a poll that never came) and their locks were kept for
+    # good. Of the shards of the same endpoint (key[0]) alone: another's are its own.
+
+    endpoint, scope = key[0], key[1]
+
+    def stale(other) -> bool:
+        return other[0] == endpoint and other[1] != scope
+
+    # Looked over at every poll: a few entries a shard at most, beside a CDC poll.
+    with endpoints.lock:
+        connections = [
+            endpoints.clients.pop(other) for other in list(endpoints.clients) if stale(other)
+        ]
+        for other in [other for other in endpoints.client_locks if stale(other)]:
+            endpoints.client_locks.pop(other, None)
+        for mirror in [mirror for mirror in endpoints.mirrors if stale(mirror[0])]:
+            endpoints.mirrors.pop(mirror, None)
+    # Closed, each tells its leader's serving thread to stop waiting.
+    for connection in connections:
+        with contextlib.suppress(OSError):
+            connection.close()
+
+
 def _host_shard_poll(
     key,
     reader_factory,
@@ -345,6 +383,7 @@ def _host_shard_poll(
     # ``owner`` names the flow polling (see _SharedCdcShard.subscribe).
 
     endpoints = _HOST_SHARD_ENDPOINTS if endpoints is None else endpoints
+    _host_shard_forget_other_scopes(endpoints, key)
     local = (key, reader_factory, config, identity, table, capture, commit, floor, owner)
     # The leader sends only transactions after those this follower holds from earlier
     # polls, so each crosses the socket once. A checkpoint moved back past them, a floor

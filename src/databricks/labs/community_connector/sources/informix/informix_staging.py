@@ -101,6 +101,18 @@ def _snapshot_cleanup_lock() -> threading.Lock:
     return lock
 
 
+def _is_progress_candidate(name: str) -> bool:
+    # Docstring: Whether ``name`` is a progress record's write in progress: ``<record>.json``
+    # and a 16-digit hex suffix (_write_progress_file).
+
+    stem, _, suffix = name.rpartition(".")
+    return (
+        stem.endswith(".json")
+        and len(suffix) == 16
+        and all(c in "0123456789abcdef" for c in suffix)
+    )
+
+
 class _StagingMixin:
     # Docstring: Snapshot staging: pages, manifests and their sweeps, and the start of an
     # incremental snapshot.
@@ -163,12 +175,16 @@ class _StagingMixin:
             # from whichever thread mints first -- a drain worker's, a stage uploader's --
             # so the claim takes a connection of its own: the reader's may be in use on
             # the reader's thread, and a psycopg connection can't be shared between
-            # threads. A reader with no state handle yet isn't provisioned one from here;
-            # not knowing, its process sweeps.
+            # threads. A reader with no state handle yet -- the first stream read of a
+            # flow process mints before anything opens one -- gets one for the claim
+            # alone, not kept on the reader: taken as "sweep", every flow process of the
+            # update swept.
             current = reader()
-            state = None if current is None else getattr(current, "_lakebase_state", None)
-            if state is None:
+            if current is None:
                 return True
+            state = getattr(current, "_lakebase_state", None)
+            if state is None:
+                state = current._new_lakebase_state()  # pylint: disable=protected-access
             root = current._table_state_keys_for("")[0]
             claim = f"{root}/staging-token-sweep/{pipeline_id}/{update_id}"
             connection = state.connect()
@@ -718,7 +734,8 @@ class _StagingMixin:
                 pointers = [
                     entry.path
                     for entry in entries
-                    if entry.name.endswith(".json")
+                    # A record, or what a write that died before its rename left of one.
+                    if (entry.name.endswith(".json") or _is_progress_candidate(entry.name))
                     and entry.is_file(follow_symlinks=False)
                     and entry.stat(follow_symlinks=False).st_mtime < cutoff
                 ]

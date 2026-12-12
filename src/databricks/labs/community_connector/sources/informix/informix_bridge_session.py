@@ -824,8 +824,12 @@ class _BridgeSessionMixin:
                 except Exception:
                     pass
 
-    def _release_connection_slot(self) -> None:
+    def _release_connection_slot(self, *, release: bool = True) -> None:
         # Docstring: Free a Postgres lease, tolerating a lease already reclaimed.
+        #
+        # ``release=False`` only lets the lease go here: a poisoned one, which another
+        # reader reclaimed (its release is a no-op, by the epoch guard) or which renewals
+        # could no longer reach (it expires within a heartbeat).
 
         slot = getattr(self, "_lakebase_slot", None)
         # Stop the heartbeat before releasing, and clear the handles first so a
@@ -852,6 +856,8 @@ class _BridgeSessionMixin:
         self._lakebase_slot = None
         # release_connection publishes a backlog hint only while a slot is held.
         self._connection_slot = None
+        if not release:
+            return
         try:
             try:
                 release_slot(self._lakebase_connection(), slot)
@@ -964,7 +970,9 @@ class _BridgeSessionMixin:
                         exc_info=True,
                     )
                 finally:
-                    self._release_connection_slot()
+                    # Let go without Postgres I/O: a release of this lease is a no-op or
+                    # can't reach Lakebase, and here it ran under the bridge's locks.
+                    self._release_connection_slot(release=False)
                     # With an operation in flight the loss stands until one has seen it.
                     if lease_lost is not None and not in_flight:
                         lease_lost.clear()

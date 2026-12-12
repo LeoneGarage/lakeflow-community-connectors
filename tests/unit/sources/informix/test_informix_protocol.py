@@ -251,6 +251,10 @@ class FrameTests(unittest.TestCase):
             ("c10c2232", 4, 0xFF, None),  # 12.345
             ("c10c2200", 4, 0xFF, Decimal("12.34")),
             ("3e5742", 4, 2, Decimal("-12.34")),
+            # A zero fits whatever its exponent: a DECIMAL(p,p) has no integer digits for
+            # an exponent past them to be read as.
+            ("c3000000", 5, 5, Decimal("0.00000")),
+            ("c0000000", 5, 5, Decimal("0.00000")),
         ):
             with self.subTest(packed=packed, precision=precision, scale=scale):
                 column = ColumnDescriptor("d", "DECIMAL", precision=precision, scale=scale)

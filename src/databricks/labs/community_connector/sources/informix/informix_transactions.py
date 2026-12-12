@@ -1099,7 +1099,11 @@ class TransactionBuffer:
             raise InformixError(_m(141, tx_id))
         end = tx.advance(record)
         del self.open[tx_id]
+        # No later than the commit itself: a transaction still open that began past it
+        # (handed over first) would lift the restart above it, and an offset's begin_lsn
+        # must not exceed its commit_lsn. At the commit is still before that BEGIN.
         restart = min((item.begin_lsn for item in self.open.values()), default=end)
+        restart = min(restart, end)
         commit_time = record.get("timestamp")
         return CommittedTransaction(
             tx_id, tx.begin_lsn, end, restart, tuple(tx.records), commit_time, tuple(tx.spilled)

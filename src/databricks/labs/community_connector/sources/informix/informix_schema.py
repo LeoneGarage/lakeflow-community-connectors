@@ -1384,19 +1384,27 @@ class _SchemaMixin:
             return connection
         state = getattr(self, "_lakebase_state", None)
         if state is None:
-            identity = "\0".join(
-                (
-                    self.options.get("hostname", "").strip().rstrip(".").casefold(),
-                    str(int(self.options.get("port") or 9088)),
-                    self.options.get("server", "").strip().casefold(),
-                )
-            )
-            state = LakebaseState(self.options, identity)
-            state.provision()
-            self._lakebase_state = state
+            state = self._lakebase_state = self._new_lakebase_state()
         connection = state.connect()
         self._lakebase_conn = connection
         return connection
+
+    def _new_lakebase_state(self) -> Any:
+        # Docstring: A provisioned Lakebase state handle for this connector's endpoint.
+        #
+        # Provisioning is cached a process (LakebaseState._provisioned), under its lock: a
+        # handle made for one operation from another thread costs the lookup alone.
+
+        identity = "\0".join(
+            (
+                self.options.get("hostname", "").strip().rstrip(".").casefold(),
+                str(int(self.options.get("port") or 9088)),
+                self.options.get("server", "").strip().casefold(),
+            )
+        )
+        state = LakebaseState(self.options, identity)
+        state.provision()
+        return state
 
     def _immutable_namespace(self, table: Table, *parts: str) -> str:
         # Docstring: Build the record key identifying one piece of per-table state.

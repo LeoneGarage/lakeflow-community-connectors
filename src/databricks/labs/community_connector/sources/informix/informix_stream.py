@@ -1361,9 +1361,11 @@ class _StreamMixin:
         # with its BEGIN below the bound keeps the replay short, as before: the original
         # read went idle with nothing open, so the replay cannot account for it, and a
         # retry lands once it commits. _replay_between_offsets refuses this landing for
-        # an end that names a transaction the replay did not reach.
+        # an end that names a transaction the replay did not reach. On a shard every open
+        # transaction counts (open_floor): one cut off by the poll may not have shown this
+        # table its changes yet.
         if replay_stop is not None and crossed_trigger_boundary and transition_lsn is None:
-            if (open_begin is None or open_begin >= replay_stop) and replay_stop > int(
+            if (open_floor is None or open_floor >= replay_stop) and replay_stop > int(
                 end["commit_lsn"]
             ):
                 end = _offset(

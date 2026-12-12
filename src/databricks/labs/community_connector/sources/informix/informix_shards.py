@@ -9,6 +9,7 @@ import itertools
 import logging
 import math
 import os
+import socket
 import stat
 import tempfile
 import threading
@@ -1183,6 +1184,13 @@ def _host_shard_stop_leading(
             return
         with contextlib.suppress(Exception):
             leading["listener"].close()
+        # Each follower accepted is served by a thread waiting for its next poll, without a
+        # bound: shut down, the socket wakes it, and it closes its connection. Left, a
+        # follower that never polled again kept both, for good.
+        for connection in list(leading.get("connections", ())):
+            with contextlib.suppress(OSError, ValueError):
+                with socket.fromfd(connection.fileno(), socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                    sock.shutdown(socket.SHUT_RDWR)
         with contextlib.suppress(Exception):
             _lock_path, socket_path, key_path = endpoints.paths(key)
             for path in (socket_path, key_path):

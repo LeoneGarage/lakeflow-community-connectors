@@ -810,6 +810,29 @@ class OptionsContractTests(LakeflowContractCase):
         self.assertEqual([row["id"] for row in staged], [None] * 8 + [1])
         self.assertEqual(scan["index_scan"]["pages"][0][0], [])
 
+    def test_an_index_scan_holds_its_null_key_page_to_snapshot_max_rows(self):
+        # The NULL-key rows are read together, as a page of their own: over
+        # snapshot.max.rows, the scan fails before staging them, as for any other page.
+        source = _IndexScanSource(random_module.Random(3), transactions=0, nulls=True)
+        source.rows = [{"id": None, "value": "a"} for _ in range(5)] + [{"id": 1, "value": "b"}]
+        raw = _table(primary_keys=())
+        raw["columns"][0]["nullable"] = True
+        table = Table.parse(raw, "demo")
+        connector = self.connector(source, registration_scope="test-pipeline")
+        staged = []
+        with self.assertRaisesRegex(InformixError, "exceeds snapshot.max.rows=3"):
+            connector._index_scan_snapshot(
+                table,
+                {},
+                connector._scan_index(table, {}),
+                3,
+                3,
+                lambda lsn, index, rows: staged.append(index),
+                lambda lsn, index: iter(()),
+                {},
+            )
+        self.assertEqual(staged, [])
+
     def test_a_snapshot_reads_without_index_order_once_its_index_scan_gives_way(self):
         bridge = _KeylessIndexBridge()
         bridge.tables[0]["columns"][0]["nullable"] = True
