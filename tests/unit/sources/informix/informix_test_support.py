@@ -835,10 +835,12 @@ class _IndexScanSource:
         keys,
         after,
         limit,
+        max_bytes=None,
         snapshot_filter=None,
         key_descending=None,
         isolation=None,
     ):
+        self.chunk_max_bytes = max_bytes
         assert isolation == "COMMITTED READ LAST COMMITTED" and list(keys) == ["id"]
         assert list(key_descending) == [self.descending]
         # Rows with no id are asked for apart, by key_rows: a NULL takes no part in the order.

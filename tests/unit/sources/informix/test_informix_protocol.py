@@ -2152,15 +2152,18 @@ class SqliPacketTests(unittest.TestCase):
         self.assertEqual(rows, [])
         self.assertTrue(exhausted)
 
-    def test_query_exit_terminates_response_group(self):
+    def test_a_session_the_server_ends_mid_reply_is_a_lost_connection(self):
+        # SQ_EXIT before a reply is complete is the server ending the session (onmode -z,
+        # a shutdown). Taken for the end of the reply, a query returned no rows, and a
+        # catalog or locale check took that for its answer.
         client = InformixSqliClient("host", 9088, "db", "user", "password")
         client._input = io.BytesIO(struct.pack(">h", 56))
-
-        description, rows, exhausted = client._read_query_group(None)
-
-        self.assertIsNone(description)
-        self.assertEqual(rows, [])
-        self.assertFalse(exhausted)
+        with self.assertRaisesRegex(_sqli.SqliTransportError, "SQ_EXIT"):
+            client._read_query_group(None)
+        client._input = io.BytesIO(struct.pack(">h", 56))
+        with self.assertRaisesRegex(_sqli.SqliTransportError, "SQ_EXIT"):
+            client._read_status_group()
+        self.assertTrue(_sqli.reconnectable_error(_sqli.SqliTransportError("SQ_EXIT")))
 
     def test_status_exit_terminates_completed_response_group(self):
         done = struct.pack(">hhiii", 15, 0, 0, 0, 0)

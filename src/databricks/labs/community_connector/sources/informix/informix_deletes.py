@@ -1369,44 +1369,50 @@ class _DeleteChannelMixin:
                 self._staging_files_api = files_api = None
             return files_api
         self._staging_transport_resolved = True
-        mode = (
-            str(
-                self.options.get(
-                    _SNAPSHOT_STAGING_TRANSPORT_OPTION, _DEFAULT_SNAPSHOT_STAGING_TRANSPORT
-                )
-            )
-            .strip()
-            .lower()
-        )
-        self._staging_rest_required = mode == "rest"
-        if mode == "fuse":
-            return None
-        provider = self._build_staging_credential_provider(required=mode == "rest")
-        if provider is None:
-            return None
-        files_api = WorkspaceFilesApi(self._staging_workspace_host, provider)
         try:
-            provider.bearer()
-        except StagingTokenUnavailable:
-            if mode == "rest":
-                raise
-            # 215: Personal access token creation is unavailable; snapshot staging uses the FUSE
-            # transport
-            logging.getLogger(__name__).info(_m(215))
-            return None
-        except WorkspaceHttpError as error:
-            # A 401 here is the reader's starting credential refused: it lasts about two
-            # days, and the process mints its first tokens from it, at the first stream
-            # read (_keep_staging_credential). Stage over FUSE, as when token creation is
-            # forbidden.
-            if mode == "rest" or error.status_code != 401:
-                raise
-            # 216: The credential that mints the snapshot-staging token was rejected; snapshot
-            # staging uses the FUSE transport
-            logging.getLogger(__name__).warning(_m(216))
-            return None
-        self._staging_files_api = files_api
-        return files_api
+            mode = (
+                str(
+                    self.options.get(
+                        _SNAPSHOT_STAGING_TRANSPORT_OPTION, _DEFAULT_SNAPSHOT_STAGING_TRANSPORT
+                    )
+                )
+                .strip()
+                .lower()
+            )
+            self._staging_rest_required = mode == "rest"
+            if mode == "fuse":
+                return None
+            provider = self._build_staging_credential_provider(required=mode == "rest")
+            if provider is None:
+                return None
+            files_api = WorkspaceFilesApi(self._staging_workspace_host, provider)
+            try:
+                provider.bearer()
+            except StagingTokenUnavailable:
+                if mode == "rest":
+                    raise
+                # 215: Personal access token creation is unavailable; snapshot staging uses the FUSE
+                # transport
+                logging.getLogger(__name__).info(_m(215))
+                return None
+            except WorkspaceHttpError as error:
+                # A 401 here is the reader's starting credential refused: it lasts about two
+                # days, and the process mints its first tokens from it, at the first stream
+                # read (_keep_staging_credential). Stage over FUSE, as when token creation is
+                # forbidden.
+                if mode == "rest" or error.status_code != 401:
+                    raise
+                # 216: The credential that mints the snapshot-staging token was rejected; snapshot
+                # staging uses the FUSE transport
+                logging.getLogger(__name__).warning(_m(216))
+                return None
+            self._staging_files_api = files_api
+            return files_api
+        except BaseException:
+            # A failure is no answer: left resolved with no Files API, every later call of
+            # this reader staged over FUSE, ``rest`` and its refusal of FUSE included.
+            self._staging_transport_resolved = False
+            raise
 
     def _keep_staging_credential(self) -> None:
         # Docstring: Start this process's staging-token chain while the reader's starting

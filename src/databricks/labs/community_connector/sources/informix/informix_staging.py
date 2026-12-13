@@ -896,6 +896,7 @@ class _StagingMixin:
         checkpoint: dict | None = None,
         *,
         stage_scope: str | None = None,
+        replaying: bool = False,
     ) -> tuple[Iterator[dict], dict]:
         # stage_scope is where the pages physically live (the capturing flow's scope for
         # a handoff relocation); pipeline_scope is this flow's own scope, stamped on the
@@ -950,14 +951,17 @@ class _StagingMixin:
         # The shared reader replays a batch from its start offset. Receiving
         # page_index=N as that start means Spark has advanced beyond every page
         # below N; retries continue from N, so those earlier immutable pages are
-        # no longer required. Keep the current page and manifest intact.
-        self._cleanup_consumed_snapshot_stage_pages(
-            table,
-            stage_scope,
-            schema_id,
-            snapshot_lsn,
-            page_index,
-        )
+        # no longer required. Keep the current page and manifest intact. Not in a replay
+        # (``replaying``): its start is not committed, and a replay of a batch of several
+        # pages deleted each page as it read the next one, so its retry found no start page.
+        if not replaying:
+            self._cleanup_consumed_snapshot_stage_pages(
+                table,
+                stage_scope,
+                schema_id,
+                snapshot_lsn,
+                page_index,
+            )
         next_page = page_index + 1
         if next_page < page_count:
             # The stored ``upper_pk`` is the encoded PK of the page's last row --

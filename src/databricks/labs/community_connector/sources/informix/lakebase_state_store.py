@@ -103,11 +103,17 @@ def _default_user(options: dict[str, str]) -> str:
     try:
         from databricks.sdk import WorkspaceClient  # noqa: PLC0415
 
-        return WorkspaceClient().current_user.me().user_name
+        user_name = WorkspaceClient().current_user.me().user_name
     except Exception as error:  # pragma: no cover - depends on runtime
         raise LakebaseStateError(
             "Cannot determine the Lakebase provisioning role; set lakebase.admin_user"
         ) from error
+    if not user_name:
+        # A service principal can have none: taken as given, the role name was None.
+        raise LakebaseStateError(
+            "Cannot determine the Lakebase provisioning role; set lakebase.admin_user"
+        )
+    return user_name
 
 
 class LakebaseState:
@@ -218,21 +224,23 @@ class LakebaseState:
                 suspend_seconds=self._suspend_seconds,
                 deadline=deadline,
             )
-            # connect() below reads them; until the schema is set up they are provisional.
-            self._facts = facts
+            # Kept to this call until the role and schema are set up: published before, another
+            # thread's connect() took them as provisioned, and one that failed on the role
+            # being set up cleared them, so this call provisioned again under the lock it held.
             try:
                 self._ensure_password_login(facts)
-                connection = self.connect()
+                connection = self._open(facts, self._user_id, self._password)
                 try:
                     ensure_schema(connection)
                 finally:
                     connection.close()
             except BaseException:
-                # Kept, a later connect() took them as provisioned and reached a database
-                # whose role or schema setup had failed (UndefinedTable on every query):
-                # the next one provisions again.
+                # The next one provisions again, its admin credential minted afresh: the one
+                # held may be for an endpoint that has gone.
                 self._facts = None
+                self._token = None
                 raise
+            self._facts = facts
             LakebaseState._provisioned[key] = facts
             return facts
         except LakebaseStateError as error:
@@ -254,8 +262,22 @@ class LakebaseState:
             # failure. Which repair is needed is decided by querying pg_roles.
             _LOGGER.debug("Lakebase password login failed for %s", self._user_id, exc_info=True)
             return False
-        connection.close()
-        return True
+        try:
+            # And can make the state tables: the role is the project's, but CREATE on a
+            # database's public schema is granted in that database (no one has it by default
+            # on PostgreSQL 15 on). A second lakebase.database logged in and then failed on
+            # every CREATE TABLE, its grants never made.
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT has_schema_privilege('public', 'CREATE')")
+                row = cursor.fetchone()
+            return bool(row and row[0])
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.debug(
+                "Lakebase schema privilege check failed for %s", self._user_id, exc_info=True
+            )
+            return False
+        finally:
+            connection.close()
 
     def _ensure_password_login(self, facts: dict[str, Any]) -> None:
         # Docstring: Validate the state role's login, provisioning it if it fails.
@@ -284,10 +306,11 @@ class LakebaseState:
             )
         _LOGGER.info("Lakebase role %s %s and validated", self._user_id, action)
 
-    def _credential(self) -> str:
+    def _credential(self, facts: dict[str, Any] | None = None) -> str:
+        # ``facts``: those of a provisioning under way, not yet published.
         now = time.monotonic()
         if self._token is None or now - self._token_minted_at > _CREDENTIAL_REFRESH_SECONDS:
-            facts = self._facts or self.provision()
+            facts = facts or self._facts or self.provision()
             self._token = generate_credential(self._api_client(), facts["endpoint"])
             self._token_minted_at = now
         return self._token
@@ -323,6 +346,8 @@ class LakebaseState:
                 if LakebaseState._provisioned.get(key) is facts:
                     LakebaseState._provisioned.pop(key, None)
                 self._facts = None
+                # Minted for the endpoint that has gone, it was used for 45 minutes more.
+                self._token = None
             raise
 
     def _admin_user(self) -> str:
@@ -343,7 +368,7 @@ class LakebaseState:
 
         if self._admin_password:
             return self._open(facts, self._admin_user(), self._admin_password)
-        return self._open(facts, self._admin_user(), self._credential())
+        return self._open(facts, self._admin_user(), self._credential(facts))
 
     def _open(
         self,
@@ -554,6 +579,9 @@ def unused_projects(state: "LakebaseState", retention_days: int, *, delete: bool
             continue
         connection = None
         requested = False
+        # Made for each project: one can take many minutes, and a token taken up once
+        # (an OAuth one lasts about an hour) ran out partway through the sweep.
+        api = state._api_client()  # pylint: disable=protected-access
         try:
             facts = _endpoint_facts(api, project_id, deadline=time.monotonic() + 60)
             # As _connect_as_admin: the admin role's password where one is set, which an
@@ -1289,6 +1317,7 @@ WHERE target.namespace = %(namespace)s
   AND activity.record_type = 'table-activity'
   AND (activity.record->>'last_used_at')::double precision < %(cutoff_epoch)s
   AND target.record_key LIKE activity.record->>'table_prefix' || '/%%'
+  AND target.created_at < to_timestamp(%(cutoff_epoch)s)
   AND (target.record->>'scope' LIKE activity.record->>'pipeline_id' || '_@_%%'
     OR target.record_key IN (
       activity.record->>'table_prefix' || '/delete-floor/' || (activity.record->>'pipeline_id'),
@@ -1302,6 +1331,7 @@ _DELETE_UNUSED_TABLE_STATE = _sql(
 DELETE FROM state_records AS target
 WHERE target.namespace = %(namespace)s
   AND target.record_type NOT IN ('table-activity', 'state-gc')
+  AND target.created_at < to_timestamp(%(cutoff_epoch)s)
   AND EXISTS (
     SELECT 1 FROM state_records AS stale
     WHERE stale.namespace = target.namespace

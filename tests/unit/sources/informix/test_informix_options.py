@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import types
+from decimal import Decimal
 from unittest import mock
 
 from informix_test_support import (
@@ -48,6 +49,74 @@ from informix_test_support import (
 
 class OptionsContractTests(LakeflowContractCase):
     """The contract suite's tests of options: run against the in-memory bridge."""
+
+    def test_an_ascending_key_override_has_no_directions_as_the_catalog_gives_none(self):
+        # primary.keys naming an ascending index's columns kept (False, ...) where the
+        # catalog's own key keeps (): compared, an incremental copy's seeded order failed
+        # for nothing (237). So did a promoted nullable ascending index.
+        connector = self.connector(FakeBridge())
+        table = connector._table("app.orders", {})
+        with mock.patch.object(connector, "_override_key_directions", return_value=[False]):
+            keyed = connector._apply_primary_key_override(table, {"primary.keys": "id"})
+        self.assertEqual(keyed.key_descending, ())
+        promoted = dataclasses.replace(
+            table,
+            primary_keys=(),
+            nullable_index_key=("value",),
+            nullable_index_descending=(False,),
+        )
+        promoted = connector._apply_nullable_index_promotion(
+            promoted, {"allow.nullable.index": "true"}
+        )
+        self.assertEqual(promoted.key_descending, ())
+
+    def test_an_index_scan_reads_its_chunks_under_the_tables_own_byte_bound(self):
+        # Left out, the connection's snapshot.max.bytes applied to every chunk, and a
+        # table's own (0 for none, or a larger one) was not honoured.
+        source = _IndexScanSource(random_module.Random(2), transactions=0)
+        self._index_scan(source, 50, options={"snapshot.max.bytes": "123456"})
+        self.assertEqual(source.chunk_max_bytes, 123456)
+
+    def test_a_keyless_tables_delete_start_check_keys_it_by_the_option_as_its_read_does(self):
+        # The read marks a key only the option gives (_apply_primary_key_override); the
+        # delete flow's check did not, and failed a keyless table with primary.keys and
+        # snapshot.scan=keyset(...) at once (432).
+        bridge = FakeBridge()
+        bridge.tables = [_table(primary_keys=())]
+        connector = self.connector(bridge)
+        options = {"primary.keys": "id", "snapshot.scan": "keyset(id)"}
+        connector.read_table_metadata("app.orders", options)
+        connector._upsert_channel_start_exists("app.orders", options)
+
+    def test_a_replay_of_staged_snapshot_pages_deletes_none_of_them(self):
+        # A replay's start is not committed: one of a batch of several pages deleted each
+        # page as it read the next, and its retry found no start page (221).
+        bridge = FakeBridge()
+        bridge.rows.append({"id": 3, "value": "c"})
+        connector = self.connector(bridge, **{"snapshot.page.size": "1"})
+        rows, first = connector.read_table("app.orders", {}, {})
+        list(rows)
+        replay = {informix_module._REPLAY_STOP_LSN_OPTION: str(first["commit_lsn"])}
+        with mock.patch.object(connector, "_cleanup_consumed_snapshot_stage_pages") as cleanup:
+            rows, _ = connector.read_table("app.orders", first, replay)
+            list(rows)
+        cleanup.assert_not_called()
+        with mock.patch.object(connector, "_cleanup_consumed_snapshot_stage_pages") as cleanup:
+            rows, _ = connector.read_table("app.orders", first, {})
+            list(rows)
+        cleanup.assert_called()
+
+    def test_a_round_past_a_decimals_scale_keeps_its_value_and_its_digits(self):
+        # Quantized to more places than it has, a wide value gained trailing zeros past 38
+        # digits, which Arrow's Decimal128 refused for the whole batch.
+        value = Decimal("12345678901234567890.123456789012345678")
+        for name in ("ROUND", "TRUNC"):
+            with self.subTest(name):
+                result = informix_module._apply_function(name, value, [32], {})
+                self.assertEqual(result, value)
+                self.assertEqual(result.as_tuple().exponent, value.as_tuple().exponent)
+        rounded = informix_module._apply_function("ROUND", Decimal("2.345"), [2], {})
+        self.assertEqual(rounded, Decimal("2.35"))
 
     def test_initial_snapshot_rejects_bridge_without_consistency_contract(self):
         bridge = FakeBridge()

@@ -500,5 +500,6 @@ null,
 "authentication.provider {!r} made a {}, which has no respond(style, challenge)",
 "Option 'authentication.provider' is ignored: it is for authentication.mode pam",
 "Informix CDC for '{}' consumed transaction {} (LSN {} to {}), whose {} change record(s) of the table each land a row, and shaped none of them; the read fails rather than move its checkpoint past them",
-"Informix incremental snapshot chunk_exprs holds {!r} for key column {!r}, not a cast the connector writes"
+"Informix incremental snapshot chunk_exprs holds {!r} for key column {!r}, not a cast the connector writes",
+"Informix incremental snapshot field {!r} is not as the connector writes it; run a full refresh"
 ]

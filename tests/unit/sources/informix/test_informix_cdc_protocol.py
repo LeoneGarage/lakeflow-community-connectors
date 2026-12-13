@@ -821,6 +821,44 @@ class CdcProtocolContractTests(LakeflowContractCase):
         ):
             poll(104, 3)
 
+    def test_finished_transactions_leave_every_byte_of_theirs_under_a_byte_bound(self):
+        # The records of finished transactions no one uses went, but only their changes'
+        # bytes: their BEGIN, ROLLBACK and DISCARD frames stayed in cdc.max.poll.bytes, and
+        # enough of them failed the poll (54) with nothing left to let go of.
+        stream = [
+            {"op": "BEGIN", "tx_id": 1, "lsn": 100},
+            {"op": "INSERT", "tx_id": 1, "lsn": 101},
+        ]
+        for n in range(10):
+            stream += [
+                {"op": "BEGIN", "tx_id": 10 + n, "lsn": 200 + 3 * n},
+                {"op": "DISCARD", "tx_id": 10 + n, "lsn": 201 + 3 * n},
+                {"op": "ROLLBACK", "tx_id": 10 + n, "lsn": 202 + 3 * n},
+            ]
+        stream += [
+            {"op": "BEGIN", "tx_id": 50, "lsn": 300},
+            {"op": "INSERT", "tx_id": 50, "lsn": 301},
+            {"op": "COMMIT", "tx_id": 50, "lsn": 302},
+        ]
+        bound = sum(len(r) + informix_module._deep_size(dict(r)) for r in stream[:8])
+        bridge = object.__new__(PurePythonInformixBridge)
+        bridge.options = {"cdc.max.poll.bytes": str(bound)}
+        bridge.transport = FakeCdcTransport([stream])
+        capture = {
+            "identity": "demo:app.orders",
+            "logical_identity": "demo.app.orders",
+            "columns": ["id"],
+            "descriptors": [{"name": "id", "type_name": "INTEGER"}],
+        }
+        with (
+            mock.patch.object(informix_module, "CdcFrameParser", RecordParser),
+            mock.patch.object(
+                informix_module, "decode_frame", side_effect=lambda frame, labels, **_: dict(frame)
+            ),
+        ):
+            records = bridge.read_changes([capture], 100, 1, 2)
+        self.assertEqual([tx.tx_id for tx in _committed_transactions(records)], [50])
+
     def test_staged_serve_detects_drift_when_the_refresh_interval_elapses(self):
         # With the interval elapsed (forced to 0 = every page), a resumed snapshot re-reads
         # the live schema and still aborts on drift on a non-first page: the guard is

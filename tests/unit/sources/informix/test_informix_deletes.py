@@ -32,6 +32,25 @@ from informix_test_support import (
 class DeletesContractTests(LakeflowContractCase):
     """The contract suite's tests of deletes: run against the in-memory bridge."""
 
+    def test_a_staging_transport_that_failed_to_resolve_is_resolved_again(self):
+        # Left resolved with no Files API after a failed first mint, every later call of the
+        # reader staged over FUSE: snapshot.staging.transport=rest, which refuses FUSE, too.
+        connector = self.connector(FakeBridge(), **{"snapshot.staging.transport": "rest"})
+        connector._staging_transport_resolved = False
+        connector._staging_files_api = None
+        connector._staging_workspace_host = "https://ws.example"
+        provider = mock.Mock()
+        provider.bearer.side_effect = [
+            informix_module.WorkspaceHttpError("busy", 503),
+            "dapi-1",
+        ]
+        with mock.patch.object(
+            connector, "_build_staging_credential_provider", return_value=provider
+        ):
+            with self.assertRaises(informix_module.WorkspaceHttpError):
+                connector._staging_transport()
+            self.assertIsNotNone(connector._staging_transport())
+
     def test_state_connection_key_includes_port(self):
         # The key pair identifies which Informix endpoint and table a state record
         # belongs to, so two ports must never collide while equivalent spellings

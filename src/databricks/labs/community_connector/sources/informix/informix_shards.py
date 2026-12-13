@@ -562,6 +562,9 @@ class _SharedCdcShard:
         # one at or below it, read again, offers the table nothing (see read_after).
         self.examined: dict[str, int] = {}
         self.shared_restart: int | None = None
+        # Where the last read left the covered tables to go on from (ingest's
+        # ``advanced``): with the floors of the tables not covered yet, the restart.
+        self.read_position: int | None = None
         # coherent snapshot, published atomically at the end of each read cycle
         self.schema: dict[str, "Table"] = {}
         self.min_lsn: int | None = None
@@ -703,12 +706,24 @@ class _SharedCdcShard:
             # forward as it reads, but never past the floor of a table it has not yet
             # covered (see ingest). Activating too low is merely wasteful (re-read then
             # discarded per cursor / _recover); too high would skip a laggard's changes.
-            if self.shared_restart is None:
-                self.shared_restart = floor_lsn
-            elif not self._covered(entry):
-                self.shared_restart = min(self.shared_restart, floor_lsn)
+            if self.shared_restart is None or not self._covered(entry):
+                self._recompute_restart_locked()
             self.condition.notify_all()
             return True
+
+    def _recompute_restart_locked(self) -> None:
+        # Docstring: The restart from where the last read left off and the floors of the
+        # tables no read has covered yet. Only lowered, a floor that went -- its table
+        # evicted, or started again higher (a resnapshot) -- held the shard below it for
+        # good: one below the log's minimum failed every read, for every table. Caller
+        # holds the lock.
+
+        candidates = [
+            entry["floor"] for entry in self.subscribers.values() if not self._covered(entry)
+        ]
+        if self.read_position is not None:
+            candidates.append(self.read_position)
+        self.shared_restart = min(candidates) if candidates else None
 
     def _restart_table_locked(self, identity) -> None:
         # Docstring: Drop a table's buffer and cursor, so it is re-read from its floor as a
@@ -806,8 +821,9 @@ class _SharedCdcShard:
         self.subscribers.pop(identity, None)
         for store in (self.buffers, self.cursors, self.examined, self.schema, self.open_begins):
             store.pop(identity, None)
+        self._recompute_restart_locked()
 
-    def ingest(self, raw, schema_map, min_lsn, current_lsn, read_start, captures=None):
+    def ingest(self, raw, schema_map, min_lsn, current_lsn, read_start, captures=None, after=None):
         # Docstring: Assemble one read's records into transactions, fan them out per table, and
         # publish the coherent snapshot. Returns whether the shard is caught up.
         #
@@ -842,6 +858,15 @@ class _SharedCdcShard:
                 for identity, sub in self.subscribers.items()
                 if not self._covered(sub) and read_start > sub["floor"]
             }
+            # The read left out what committed at or below ``after`` (read_after): a table
+            # started over since, now short of it, needs those, and gets none of this read.
+            # Offered the rest, and covered, it lost them for good.
+            if after is not None:
+                stale |= {
+                    identity
+                    for identity, sub in self.subscribers.items()
+                    if max(self.examined.get(identity, 0), int(sub["checkpoint"])) < after
+                }
             self._offer_locked(committed, schema_map, stale)
             # A subscriber is covered once a read that captured it was activated at or
             # below its floor: from then on its buffer holds everything above the floor.
@@ -881,6 +906,7 @@ class _SharedCdcShard:
                 entry["floor"] for entry in self.subscribers.values() if not self._covered(entry)
             ]
             candidates = [value for value in (advanced, *pending) if value is not None]
+            self.read_position = advanced
             if candidates:
                 self.shared_restart = min(candidates)
             open_begins: dict[str, int | None] = {}
@@ -1182,7 +1208,7 @@ def _close_shared_cdc_reader(reader) -> None:
         logging.getLogger(__name__).debug(_m(154), exc_info=True)
 
 
-class _HostShardEndpoints:
+class _HostShardEndpoints:  # pylint: disable=too-many-instance-attributes
     # Docstring: This process's part in each host-shared shard: the lock and listener of a
     # shard it leads, or its connection to the leader of one it follows.
     #
@@ -1198,6 +1224,9 @@ class _HostShardEndpoints:
         # (key, identity) -> (checkpoint commit LSN, floor, capture, transactions) a follower
         # holds from its earlier polls, so the leader sends each transaction only once.
         self.mirrors: dict[tuple, tuple[int, int, dict, tuple]] = {}
+        # (key[0], scope) -> when a poll of this process last used the scope: only an
+        # unused one's clients and mirrors go (_host_shard_forget_other_scopes).
+        self.scope_seen: dict[tuple, float] = {}
         # Set when this process can't lock or serve a shard at all, so it shares in
         # process mode instead of reading directly on every poll.
         self.unavailable: str | None = None
@@ -1342,7 +1371,11 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
                     # Its consumer falls back to a direct read, which reports the error;
                     # evicting it keeps its floor from pinning the shared restart.
                     shard.evict(identity)
-                if not schema_map:
+                if unfit:
+                    # Taken before the evictions, the restart was still the evicted floor.
+                    with shard.condition:
+                        restart = shard.shared_restart
+                if not schema_map or restart is None:
                     _close_shared_cdc_reader(reader)
                     reader = None
                     with shard.condition:
@@ -1351,15 +1384,18 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
                 captures = {identity: subscribers[identity]["capture"] for identity in schema_map}
                 min_lsn = reader._bridge.minimum_lsn()
                 current_lsn = reader._bridge.current_lsn()
+                after = shard.read_after(schema_map)
                 raw = reader._read_changes_with_reconnect(
                     list(captures.values()),
                     restart,
                     shard.timeout_seconds,
                     shard.max_records,
                     table=subscribers[next(iter(schema_map))]["table"],
-                    after=shard.read_after(schema_map),
+                    after=after,
                 )
-                caught_up = shard.ingest(raw, schema_map, min_lsn, current_lsn, restart, captures)
+                caught_up = shard.ingest(
+                    raw, schema_map, min_lsn, current_lsn, restart, captures, after=after
+                )
             except Exception:  # noqa: BLE001 - surfaced by degrading to direct reads
                 # 155: Shared CDC shard read failed; consumers fall back to direct reads until it
                 # recovers

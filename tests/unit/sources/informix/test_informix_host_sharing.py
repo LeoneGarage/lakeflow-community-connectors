@@ -326,9 +326,11 @@ class HostSharingContractTests(LakeflowContractCase):
                 handed["job"] = job
                 raise RuntimeError("handed over")
 
-        def pool_for(key, **_):
+        def pool_for(key, submit=None, **_):
             handed["pool"] = key
-            return _Pool()
+            pool = _Pool()
+            submit(pool)
+            return pool
 
         with (
             mock.patch.object(informix_module, "_snapshot_drain_pool", pool_for),
@@ -642,6 +644,63 @@ class HostShardLeakTests(unittest.TestCase):
                     self.KEY, lambda: None, self.CONFIG, "t", _table(), {}, 0, 0, endpoints, "o"
                 )
         self.assertEqual(held, [True, True, True, True])
+
+    def test_an_accept_thread_of_a_lead_given_up_leaves_the_next_lead_alone(self):
+        # A lead given up and taken again by this process before its old accept thread saw
+        # it: the thread found the key led still, failed accept on the closed listener until
+        # it gave the new lead up, its followers with it.
+        endpoints = informix_module._HostShardEndpoints()
+        old = mock.Mock()
+        old.accept.side_effect = OSError(errno.EBADF, "Bad file descriptor")
+        successor = {"listener": mock.Mock(), "lock_fd": -1}
+        endpoints.leading[self.KEY] = successor
+        with mock.patch.object(informix_module.time, "sleep"):
+            informix_module._host_shard_accept(endpoints, self.KEY, old, b"k")
+        self.assertEqual(old.accept.call_count, 1)
+        self.assertIs(endpoints.leading[self.KEY], successor)
+        successor["listener"].close.assert_not_called()
+
+    def test_two_scopes_polling_in_one_process_keep_each_others_connections(self):
+        # Two streams of one process on the same database, each with its scope: each poll
+        # tore down the other's connections and mirrors, one in use included. Only a scope
+        # no poll has used for a subscriber's TTL goes.
+        endpoints = informix_module._HostShardEndpoints()
+        one, two = ("namespace", "one", "upsert", 0), ("namespace", "two", "upsert", 0)
+        clients = {one: mock.Mock(), two: mock.Mock()}
+        endpoints.clients.update(clients)
+        now = [1000.0]
+        # Each has polled: a connection is made by a poll of its scope.
+        endpoints.scope_seen.update({("namespace", "one"): 1000.0, ("namespace", "two"): 1000.0})
+        with mock.patch.object(informix_module.time, "monotonic", side_effect=lambda: now[0]):
+            informix_module._host_shard_forget_other_scopes(endpoints, one, 300)
+            informix_module._host_shard_forget_other_scopes(endpoints, two, 300)
+            now[0] += 200
+            informix_module._host_shard_forget_other_scopes(endpoints, one, 300)
+            self.assertEqual(set(endpoints.clients), {one, two})
+            now[0] += 301  # two has not polled for 501 s
+            informix_module._host_shard_forget_other_scopes(endpoints, one, 300)
+        self.assertEqual(set(endpoints.clients), {one})
+        clients[two].close.assert_called_once_with()
+        clients[one].close.assert_not_called()
+
+    def test_a_drain_is_submitted_while_no_worker_can_retire(self):
+        # The pool was found, then the job submitted: between the two the last idle worker
+        # could retire and take the pool out of the registry, and the job waited on a pool
+        # with no worker until its consumer's watchdog failed it (280).
+        held = []
+        key = ("namespace", "submit-scope")
+        self.addCleanup(informix_module._SNAPSHOT_DRAIN_POOLS.pop, key, None)
+        self.addCleanup(informix_module._SNAPSHOT_DRAIN_THREADS.pop, key, None)
+        with mock.patch.object(informix_module, "_run_snapshot_drain_worker", lambda *_: None):
+            informix_module._snapshot_drain_pool(
+                key,
+                reader_factory=lambda: None,
+                thread_count=1,
+                submit=lambda pool: held.append(
+                    informix_module._snapshot_drain_registry_lock().locked()
+                ),
+            )
+        self.assertEqual(held, [True])
 
     def test_a_new_update_drops_what_this_process_held_for_the_last_ones_shards(self):
         # A warm worker's next update polls shards under another scope: the last update's
@@ -1135,6 +1194,9 @@ class HostSharedCdcTests(unittest.TestCase):
         self.assertEqual(set(self.shard.subscribers), {self.identity, followed})
         broken = mock.Mock()
         broken.accept.side_effect = OSError(errno.EMFILE, "Too many open files")
+        # The lead's own listener failing: a thread of another acts for no lead.
+        self.addCleanup(leader.leading[self.KEY]["listener"].close)
+        leader.leading[self.KEY]["listener"] = broken
         with (
             mock.patch.dict(informix_module._SHARED_CDC_SHARDS, {self.KEY: self.shard}),
             mock.patch.object(informix_module.time, "sleep"),

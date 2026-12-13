@@ -616,6 +616,7 @@ class _ScanMixin:
                 page_index,
                 checkpoint,
                 stage_scope=stage_scope,
+                replaying=self._replay_stop_lsn(options) is not None,
             )
         elif self._table_snapshot_source(options) and (
             # The extract is the initial snapshot of the modes that take one from it. Under

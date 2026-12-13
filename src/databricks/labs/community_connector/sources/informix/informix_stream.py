@@ -655,22 +655,22 @@ class _StreamMixin:
         # snapshot is staged under.
         registration_scope = self._pipeline_scope()
         factory = self._snapshot_drain_reader_factory()
+        job_key = (namespace, pipeline_scope, table.native_identity, schema_id)
         pool = _snapshot_drain_pool(
             (namespace, registration_scope),
             reader_factory=factory,
             thread_count=self._snapshot_reader_thread_count(),
-        )
-        job_key = (namespace, pipeline_scope, table.native_identity, schema_id)
-        pool.submit(
-            job_key,
-            table=table,
-            options=dict(options),
-            pipeline_scope=pipeline_scope,
-            allow_keyless=allow_keyless,
-            registration_scope=registration_scope,
-            # Not the pool's, the first flow's to ask: a worker built from another flow's
-            # options read a table this one left unset with that flow's setting.
-            reader_factory=factory,
+            submit=lambda found: found.submit(
+                job_key,
+                table=table,
+                options=dict(options),
+                pipeline_scope=pipeline_scope,
+                allow_keyless=allow_keyless,
+                registration_scope=registration_scope,
+                # Not the pool's, the first flow's to ask: a worker built from another
+                # flow's options read a table this one left unset with that flow's setting.
+                reader_factory=factory,
+            ),
         )
         # The wait is a liveness watchdog, not a total-duration cap: it trips only after
         # the worker reports no progress for a whole ``connection.wait.timeout.seconds``

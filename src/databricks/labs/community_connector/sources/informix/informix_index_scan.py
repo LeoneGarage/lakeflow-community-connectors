@@ -489,6 +489,9 @@ class _IndexScanMixin:
                 keys,
                 cursor,
                 page_size,
+                # The table's own bound, as every other snapshot read takes it: left out,
+                # the connection's applied, and 0 (none) for the table was not honoured.
+                max_bytes=self._table_int_option(options, "snapshot.max.bytes", 0, minimum=0),
                 snapshot_filter=present or None,
                 key_descending=descending,
                 isolation=isolation,

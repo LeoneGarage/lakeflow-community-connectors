@@ -156,6 +156,12 @@ def _apply_function(name: str, value: Any, literals: list, context: dict) -> Any
             result = whole % Decimal(literals[0]).to_integral_value(rounding=ROUND_DOWN)
         else:
             digits = int(literals[0]) if literals else 0
+            exponent = number.as_tuple().exponent
+            if isinstance(value, Decimal) and isinstance(exponent, int) and digits > -exponent:
+                # Rounded to more places than it has, it keeps its value: quantized there,
+                # it gained trailing zeros past 38 digits for a wide value, which Arrow's
+                # Decimal128 refused for the whole batch.
+                digits = max(0, -exponent)
             result = number.quantize(
                 Decimal(1).scaleb(-digits),
                 rounding=ROUND_HALF_UP if name == "ROUND" else ROUND_DOWN,

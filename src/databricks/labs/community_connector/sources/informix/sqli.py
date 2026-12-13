@@ -110,6 +110,15 @@ _KEEPALIVE_OPTIONS = (
 )
 
 
+def _session_ended() -> SqliTransportError:
+    # Docstring: The server ended the session (SQ_EXIT: onmode -z, a shutdown, an idle
+    # reap) before its reply was complete. Taken for the end of the reply, a query
+    # returned no rows, and a catalog or locale check took that for its answer. A status
+    # reply already done (SQ_DONE) still ends at it, as before.
+
+    return SqliTransportError("Informix ended the SQLI session (SQ_EXIT)")
+
+
 def _set_keepalives(sock: socket.socket) -> None:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     for name, value in _KEEPALIVE_OPTIONS:
@@ -575,6 +584,8 @@ class InformixSqliClient:
         statement_type = None
         while True:
             code = read_smallint(self._input)
+            if code == SQ_EXIT and not saw_done:
+                raise _session_ended()
             if code in {SQ_EOT, SQ_EXIT}:
                 if require_done and not saw_done:
                     raise SqliProtocolError("status response reached EOT without SQ_DONE")
@@ -849,7 +860,9 @@ class InformixSqliClient:
         variable_layout = None
         while True:
             code = read_smallint(self._input)
-            if code in {SQ_EOT, SQ_EXIT}:
+            if code == SQ_EXIT:
+                raise _session_ended()
+            if code == SQ_EOT:
                 return description, rows, exhausted
             if code == 8:
                 if description is not None:

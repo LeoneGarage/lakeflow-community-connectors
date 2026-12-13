@@ -65,6 +65,64 @@ _CHUNK_CAST_WIDTHS = frozenset(
 )
 
 
+# More chunks than any copy pages: a count past it queued a page deletion for each.
+_MAX_COPY_CHUNKS = 10_000_000
+
+
+def _copy_window_written(window: Any) -> bool:
+    # Docstring: Whether ``window`` is a copy's chunk window as _copy_chunk writes it, or
+    # its bound's (number -1): [number, low key, high key, before LSN, after LSN], and the
+    # keys its changes were judged for once it has any (_read_stream_batch).
+
+    if not isinstance(window, list) or len(window) not in (5, 6):
+        return False
+    number, low, high, before, after = window[:5]
+    try:
+        _strict_lsn(before, "window before")
+        _strict_lsn(after, "window after")
+    except ValueError:
+        return False
+    return (
+        (len(window) == 5 or isinstance(window[5], dict))
+        and isinstance(number, int)
+        and not isinstance(number, bool)
+        and -1 <= number < _MAX_COPY_CHUNKS
+        and all(key is None or isinstance(key, list) for key in (low, high))
+    )
+
+
+def _copy_fields_written(incremental: dict[str, Any]) -> str | None:
+    # Docstring: The first of an exact copy's fields that is not as the connector writes it,
+    # or None. ``exact`` names the staged pages' scope and schema, joined into their paths;
+    # ``chunks`` and the windows' numbers bound the pages a cleanup deletes.
+
+    exact = incremental.get("exact")
+    chunks = incremental.get("chunks")
+    windows = incremental.get("windows")
+    seed = incremental.get("seed")
+    written = {
+        "exact": exact is None
+        or (
+            isinstance(exact, list)
+            and len(exact) == 2
+            and all(isinstance(part, str) for part in exact)
+            and bool(_PIPELINE_SCOPE.fullmatch(exact[0]))
+            and bool(re.fullmatch(r"[0-9a-f]{32}", exact[1]))
+        ),
+        "chunks": chunks is None
+        or (
+            isinstance(chunks, int)
+            and not isinstance(chunks, bool)
+            and 0 <= chunks <= _MAX_COPY_CHUNKS
+        ),
+        "done": isinstance(incremental.get("done", False), bool),
+        "windows": windows is None
+        or (isinstance(windows, list) and all(_copy_window_written(w) for w in windows)),
+        "seed": seed is None or _copy_window_written(seed),
+    }
+    return next((name for name, ok in written.items() if not ok), None)
+
+
 def _chunk_expr_written(key: str, value: str) -> bool:
     # Docstring: Whether ``value`` is the cast the connector writes for key column ``key``
     # (_incremental_datetime_chunk_exprs), its name as sent then or before quoted names.
@@ -636,6 +694,11 @@ def _validated_offset(offset: dict[str, Any]) -> dict[str, Any]:
                 # 501: Informix incremental snapshot chunk_exprs holds {!r} for key column {!r},
                 # not a cast the connector writes
                 raise ValueError(_m(501, value, key))
+        malformed = _copy_fields_written(incremental)
+        if malformed is not None:
+            # 502: Informix incremental snapshot field {!r} is not as the connector writes it;
+            # run a full refresh
+            raise ValueError(_m(502, malformed))
         snapshot_filter = incremental.get("snapshot_filter")
         if snapshot_filter is not None:
             if not isinstance(snapshot_filter, str):

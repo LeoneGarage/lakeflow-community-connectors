@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
 # What a request that may succeed when sent again raises. urllib wraps an OSError raised
 # while it sends the request in URLError, but not one raised while it reads the answer: a
@@ -150,26 +150,39 @@ def _https_host(host: str) -> str:
     # tokens minted with it, in clear text. A path, query or fragment (https://h/x?) became
     # part of every URL built on it, and credentials in it went along too.
 
+    stripped = host.strip()
     try:
-        parts = urllib.parse.urlsplit(host.strip())
+        parts = urllib.parse.urlsplit(stripped)
         valid = (
             parts.scheme.lower() == "https"
             and bool(parts.hostname)
             and parts.username is None
             and parts.password is None
             and parts.path in ("", "/")
-            and not parts.query
-            and not parts.fragment
-            and (parts.port or 443) > 0
+            # An empty query or fragment (https://h?) urlsplit reads as none, and a tab
+            # or newline it drops: each was part of every URL built on the host as given.
+            and not any(char in stripped for char in "?#")
+            and not any(char.isspace() or ord(char) < 0x20 for char in stripped)
+            and parts.port != 0
         )
     except ValueError:
         valid = False
     if not valid:
+        # Not as given: credentials in it (https://user:secret@h) went into the log.
         raise LakebaseStateError(
-            f"Workspace host {host!r} must be an https:// URL with a host name alone: "
-            "it is sent bearer tokens"
+            f"Workspace host {_redacted_host(stripped)!r} must be an https:// URL with a host "
+            "name alone: it is sent bearer tokens"
         )
-    return host.strip().rstrip("/")
+    return stripped.rstrip("/")
+
+
+def _redacted_host(host: str) -> str:
+    # Docstring: ``host`` without anything a credential could be in: scheme and host name.
+    try:
+        parts = urllib.parse.urlsplit(host)
+        return f"{parts.scheme}://{parts.hostname or ''}" if parts.scheme else "<no scheme>"
+    except ValueError:
+        return "<unparsable>"
 
 
 def _host_key(host: str) -> tuple[str, int]:
@@ -480,7 +493,30 @@ def _workspace_credentials(options: dict[str, str]) -> tuple[str, str]:
 
 def _normalized_host(host: str) -> str:
     # Docstring: A host option as a URL, ``https://`` added when it names no scheme.
-    return host if host.lower().startswith("http") else f"https://{host}"
+    # By its scheme: a host name that only starts with "http" (httpbin.example.com) was taken
+    # for a URL, and refused for naming no https:// scheme.
+    return host if "://" in host else f"https://{host}"
+
+
+def _purge_project(api: _WorkspaceApi, project_id: str, deadline_kwargs: dict) -> Any:
+    # Docstring: Ask for a deleted project's purge: the operation, or None where another
+    # process purges it (a conflict, or a transient failure, both waited out). Any other
+    # refusal (403, 401, 400) stands: waited out too, it was hidden behind a timeout up to
+    # 15 minutes later.
+
+    try:
+        return api.request(
+            "DELETE",
+            f"/api/2.0/postgres/projects/{project_id}?purge=true",
+            tolerate_missing=True,
+            **deadline_kwargs,
+        )
+    except WorkspaceHttpError as error:
+        if error.status_code != 409:
+            raise
+        return None
+    except LakebaseStateError:
+        return None
 
 
 def _purged_project(
@@ -578,15 +614,7 @@ def ensure_project(
         # Every flow's process provisions on its own, so others purge the same tombstone at
         # once: one that is gone already (404) or being purged (a conflict) is waited out,
         # and a project another process made since is taken as found.
-        try:
-            purged = api.request(
-                "DELETE",
-                f"/api/2.0/postgres/projects/{project_id}?purge=true",
-                tolerate_missing=True,
-                **deadline_kwargs,
-            )
-        except LakebaseStateError:
-            purged = None
+        purged = _purge_project(api, project_id, deadline_kwargs)
         if purged is not None:
             if deadline is None:
                 api.await_operation(purged)
@@ -871,16 +899,16 @@ class StagingCredentialProvider:
                 # goes first, as there: the bootstrap credential lasts about two days, and
                 # a reader running longer, through a passing control-plane failure, was
                 # left on that expired credential for good while its chain was still good.
-                if self._minter:
-                    try:
-                        self._mint(self._minter)
-                    except Exception:  # pylint: disable=broad-except
-                        self._mint(self._bootstrap_token)
-                else:
-                    self._mint(self._bootstrap_token)
+                self._mint_through_chain(lambda error: True)
             elif now - self._minted_at >= self._refresh_after and now >= self._refresh_retry_at:
                 try:
-                    self._mint(self._minter or self._bootstrap_token)
+                    # The minting token refused (expired over an idle gap, or revoked): the
+                    # starting credential, as refresh() does. Kept failing, the bearer ran
+                    # out, and split descriptors carried it to executors.
+                    self._mint_through_chain(
+                        lambda error: isinstance(error, WorkspaceHttpError)
+                        and error.status_code == 401
+                    )
                 except Exception:  # noqa: BLE001 - keep the still-valid token on refresh failure
                     # Tried again a minute on, not on the next call: every Files API
                     # request calls here, each 4 MiB chunk of a read included, and each
@@ -893,6 +921,20 @@ class StagingCredentialProvider:
                         exc_info=True,
                     )
             return self._token or ""
+
+    def _mint_through_chain(self, falls_back: Callable[[Exception], bool]) -> None:
+        # Docstring: Mint through the minting token, or the starting credential when there is
+        # none or the minting token's failure ``falls_back``.
+
+        if not self._minter:
+            self._mint(self._bootstrap_token)
+            return
+        try:
+            self._mint(self._minter)
+        except Exception as error:  # pylint: disable=broad-except
+            if not falls_back(error):
+                raise
+            self._mint(self._bootstrap_token)
 
     def refresh(self, rejected: str) -> str:
         # Docstring: Replace a token the Files API rejected (HTTP 401); returns the new bearer.

@@ -21,7 +21,7 @@ import argparse
 import json
 import sys
 
-from databricks.labs.community_connector.sources.informix import lakebase_state
+from databricks.labs.community_connector.sources.informix import lakebase_state_store
 from databricks.labs.community_connector.sources.informix.informix import (
     PurePythonInformixBridge,
 )
@@ -43,9 +43,9 @@ def main(argv: list[str] | None = None) -> int:
     with open(args.options, encoding="utf-8") as handle:
         options = {str(key).lower(): str(value) for key, value in json.load(handle).items()}
     identity = PurePythonInformixBridge._connection_identity_from(options)
-    state = lakebase_state.LakebaseState(options, identity)
+    state = lakebase_state_store.LakebaseState(options, identity)
     print(f"own project (kept): {state.project_id}")
-    found = lakebase_state.unused_projects(state, args.retention_days, delete=args.delete)
+    found = lakebase_state_store.unused_projects(state, args.retention_days, delete=args.delete)
     for project in found:
         print(f"{'deleted' if args.delete else 'unused'}: {project}")
     if not found:

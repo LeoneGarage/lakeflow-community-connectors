@@ -299,6 +299,10 @@ class PurePythonInformixBridge(
             # Informix reuses transaction IDs; their records go once they are a good share
             # of the poll's (_compact_finished).
             begins: dict[int, int] = {}
+            # Each transaction's records in ``records`` and what they add to retained_bytes,
+            # every one of them (its BEGIN, a DISCARD and the rest), since its latest BEGIN.
+            tx_records: dict[int, int] = {}
+            tx_bytes: dict[int, int] = {}
             finished: set[tuple[int, int]] = set()
             finished_records = 0
             finished_bytes = 0
@@ -440,6 +444,7 @@ class PurePythonInformixBridge(
                         if isinstance(error.__cause__, UnicodeDecodeError):
                             raise _cdc_text_error(frame, error, start_lsn) from error
                         raise _stale_capture_label_error(frame, error, start_lsn) from error
+                    size = 0
                     if max_poll_bytes and not (
                         # A spilled transaction's changes are not retained.
                         spill is not None
@@ -448,7 +453,8 @@ class PurePythonInformixBridge(
                     ):
                         size = len(frame) + _deep_size(record)
                         retained_bytes += size
-                        if record["op"] in _DATA_OPS:
+                        # A DISCARD goes with the changes when the transaction spills.
+                        if record["op"] in _DATA_OPS or record["op"] == "DISCARD":
                             held = int(record.get("tx_id") or 0)
                             held_bytes[held] = held_bytes.get(held, 0) + size
                     if max_poll_bytes and retained_bytes > max_poll_bytes:
@@ -509,6 +515,9 @@ class PurePythonInformixBridge(
                             )
                     else:
                         records.append(record)
+                        if "tx_id" in record:
+                            tx_records[tx_id] = tx_records.get(tx_id, 0) + 1
+                            tx_bytes[tx_id] = tx_bytes.get(tx_id, 0) + size
                     if record["op"] not in {"METADATA", "TIMEOUT"}:
                         budget_records += 1
                     if record["op"] == "COMMIT":
@@ -525,6 +534,8 @@ class PurePythonInformixBridge(
                         open_transactions.begin(tx_id)
                         held_bytes.pop(tx_id, None)
                         begins[tx_id] = int(record["lsn"])
+                        # A new transaction under a reused ID: only its BEGIN so far.
+                        tx_records[tx_id], tx_bytes[tx_id] = 1, size
                     elif record["op"] in _DATA_OPS and not spilling:
                         open_transactions.append(tx_id, int(record["lsn"]))
                         if spill is not None and open_transactions.held(tx_id) > spill.threshold:
@@ -534,10 +545,11 @@ class PurePythonInformixBridge(
                         if spilling:
                             spill.discard(tx_id, int(record["lsn"]))
                     elif record["op"] in {"COMMIT", "ROLLBACK"}:
-                        held = open_transactions.held(tx_id)
                         open_transactions.finish(tx_id)
-                        freed = held_bytes.pop(tx_id, 0)
+                        held_bytes.pop(tx_id, None)
                         begin = begins.pop(tx_id, None)
+                        held = tx_records.pop(tx_id, 0)
+                        freed = tx_bytes.pop(tx_id, 0)
                         if spilling and record["op"] == "ROLLBACK":
                             spill.drop(tx_id)
                         elif spilling:
@@ -548,7 +560,7 @@ class PurePythonInformixBridge(
                             or (after is not None and int(record["lsn"]) <= after)
                         ):
                             finished.add((tx_id, begin))
-                            finished_records += held + 2
+                            finished_records += held
                             finished_bytes += freed
                     while (
                         spill is not None

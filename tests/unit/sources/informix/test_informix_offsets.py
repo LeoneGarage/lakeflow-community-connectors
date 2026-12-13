@@ -83,6 +83,40 @@ class OffsetsContractTests(LakeflowContractCase):
                 with self.assertRaisesRegex(ValueError, "not a cast the connector writes"):
                     _validated_offset(offset)
 
+    def test_an_exact_copys_staged_page_fields_are_as_the_connector_writes_them(self):
+        # ``exact`` names the staged pages' scope and schema, joined into their paths;
+        # ``chunks`` and the windows bound the pages a cleanup deletes. Taken as given, a
+        # checkpoint's could point the deletes and writes outside the staging location,
+        # or queue a deletion for each of billions of pages.
+        good = {
+            "exact": ["e" * 32, "5" * 32],
+            "chunks": 2,
+            "done": False,
+            "windows": [[-1, [9], None, "90", "95"], [0, None, [4], "96", "99", {"[3]": 1}]],
+            "seed": [-1, [9], None, "90", "95"],
+        }
+        offset = _incremental_reader_offset(90)
+        offset["incremental"].update(good)
+        _validated_offset(offset)
+        for field, value in (
+            ("exact", ["../../elsewhere", "5" * 32]),
+            ("exact", ["e" * 32, "/Volumes/c/s/v"]),
+            ("exact", ["e" * 32]),
+            ("chunks", 10_000_000_000),
+            ("chunks", -1),
+            ("chunks", True),
+            ("done", "no"),
+            ("windows", [[10_000_000_000, None, None, "90", "95"]]),
+            ("windows", [[0, None, None, "x", "95"]]),
+            ("windows", "[]"),
+            ("seed", [-1, "9", None, "90", "95"]),
+        ):
+            with self.subTest(field=field, value=value):
+                offset = _incremental_reader_offset(90)
+                offset["incremental"].update({**good, field: value})
+                with self.assertRaisesRegex(ValueError, f"field {field!r} is not as"):
+                    _validated_offset(offset)
+
     def test_backlog_rank_is_bounded_and_monotonic(self):
         # Ranks must stay bounded (cheap to compare, safe to persist) and never
         # decrease as backlog grows, or the bias would be arbitrary.

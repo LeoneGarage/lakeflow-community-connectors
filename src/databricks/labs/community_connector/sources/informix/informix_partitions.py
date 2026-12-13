@@ -1327,7 +1327,9 @@ class _PartitionMixin:
             key_override=True,
             key_wildcard=wildcard,
             key_wildcard_except=excepted,
-            key_descending=tuple(directions or ()),
+            # () for an all-ascending key, as the catalog gives one: (False, ...) compared
+            # unequal to it, and an incremental copy's seeded order failed for nothing (237).
+            key_descending=tuple(directions) if directions and any(directions) else (),
             key_from_nullable_index=False,
             key_only_from_option=table.key_only_from_option or not table.primary_keys,
         )
@@ -1363,7 +1365,11 @@ class _PartitionMixin:
         return replace(
             table,
             primary_keys=table.nullable_index_key,
-            key_descending=table.nullable_index_descending,
+            key_descending=(
+                tuple(table.nullable_index_descending)
+                if any(table.nullable_index_descending or ())
+                else ()
+            ),
             key_from_nullable_index=True,
         )
 

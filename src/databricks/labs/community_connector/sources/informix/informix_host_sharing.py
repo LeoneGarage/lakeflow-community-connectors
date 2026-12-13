@@ -35,6 +35,7 @@ from databricks.labs.community_connector.sources.informix.informix_keys import (
 )
 from databricks.labs.community_connector.sources.informix.informix_options import (
     _DEFAULT_SNAPSHOT_READER_THREADS,
+    _SHARED_CDC_SUBSCRIBER_TTL_SECONDS,
     _SNAPSHOT_DRAIN_IDLE_EXIT_SECONDS,
     _SNAPSHOT_DRAIN_IDLE_SECONDS,
     _SNAPSHOT_SCAN_OPTION,
@@ -172,12 +173,18 @@ def _host_shard_accept(
     # the socket goes while the lock is still held, so it can't remove a successor's,
     # then the lock, so another process can lead.
 
+    def own_lead() -> bool:
+        # Its listener's lead, not a successor's: a lead given up and taken again by this
+        # process before this thread saw it found the key led still, failed accept on the
+        # closed listener until it gave the new lead up, followers and all.
+        return (endpoints.leading.get(key) or {}).get("listener") is listener
+
     failures = 0
     while True:
         try:
             connection = listener.accept()
         except Exception as error:  # noqa: BLE001 - retried, then the shard is given up
-            if key not in endpoints.leading:
+            if not own_lead():
                 return
             failures += 1
             # 144: Host-shared CDC shard {}-{} could not accept a follower ({})
@@ -193,7 +200,7 @@ def _host_shard_accept(
             # the successor's, until the TTL; its socket and key files outlived the lock.
             with endpoints.lock, _shared_cdc_registry_lock():
                 shard = None
-                if key in endpoints.leading:
+                if own_lead():
                     shard = _SHARED_CDC_SHARDS.pop(key, None)
                     _SHARED_CDC_THREADS.pop(key, None)
                     _host_shard_stop_leading(endpoints, key, locked=True)
@@ -209,7 +216,7 @@ def _host_shard_accept(
             return
         failures = 0
         with endpoints.lock:
-            leading = endpoints.leading.get(key)
+            leading = endpoints.leading.get(key) if own_lead() else None
             if leading is not None:
                 # Shut down with the lead (_host_shard_stop_leading).
                 leading.setdefault("connections", set()).add(connection)
@@ -329,7 +336,9 @@ def _host_shard_request(endpoints: _HostShardEndpoints, key: tuple, request: dic
             return connection.recv()
         except BaseException:
             with endpoints.lock:
-                endpoints.clients.pop(key, None)
+                # Only this one: another thread may have connected again since.
+                if endpoints.clients.get(key) is connection:
+                    endpoints.clients.pop(key, None)
             try:
                 connection.close()
             except OSError:
@@ -337,7 +346,9 @@ def _host_shard_request(endpoints: _HostShardEndpoints, key: tuple, request: dic
             raise
 
 
-def _host_shard_forget_other_scopes(endpoints: _HostShardEndpoints, key: tuple) -> None:
+def _host_shard_forget_other_scopes(
+    endpoints: _HostShardEndpoints, key: tuple, idle_seconds: float = 0.0
+) -> None:
     # Docstring: Drop what this process holds for shards of an earlier update.
     #
     # Spark keeps a Python worker for the next update, whose shards' keys carry another
@@ -346,13 +357,24 @@ def _host_shard_forget_other_scopes(endpoints: _HostShardEndpoints, key: tuple) 
     # thread there that waited for a poll that never came) and their locks were kept for
     # good. Of the shards of the same endpoint (key[0]) alone: another's are its own.
 
+    # Only a scope no poll of this process has used for ``idle_seconds`` (a subscriber's
+    # TTL): two streams of one process on the same database, each with its scope, tore
+    # each other's down at every poll, a connection another thread was using included.
     endpoint, scope = key[0], key[1]
+    now = time.monotonic()
 
     def stale(other) -> bool:
-        return other[0] == endpoint and other[1] != scope
+        return (
+            other[0] == endpoint
+            and other[1] != scope
+            and now - endpoints.scope_seen.get((endpoint, other[1]), 0.0) > idle_seconds
+        )
 
     # Looked over at every poll: a few entries a shard at most, beside a CDC poll.
     with endpoints.lock:
+        endpoints.scope_seen[(endpoint, scope)] = now
+        for seen in [seen for seen in endpoints.scope_seen if stale(seen)]:
+            endpoints.scope_seen.pop(seen, None)
         connections = [
             endpoints.clients.pop(other) for other in list(endpoints.clients) if stale(other)
         ]
@@ -385,7 +407,11 @@ def _host_shard_poll(
     # ``owner`` names the flow polling (see _SharedCdcShard.subscribe).
 
     endpoints = _HOST_SHARD_ENDPOINTS if endpoints is None else endpoints
-    _host_shard_forget_other_scopes(endpoints, key)
+    _host_shard_forget_other_scopes(
+        endpoints,
+        key,
+        float(config.get("subscriber_ttl", _SHARED_CDC_SUBSCRIBER_TTL_SECONDS)),
+    )
     local = (key, reader_factory, config, identity, table, capture, commit, floor, owner)
     # The leader sends only transactions after those this follower holds from earlier
     # polls, so each crosses the socket once. A checkpoint moved back past them, a floor
@@ -729,7 +755,13 @@ def _run_snapshot_drain_worker(pool: _SnapshotDrainPool, key: tuple | None = Non
             pool.condition.notify_all()
 
 
-def _snapshot_drain_pool(key, *, reader_factory, thread_count) -> _SnapshotDrainPool:
+def _snapshot_drain_pool(
+    key, *, reader_factory, thread_count, submit: Callable[[Any], None] | None = None
+) -> _SnapshotDrainPool:
+    # ``submit`` hands the pool its job under the registry lock, which a worker retiring
+    # takes too: between the two, the last idle worker could retire and take the pool out
+    # of the registry, leaving the job on a pool with no worker until its consumer's
+    # watchdog failed it (280).
     with _snapshot_drain_registry_lock():
         pool = _SNAPSHOT_DRAIN_POOLS.get(key)
         if pool is None:
@@ -748,6 +780,8 @@ def _snapshot_drain_pool(key, *, reader_factory, thread_count) -> _SnapshotDrain
             threads.append(thread)
             index += 1
             thread.start()
+        if submit is not None:
+            submit(pool)
         return pool
 
 

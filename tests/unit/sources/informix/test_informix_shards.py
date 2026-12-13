@@ -936,6 +936,66 @@ class SharedCdcShardTests(unittest.TestCase):
         self.assertEqual(shard.read_after(self._schema_map()), 30)
         self.assertIsNone(shard.read_after({"demo:app.gone": late}))
 
+    def test_a_table_started_over_while_a_read_past_was_in_flight_gets_none_of_it(self):
+        # A read past ``after`` leaves out what committed at or below it. A table whose
+        # consumer started it over meanwhile (its floor went back) needs those: offered the
+        # rest of the read and covered by it, it never saw them again.
+        shard = _SharedCdcShard()
+        capture = _capture_descriptor(self.table_a)
+        shard.subscribe(self.id_a, self.table_a, capture, 10, 10)
+        schema_map = {self.id_a: self.table_a}
+        shard.ingest(self._two_table_stream(), schema_map, 1, 106, 0)
+        after = shard.read_after(schema_map)
+        self.assertEqual(after, 105)
+        later = [
+            {"op": "BEGIN", "tx_id": 3, "lsn": 107},
+            {
+                "op": "INSERT",
+                "tx_id": 3,
+                "lsn": 108,
+                "table": self.table_a.identity,
+                "row": {"id": 3, "value": "c"},
+            },
+            {"op": "COMMIT", "tx_id": 3, "lsn": 109},
+            {"op": "TIMEOUT", "lsn": 110},
+        ]
+        # While the read is in flight, the consumer goes back to an older floor.
+        shard.subscribe(self.id_a, self.table_a, capture, 10, 5)
+        shard.ingest(later, schema_map, 1, 110, 0, {self.id_a: capture}, after=after)
+        self.assertEqual(list(shard.buffers.get(self.id_a, ())), [])
+        self.assertIsNone(shard.snapshot(self.id_a, 10))
+        # The next read goes back to its checkpoint, transaction 1 included.
+        self.assertEqual(shard.read_after(schema_map), 10)
+        shard.ingest(
+            self._two_table_stream() + later[:-1] + [{"op": "TIMEOUT", "lsn": 110}],
+            schema_map,
+            1,
+            110,
+            0,
+            {self.id_a: capture},
+            after=10,
+        )
+        self.assertEqual([tx.tx_id for tx in shard.snapshot(self.id_a, 10).committed], [1, 3])
+
+    def test_a_floor_that_goes_lets_the_shard_restart_go_back_up(self):
+        # The restart was only ever lowered by a subscriber: one whose floor was below the
+        # log's minimum (an expired checkpoint) held it there after it was evicted, or
+        # resnapshotted higher, and every read failed, for every table of the shard.
+        shard = self._shard_with_two_tables()
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        self.assertEqual(shard.shared_restart, 106)
+        late = Table.parse(_table(name="late"), "demo")
+        capture = _capture_descriptor(late)
+        shard.subscribe(late.native_identity, late, capture, 50, 40)
+        self.assertEqual(shard.shared_restart, 40)
+        # Resnapshotted above where the shard is, it no longer holds the shard back.
+        shard.subscribe(late.native_identity, late, capture, 300, 300)
+        self.assertEqual(shard.shared_restart, 106)
+        shard.subscribe(late.native_identity, late, capture, 50, 40)
+        self.assertEqual(shard.shared_restart, 40)
+        shard.evict(late.native_identity)
+        self.assertEqual(shard.shared_restart, 106)
+
     def test_the_shard_daemon_reads_past_what_it_offered(self):
         class Stop(BaseException):
             pass

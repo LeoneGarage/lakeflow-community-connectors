@@ -1109,7 +1109,14 @@ class _SchemaMixin:
                     raise InformixError(
                         _m(193, _PRIMARY_KEYS_OPTION, cached.exposed_name, ", ".join(missing))
                     )
-            cached = replace(cached, primary_keys=key)
+            # Keyed by the option alone where the catalog gives no key, as the read's own
+            # override marks it (_apply_primary_key_override): unmarked, a keyless table
+            # with snapshot.scan=keyset(...) failed the delete flow's first check (432).
+            cached = replace(
+                cached,
+                primary_keys=key,
+                key_only_from_option=cached.key_only_from_option or not cached.primary_keys,
+            )
             _ensure_selected_keys(cached)
             _ensure_materializable(cached, self._with_connection_scan(table_options))
             if self._append_only_table(cached, table_options) or not _cdc_capable(cached):

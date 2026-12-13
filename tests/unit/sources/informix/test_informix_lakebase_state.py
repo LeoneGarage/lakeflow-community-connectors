@@ -211,7 +211,12 @@ class _FakeCursor:
         if text.startswith("CREATE ROLE") or text.startswith("ALTER ROLE"):
             self._role_password(text, args)
             return
+        if text.startswith("SELECT has_schema_privilege('public', 'CREATE')"):
+            self._result = [(self._database.public_create,)]
+            return
         if text.startswith("GRANT "):
+            if "ON SCHEMA public" in text:
+                self._database.public_create = True
             # Both the role and the database reach this statement as identifiers,
             # and both come from connection options, so both must be quoted.
             for identifier in text.replace(" TO ", " ON ").split(" ON ")[1:]:
@@ -717,6 +722,9 @@ class _FakeDatabase:
         # Postgres roles, so password provisioning and validation are testable
         # without a live endpoint.
         self.roles: dict[str, dict] = {}
+        # Whether the state role may create in this database's public schema (granted
+        # per database: none by default from PostgreSQL 15 on).
+        self.public_create = True
         self.role_advisory_lock = threading.Lock()
         self.lock = threading.RLock()
         self.offset = 0.0
@@ -1899,6 +1907,9 @@ class LakebaseProjectNamingTests(unittest.TestCase):
 
         self.assertEqual(deleted, 1)
         self.assertEqual({call.args[2] for call in state._open.call_args_list}, {"secret"})
+        # A workspace client for the listing and one for each project: one can take many
+        # minutes, and a token taken up once ran out partway through the sweep.
+        self.assertEqual(state._api_client.call_count, 2)
 
     def test_a_candidate_project_is_read_in_the_database_its_state_is_in(self):
         # Opened in this connection's lakebase.database alone, a project another connection
@@ -2338,7 +2349,7 @@ class LakebasePasswordValidationTests(unittest.TestCase):
             return _FakeConnection(self.database)
 
         state._open = open_connection  # type: ignore[method-assign]
-        state._credential = lambda: "oauth-token"  # type: ignore[method-assign]
+        state._credential = lambda *_: "oauth-token"  # type: ignore[method-assign]
         return state
 
     def test_valid_password_is_accepted_without_touching_oauth(self):
@@ -2350,6 +2361,65 @@ class LakebasePasswordValidationTests(unittest.TestCase):
         # Exactly one attempt, as the configured role. No admin connection, so no
         # control-plane credential was needed for an already-working login.
         self.assertEqual(self.attempts, [(lakebase_state.STATE_ROLE, "pw")])
+
+    def test_a_login_that_cannot_create_in_public_is_granted_it(self):
+        # The role is the project's, CREATE on public the database's: a second
+        # lakebase.database logged in as the role and then failed on every CREATE TABLE
+        # of the state schema, its grants never made.
+        self.database.roles[lakebase_state.STATE_ROLE] = {"password": "pw", "can_login": True}
+        self.database.public_create = False
+        state = self._state(**{"lakebase.password": "pw"})
+
+        state._ensure_password_login(self.facts)
+
+        self.assertTrue(self.database.public_create)
+        self.assertIn(("admin@example.com", "oauth-token"), self.attempts)
+
+    def test_provisioning_publishes_its_facts_only_once_they_are_set_up(self):
+        # Published before the role and schema were set up, another thread's connect()
+        # took them as provisioned, and one that failed on the role being made cleared
+        # them: the provisioning thread then provisioned again under the lock it held.
+        state = self._state(**{"lakebase.password": "pw"})
+        state._facts = None
+        seen = []
+
+        def ensure_login(facts):
+            seen.append(state._facts)
+            self.database.roles[lakebase_state.STATE_ROLE] = {"password": "pw", "can_login": True}
+
+        state._ensure_password_login = ensure_login
+        state._api_client = mock.Mock
+        key = state._provision_key()
+        self.addCleanup(lakebase_state.LakebaseState._provisioned.pop, key, None)
+        with mock.patch.object(lakebase_state, "ensure_project", return_value=self.facts):
+            self.assertEqual(state.provision(), self.facts)
+        self.assertEqual(seen, [None])
+        self.assertIs(state._facts, self.facts)
+
+    def test_a_provisioning_found_stale_drops_its_admin_credential_too(self):
+        # A project made again under the same id: its old endpoint's credential, minted
+        # within 45 minutes, was sent to the new one for the rest of them.
+        state = self._state(**{"lakebase.password": "pw"})
+        state._token, state._token_minted_at = "old-endpoint-token", time.monotonic()
+
+        def refuse(_facts, _user, _password, **_):
+            raise RuntimeError("password authentication failed for user 'informix_state_user'")
+
+        state._open = refuse
+        with self.assertRaises(RuntimeError):
+            state.connect()
+        self.assertIsNone(state._facts)
+        self.assertIsNone(state._token)
+
+    def test_state_gc_keeps_records_made_since_its_cutoff(self):
+        # A table of a pipeline back after a pause longer than the retention publishes its
+        # records before it marks its activity; another table's collection, first, deleted
+        # them with the table's old state.
+        for sql in (
+            lakebase_state._DELETE_STALE_PIPELINE_STATE,
+            lakebase_state._DELETE_UNUSED_TABLE_STATE,
+        ):
+            self.assertIn("target.created_at < to_timestamp(%(cutoff_epoch)s)", sql)
 
     def test_absent_role_is_provisioned_then_revalidated(self):
         state = self._state(**{"lakebase.password": "pw"})
@@ -2725,6 +2795,16 @@ class LakebaseProjectCreationTests(unittest.TestCase):
         ):
             lakebase_state.ensure_project(api, "proj")
 
+    def test_a_purge_the_workspace_refuses_fails_at_once(self):
+        # A 403 on the purge was waited out as a conflict, and failed 15 minutes later as
+        # a project still visible, the refusal hidden.
+        api = mock.MagicMock()
+        tombstone = {"name": "projects/proj", "delete_time": "2026-08-10T06:51:32Z"}
+        api.request.side_effect = [tombstone, lakebase_state.WorkspaceHttpError("denied", 403)]
+        with self.assertRaisesRegex(lakebase_state.WorkspaceHttpError, "denied"):
+            lakebase_state.ensure_project(api, "proj")
+        self.assertEqual(api.request.call_count, 2)
+
     def test_a_tombstone_another_process_purges_is_waited_out_not_a_failure(self):
         # Every flow's process provisions on its own: the purge another process had done
         # (404) or had under way (a conflict) failed this one, and so did the project that
@@ -2834,7 +2914,7 @@ class LakebaseAdminIdentityTests(unittest.TestCase):
             return Connection()
 
         state._open = opener  # type: ignore[method-assign]
-        state._credential = lambda: "token"  # type: ignore[method-assign]
+        state._credential = lambda *_: "token"  # type: ignore[method-assign]
         with mock.patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(AssertionError):
                 state._ensure_password_login(facts)
@@ -2880,6 +2960,45 @@ class LakebaseCredentialCaptureTests(unittest.TestCase):
 
         self.assertEqual(host, "https://captured.example")
         self.assertEqual(token, "captured-token")
+
+    def test_a_workspace_host_is_refused_with_anything_but_a_host_name(self):
+        # An empty query or fragment, a tab or newline, port 0: each was taken, and went
+        # into every URL built on the host. Refused, the message showed credentials in it.
+        for host in (
+            "https://h.example.com?",
+            "https://h.example.com#",
+            "https://h.example.com:0",
+            "https://h.exa\nmple.com",
+        ):
+            with self.subTest(host=host):
+                with self.assertRaises(lakebase_state.LakebaseStateError):
+                    lakebase_state._https_host(host)
+        with self.assertRaises(lakebase_state.LakebaseStateError) as refused:
+            lakebase_state._https_host("https://user:secret@h.example.com/path")
+        self.assertNotIn("secret", str(refused.exception))
+        self.assertEqual(
+            lakebase_state._https_host("https://h.example.com/"), "https://h.example.com"
+        )
+        # A host name that starts with "http" is a host name.
+        self.assertEqual(
+            lakebase_state._normalized_host("httpbin.example.com"), "https://httpbin.example.com"
+        )
+
+    def test_a_provisioning_identity_with_no_user_name_is_refused(self):
+        # A service principal can have no user name: taken as given, the role was None.
+        sdk = types.ModuleType("databricks.sdk")
+        sdk.WorkspaceClient = lambda: types.SimpleNamespace(
+            current_user=types.SimpleNamespace(me=lambda: types.SimpleNamespace(user_name=None))
+        )
+        with (
+            mock.patch.dict(sys.modules, {"databricks.sdk": sdk}),
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(
+                lakebase_state, "_current_user_from_captured_credential", return_value=None
+            ),
+            self.assertRaisesRegex(lakebase_state.LakebaseStateError, "lakebase.admin_user"),
+        ):
+            lakebase_state._default_user({})
 
     def test_a_host_with_an_upper_case_scheme_keeps_it(self):
         # The scheme check was case-sensitive, so "HTTPS://h" became "https://HTTPS://h".
@@ -3478,6 +3597,18 @@ class StagingCredentialProviderTests(unittest.TestCase):
         self.assertEqual(provider.bearer(), "dapi-2")
         self.assertEqual(api.minter_tokens, ["bootstrap-token", "mint-1"])
         self.assertFalse(provider.rejected)
+
+    def test_a_refresh_whose_minting_token_is_refused_mints_through_the_starting_one(self):
+        # The minting token expired over an idle gap: the proactive refresh failed every
+        # minute, the bearer ran out, and split descriptors carried it to executors.
+        api = _StagingTokenApi()
+        now = {"t": 0.0}
+        provider, _ = self._provider(api, clock=lambda: now["t"], lifetime_seconds=1000)
+        self.assertEqual(provider.bearer(), "dapi-1")
+        api.dead_credentials.add("mint-1")
+        now["t"] = 600.0
+        self.assertEqual(provider.bearer(), "dapi-2")
+        self.assertEqual(api.minter_tokens, ["bootstrap-token", "bootstrap-token"])
 
     def test_refresh_failure_keeps_the_current_token(self):
         api = _StagingTokenApi()
