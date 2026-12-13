@@ -1116,7 +1116,9 @@ class _IndexScanMixin:
         def cursor(value):
             return order(dict(zip(keys, _decode_snapshot_stage_value(value))))
 
-        top, at = cursor(copy["max_pk"]), copy["last_pk"] and cursor(copy["last_pk"])
+        # No top for a table empty at its bound: every key is above it.
+        top = copy["max_pk"] and cursor(copy["max_pk"])
+        at = copy["last_pk"] and cursor(copy["last_pk"])
         windows = [
             (
                 window[0],
@@ -1154,7 +1156,7 @@ class _IndexScanMixin:
             # Whether the copy holds the change of ``row``'s key from ``old`` to ``new``.
             nonlocal states
             point = order(row)
-            if point <= top and not copy["done"] and (at is None or point > at):
+            if top is not None and point <= top and not copy["done"] and (at is None or point > at):
                 return True
             for number, low, high, before, after in windows:
                 if (low is None or point > low) and (high is None or point <= high):

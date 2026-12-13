@@ -561,6 +561,9 @@ class _SharedCdcShard:
         # The highest commit of a read that offered a table every transaction it holds:
         # one at or below it, read again, offers the table nothing (see read_after).
         self.examined: dict[str, int] = {}
+        # identity -> the capture a read refused (32: the table changed under it). Refused
+        # while its consumer still brings it: it reads directly, and the shard on without it.
+        self.refused: dict[str, Any] = {}
         self.shared_restart: int | None = None
         # Where the last read left the covered tables to go on from (ingest's
         # ``advanced``): with the floors of the tables not covered yet, the restart.
@@ -613,6 +616,10 @@ class _SharedCdcShard:
         # and must not take a view either, which would cut the other's buffer at its own
         # checkpoint.
         with self.condition:
+            if identity in self.refused:
+                if self.refused[identity] == capture:
+                    return False
+                del self.refused[identity]
             existing = self.subscribers.get(identity)
             expired = (
                 existing is not None
@@ -1396,13 +1403,14 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
                 caught_up = shard.ingest(
                     raw, schema_map, min_lsn, current_lsn, restart, captures, after=after
                 )
-            except Exception:  # noqa: BLE001 - surfaced by degrading to direct reads
+            except Exception as error:  # noqa: BLE001 - surfaced by degrading to direct reads
                 # 155: Shared CDC shard read failed; consumers fall back to direct reads until it
                 # recovers
                 logger.warning(
                     _m(155),
                     exc_info=True,
                 )
+                _refuse_changed_capture(shard, identities, error)
                 shard.mark_unready()
                 # Whatever failed, the next read starts from a fresh look at the catalog.
                 shard.catalog.force_check()
@@ -1417,6 +1425,24 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
                     shard.condition.wait(timeout=_SHARED_CDC_IDLE_POLL_SECONDS)
     finally:
         _close_shared_cdc_reader(reader)
+
+
+def _refuse_changed_capture(shard: _SharedCdcShard, identities, error: Exception) -> None:
+    # Docstring: Leave to its own direct read a table a shard read failed on because it changed
+    # under the capture its consumer still holds (32), and refuse it that capture again.
+    #
+    # Kept, it failed every read of the shard, for every table, until its consumer took the
+    # new capture, which a delete reader waiting on the upsert reader may not do for long.
+    # Its direct read reports the change.
+
+    for identity, _table in identities:
+        # 32: Informix schema changed for {!r} during CDC; run a full refresh before decoding
+        # additional records
+        if str(error) == _m(32, identity):
+            with shard.condition:
+                if identity in shard.subscribers:
+                    shard.refused[identity] = shard.subscribers[identity]["capture"]
+                    shard.evict(identity)  # the condition's lock is reentrant
 
 
 def _shared_cdc_shard(

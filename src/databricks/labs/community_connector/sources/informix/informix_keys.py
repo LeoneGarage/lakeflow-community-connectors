@@ -1056,6 +1056,7 @@ def _select_unique_index_key(
     column_by_number: dict[int, str],
     nullable_by_name: dict[str, bool],
     allow_nullable: bool = False,
+    unusable: frozenset[str] = frozenset(),
 ) -> list[tuple[str, bool]]:
     # Docstring: Choose a UNIQUE index to stand in for an absent primary key.
     #
@@ -1068,7 +1069,9 @@ def _select_unique_index_key(
     # as a real primary key is, and a NULL key value would silently drop or mis-order rows.
     # ``allow_nullable`` relaxes that -- the operator asserts the columns are effectively
     # unique and non-null -- so an index with a nullable column can stand in. An index
-    # referencing a column not present in the projection is skipped either way.
+    # referencing a column not present in the projection is skipped either way, and so is one
+    # with a column in ``unusable``: of a type no row read can carry, which a key can't be
+    # left out for, so the table failed (341) where another index, or none, would do.
     #
     # Among the eligible indexes, choose the one with the fewest columns; break ties by index
     # name in ascending lexical order (deterministic and independent of catalog row order).
@@ -1090,6 +1093,9 @@ def _select_unique_index_key(
                 break
             if not allow_nullable and nullable_by_name.get(name, True):
                 eligible = False  # nullable column -> not a safe primary key unless allowed
+                break
+            if name in unusable:
+                eligible = False
                 break
             columns.append((name, number < 0))  # negative part number == descending column
         if eligible and columns:

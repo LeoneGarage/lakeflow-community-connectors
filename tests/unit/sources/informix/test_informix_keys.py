@@ -641,6 +641,35 @@ class UniqueIndexPrimaryKeyPromotionTests(unittest.TestCase):
         table = bridge._describe_table("app", "orders")
         self.assertEqual(table["primary_keys"], ["code"])
 
+    def test_a_unique_index_on_a_column_no_read_can_carry_stands_in_for_no_key(self):
+        # The fewest-column index held a BYTE column, which a key can't be left out for: the
+        # table failed (341) where its other unique index would do. A table that reads today
+        # keeps its key.
+        class CatalogTransport:
+            def execute(self, sql, parameters=(), max_result_bytes=None):
+                if "syscolumns" in sql:
+                    return [
+                        {"colname": "id", "coltype": 258, "collength": 4, "colno": 1, "tabid": 7},
+                        {"colname": "photo", "coltype": 267, "colno": 2, "tabid": 7}  # BYTE
+                        | {"collength": 6},
+                        {"colname": "code", "coltype": 258, "collength": 4, "colno": 3, "tabid": 7},
+                    ]
+                if "constrtype='P'" in sql:
+                    return []
+                if "idxtype='U'" in sql:
+                    return [
+                        UniqueIndexPrimaryKeyPromotionTests._uidx("u_photo", 2),
+                        UniqueIndexPrimaryKeyPromotionTests._uidx("u_id_code", 1, 3),
+                    ]
+                return []
+
+        bridge = object.__new__(PurePythonInformixBridge)
+        bridge.options = {}
+        bridge.config = {"database": "demo"}
+        bridge.transport = CatalogTransport()
+
+        self.assertEqual(bridge._describe_table("app", "orders")["primary_keys"], ["id", "code"])
+
     def test_describe_stays_key_less_when_promotion_is_disabled(self):
         seen = []
 

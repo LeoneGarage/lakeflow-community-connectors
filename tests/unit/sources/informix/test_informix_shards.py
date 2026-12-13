@@ -996,6 +996,40 @@ class SharedCdcShardTests(unittest.TestCase):
         shard.evict(late.native_identity)
         self.assertEqual(shard.shared_restart, 106)
 
+    def test_a_table_changed_under_its_consumers_capture_leaves_the_shard_to_the_rest(self):
+        # The read refused the capture a consumer still held (32), and so failed for every
+        # table of the shard, every second, while that consumer, a delete reader waiting on
+        # the upsert one, say, went on polling with it.
+        class Stop(BaseException):
+            pass
+
+        class Reader:
+            _bridge = types.SimpleNamespace(minimum_lsn=lambda: 1, current_lsn=lambda: 500)
+
+            def _read_changes_with_reconnect(self, *_args, **_kwargs):
+                raise InformixError(informix_module._m(32, shard_self.id_a))
+
+            def close(self):
+                pass
+
+        shard_self = self
+        shard = self._shard_with_two_tables()
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.reader_factory = Reader
+        with (
+            mock.patch.object(
+                informix_module, "_shard_schema_map", return_value=(self._schema_map(), [])
+            ),
+            mock.patch.object(informix_module.time, "sleep", side_effect=Stop),
+            self.assertRaises(Stop),
+        ):
+            informix_module._run_shared_cdc_shard(shard, None)
+        self.assertEqual(set(shard.subscribers), {self.id_b})
+        capture = _capture_descriptor(self.table_a)
+        # Refused while it brings that capture; taken with the one of its new schema.
+        self.assertIs(shard.subscribe(self.id_a, self.table_a, capture, 0, 0), False)
+        self.assertTrue(shard.subscribe(self.id_a, self.table_a, {"changed": True}, 0, 0))
+
     def test_the_shard_daemon_reads_past_what_it_offered(self):
         class Stop(BaseException):
             pass

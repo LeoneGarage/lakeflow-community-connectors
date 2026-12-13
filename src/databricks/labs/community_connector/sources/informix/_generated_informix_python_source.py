@@ -6119,6 +6119,7 @@ def register_lakeflow_source(spark):
         column_by_number: dict[int, str],
         nullable_by_name: dict[str, bool],
         allow_nullable: bool = False,
+        unusable: frozenset[str] = frozenset(),
     ) -> list[tuple[str, bool]]:
         # Docstring: Choose a UNIQUE index to stand in for an absent primary key.
         #
@@ -6131,7 +6132,9 @@ def register_lakeflow_source(spark):
         # as a real primary key is, and a NULL key value would silently drop or mis-order rows.
         # ``allow_nullable`` relaxes that -- the operator asserts the columns are effectively
         # unique and non-null -- so an index with a nullable column can stand in. An index
-        # referencing a column not present in the projection is skipped either way.
+        # referencing a column not present in the projection is skipped either way, and so is one
+        # with a column in ``unusable``: of a type no row read can carry, which a key can't be
+        # left out for, so the table failed (341) where another index, or none, would do.
         #
         # Among the eligible indexes, choose the one with the fewest columns; break ties by index
         # name in ascending lexical order (deterministic and independent of catalog row order).
@@ -6153,6 +6156,9 @@ def register_lakeflow_source(spark):
                     break
                 if not allow_nullable and nullable_by_name.get(name, True):
                     eligible = False  # nullable column -> not a safe primary key unless allowed
+                    break
+                if name in unusable:
+                    eligible = False
                     break
                 columns.append((name, number < 0))  # negative part number == descending column
             if eligible and columns:
@@ -11035,7 +11041,12 @@ def register_lakeflow_source(spark):
             return literal
         if not isinstance(literal, Decimal):
             return literal
-        if any(name in _INTEGER_RESULT_FUNCTIONS for name in _operand_functions(operand)):
+        # Not in a filter (its context pads, a transform's does not): there Informix keeps the
+        # fallback as given, NVL(LENGTH(s), 1.5) = 1.5 for a NULL s and = 1 for none (probed on
+        # 14.10), where the integer the transform lands as made the change records disagree.
+        if "pad" not in context and any(
+            name in _INTEGER_RESULT_FUNCTIONS for name in _operand_functions(operand)
+        ):
             return int(literal)
         columns = context.get("columns")
         if callable(columns):
@@ -12706,6 +12717,9 @@ def register_lakeflow_source(spark):
             # The highest commit of a read that offered a table every transaction it holds:
             # one at or below it, read again, offers the table nothing (see read_after).
             self.examined: dict[str, int] = {}
+            # identity -> the capture a read refused (32: the table changed under it). Refused
+            # while its consumer still brings it: it reads directly, and the shard on without it.
+            self.refused: dict[str, Any] = {}
             self.shared_restart: int | None = None
             # Where the last read left the covered tables to go on from (ingest's
             # ``advanced``): with the floors of the tables not covered yet, the restart.
@@ -12758,6 +12772,10 @@ def register_lakeflow_source(spark):
             # and must not take a view either, which would cut the other's buffer at its own
             # checkpoint.
             with self.condition:
+                if identity in self.refused:
+                    if self.refused[identity] == capture:
+                        return False
+                    del self.refused[identity]
                 existing = self.subscribers.get(identity)
                 expired = (
                     existing is not None
@@ -13541,13 +13559,14 @@ def register_lakeflow_source(spark):
                     caught_up = shard.ingest(
                         raw, schema_map, min_lsn, current_lsn, restart, captures, after=after
                     )
-                except Exception:  # noqa: BLE001 - surfaced by degrading to direct reads
+                except Exception as error:  # noqa: BLE001 - surfaced by degrading to direct reads
                     # 155: Shared CDC shard read failed; consumers fall back to direct reads until it
                     # recovers
                     logger.warning(
                         _m(155),
                         exc_info=True,
                     )
+                    _refuse_changed_capture(shard, identities, error)
                     shard.mark_unready()
                     # Whatever failed, the next read starts from a fresh look at the catalog.
                     shard.catalog.force_check()
@@ -13562,6 +13581,24 @@ def register_lakeflow_source(spark):
                         shard.condition.wait(timeout=_SHARED_CDC_IDLE_POLL_SECONDS)
         finally:
             _close_shared_cdc_reader(reader)
+
+
+    def _refuse_changed_capture(shard: _SharedCdcShard, identities, error: Exception) -> None:
+        # Docstring: Leave to its own direct read a table a shard read failed on because it changed
+        # under the capture its consumer still holds (32), and refuse it that capture again.
+        #
+        # Kept, it failed every read of the shard, for every table, until its consumer took the
+        # new capture, which a delete reader waiting on the upsert reader may not do for long.
+        # Its direct read reports the change.
+
+        for identity, _table in identities:
+            # 32: Informix schema changed for {!r} during CDC; run a full refresh before decoding
+            # additional records
+            if str(error) == _m(32, identity):
+                with shard.condition:
+                    if identity in shard.subscribers:
+                        shard.refused[identity] = shard.subscribers[identity]["capture"]
+                        shard.evict(identity)  # the condition's lock is reentrant
 
 
     def _shared_cdc_shard(
@@ -18721,14 +18758,23 @@ def register_lakeflow_source(spark):
                     )
                     for index in unique_indexes
                 ]
-                selected = _select_unique_index_key(index_parts, by_number, nullable_by_name)
+                # Only a table whose chosen index holds such a column keys differently: one that
+                # reads today keeps its key.
+                unusable = frozenset(
+                    column["name"]
+                    for column in parsed_columns
+                    if _unsupported_column(Column.parse(column))
+                )
+                selected = _select_unique_index_key(
+                    index_parts, by_number, nullable_by_name, unusable=unusable
+                )
                 primary_keys = [name for name, _ in selected]
                 key_descending = [is_desc for _, is_desc in selected]
                 if not primary_keys:
                     # No all-NOT-NULL unique index qualified. Offer the nullable-relaxed
                     # candidate for the connector to promote when allow.nullable.index is set.
                     nullable_index_key = _select_unique_index_key(
-                        index_parts, by_number, nullable_by_name, allow_nullable=True
+                        index_parts, by_number, nullable_by_name, allow_nullable=True, unusable=unusable
                     )
             try:
                 tabid = int(_field(columns[0], "tabid", 4))
@@ -20566,7 +20612,9 @@ def register_lakeflow_source(spark):
             def cursor(value):
                 return order(dict(zip(keys, _decode_snapshot_stage_value(value))))
 
-            top, at = cursor(copy["max_pk"]), copy["last_pk"] and cursor(copy["last_pk"])
+            # No top for a table empty at its bound: every key is above it.
+            top = copy["max_pk"] and cursor(copy["max_pk"])
+            at = copy["last_pk"] and cursor(copy["last_pk"])
             windows = [
                 (
                     window[0],
@@ -20604,7 +20652,7 @@ def register_lakeflow_source(spark):
                 # Whether the copy holds the change of ``row``'s key from ``old`` to ``new``.
                 nonlocal states
                 point = order(row)
-                if point <= top and not copy["done"] and (at is None or point > at):
+                if top is not None and point <= top and not copy["done"] and (at is None or point > at):
                     return True
                 for number, low, high, before, after in windows:
                     if (low is None or point > low) and (high is None or point <= high):
@@ -22359,7 +22407,9 @@ def register_lakeflow_source(spark):
                 raise InformixError(_m(264, source, _SNAPSHOT_MANIFEST_NAME))
             return parsed
 
-        def _publish_unl_initialization(self, table: Table, scope: str, boundary: int) -> str:
+        def _publish_unl_initialization(
+            self, table: Table, scope: str, boundary: int, *, capture: bool = True
+        ) -> str:
             # Docstring: Publish the durable initialization record at an operator-supplied ``boundary``.
             #
             # A variant of the owner path in :meth:`_shared_table_lsn` that pins ``initial_lsn``
@@ -22370,9 +22420,11 @@ def register_lakeflow_source(spark):
             # re-call with the same X adopts the same winner; a table already initialized at a
             # different LSN loses the election and fails closed (run a full refresh).
 
-            capture = _capture_descriptor(table, _database_encoding(self.options))
-            self._bridge.prepare_initial_capture([table.native_identity])
-            self._bridge.validate_initial_lsn(capture, boundary)
+            if capture:
+                self._bridge.prepare_initial_capture([table.native_identity])
+                self._bridge.validate_initial_lsn(
+                    _capture_descriptor(table, _database_encoding(self.options)), boundary
+                )
             node = _schema_state(table, boundary)
             winner = self._publish_immutable_head(
                 self._immutable_namespace(table, "initialization", scope),
@@ -22484,8 +22536,11 @@ def register_lakeflow_source(spark):
             current = self._bridge.current_lsn()
             # initial_only reads no log after the extract: a boundary the log has recycled past
             # leaves it no gap.
-            if boundary > current or (
-                boundary < minimum and self._snapshot_mode(options) != "initial_only"
+            # A boundary of 0 starts no schema node, whatever the mode.
+            if (
+                boundary > current
+                or boundary < 1
+                or (boundary < minimum and self._snapshot_mode(options) != "initial_only")
             ):
                 # 266: {}={} for '{}' is outside the retained/current log range [{}, {}]: below the
                 # minimum means the logical log recycled past it (gap); above current is invalid.
@@ -22505,7 +22560,11 @@ def register_lakeflow_source(spark):
                     )
                 )
             table = self._refresh_table_schema(table, _schema_fingerprint(table))
-            schema_id = self._publish_unl_initialization(table, pipeline_scope, boundary)
+            # Below the minimum, the CDC checks are skipped too: the server refuses to start a
+            # session there (-83713, probed on 14.10), and initial_only reads no log after it.
+            schema_id = self._publish_unl_initialization(
+                table, pipeline_scope, boundary, capture=boundary >= minimum
+            )
             self._publish_snapshot_boundary(
                 table,
                 schema_id,
@@ -27293,7 +27352,8 @@ def register_lakeflow_source(spark):
             # directly while building this: successive reads reported 1, absent, 1, absent.
 
             _, end_offset = result
-            if _OFFSET_ADVISORY_FIELDS & set(end_offset):
+            # No offset to keep counts in (a read without one, as a snapshot-only read may be).
+            if not isinstance(end_offset, dict) or _OFFSET_ADVISORY_FIELDS & set(end_offset):
                 return result
             return self._reset_retry_counts(result, start_offset)
 
@@ -31768,8 +31828,12 @@ def register_lakeflow_source(spark):
                 pipeline_scope,
                 incremental=incremental,
             )
-            # An empty table needs no chunks; behave as a plain stream from here.
-            if incremental["done"]:
+            # An empty table needs no chunks; behave as a plain stream from here. Not a copy that
+            # follows the stream: its bound's window (-1) covers every key of an empty table, as
+            # it covers those above the bound of another, and the stream reads again what the
+            # boundary's log page holds from before the snapshot. Let go, the log held an update
+            # of a row deleted before the copy began.
+            if incremental["done"] and not incremental.get("exact"):
                 seed.pop("incremental", None)
                 return iter(()), seed
             return self._read_incremental_step(table, _validated_offset(seed), options)

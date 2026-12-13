@@ -183,7 +183,9 @@ class _UnlMixin:
             raise InformixError(_m(264, source, _SNAPSHOT_MANIFEST_NAME))
         return parsed
 
-    def _publish_unl_initialization(self, table: Table, scope: str, boundary: int) -> str:
+    def _publish_unl_initialization(
+        self, table: Table, scope: str, boundary: int, *, capture: bool = True
+    ) -> str:
         # Docstring: Publish the durable initialization record at an operator-supplied ``boundary``.
         #
         # A variant of the owner path in :meth:`_shared_table_lsn` that pins ``initial_lsn``
@@ -194,9 +196,11 @@ class _UnlMixin:
         # re-call with the same X adopts the same winner; a table already initialized at a
         # different LSN loses the election and fails closed (run a full refresh).
 
-        capture = _capture_descriptor(table, _database_encoding(self.options))
-        self._bridge.prepare_initial_capture([table.native_identity])
-        self._bridge.validate_initial_lsn(capture, boundary)
+        if capture:
+            self._bridge.prepare_initial_capture([table.native_identity])
+            self._bridge.validate_initial_lsn(
+                _capture_descriptor(table, _database_encoding(self.options)), boundary
+            )
         node = _schema_state(table, boundary)
         winner = self._publish_immutable_head(
             self._immutable_namespace(table, "initialization", scope),
@@ -308,8 +312,11 @@ class _UnlMixin:
         current = self._bridge.current_lsn()
         # initial_only reads no log after the extract: a boundary the log has recycled past
         # leaves it no gap.
-        if boundary > current or (
-            boundary < minimum and self._snapshot_mode(options) != "initial_only"
+        # A boundary of 0 starts no schema node, whatever the mode.
+        if (
+            boundary > current
+            or boundary < 1
+            or (boundary < minimum and self._snapshot_mode(options) != "initial_only")
         ):
             # 266: {}={} for '{}' is outside the retained/current log range [{}, {}]: below the
             # minimum means the logical log recycled past it (gap); above current is invalid.
@@ -329,7 +336,11 @@ class _UnlMixin:
                 )
             )
         table = self._refresh_table_schema(table, _schema_fingerprint(table))
-        schema_id = self._publish_unl_initialization(table, pipeline_scope, boundary)
+        # Below the minimum, the CDC checks are skipped too: the server refuses to start a
+        # session there (-83713, probed on 14.10), and initial_only reads no log after it.
+        schema_id = self._publish_unl_initialization(
+            table, pipeline_scope, boundary, capture=boundary >= minimum
+        )
         self._publish_snapshot_boundary(
             table,
             schema_id,

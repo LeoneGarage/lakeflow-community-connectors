@@ -254,7 +254,12 @@ def _fallback_value(literal: Any, operand: str | tuple, context: dict) -> Any:
         return literal
     if not isinstance(literal, Decimal):
         return literal
-    if any(name in _INTEGER_RESULT_FUNCTIONS for name in _operand_functions(operand)):
+    # Not in a filter (its context pads, a transform's does not): there Informix keeps the
+    # fallback as given, NVL(LENGTH(s), 1.5) = 1.5 for a NULL s and = 1 for none (probed on
+    # 14.10), where the integer the transform lands as made the change records disagree.
+    if "pad" not in context and any(
+        name in _INTEGER_RESULT_FUNCTIONS for name in _operand_functions(operand)
+    ):
         return int(literal)
     columns = context.get("columns")
     if callable(columns):

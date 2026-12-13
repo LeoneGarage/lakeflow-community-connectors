@@ -15,6 +15,9 @@ import threading
 import time
 from typing import Any, Callable, Iterable, Sequence
 
+from databricks.labs.community_connector.sources.informix.informix_filters import (
+    _unsupported_column,
+)
 from databricks.labs.community_connector.sources.informix.informix_host_sharing import (
     _capture_descriptor,
     _catalog_column,
@@ -67,6 +70,7 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
 )
 from databricks.labs.community_connector.sources.informix.informix_registration import (
     _SLOT_SWEEP_RANK_FLOOR,
+    Column,
     ConnectionCapacityUnavailable,
     Table,
     _open_state_connection,
@@ -1433,14 +1437,23 @@ class _BridgeSessionMixin:
                 )
                 for index in unique_indexes
             ]
-            selected = _select_unique_index_key(index_parts, by_number, nullable_by_name)
+            # Only a table whose chosen index holds such a column keys differently: one that
+            # reads today keeps its key.
+            unusable = frozenset(
+                column["name"]
+                for column in parsed_columns
+                if _unsupported_column(Column.parse(column))
+            )
+            selected = _select_unique_index_key(
+                index_parts, by_number, nullable_by_name, unusable=unusable
+            )
             primary_keys = [name for name, _ in selected]
             key_descending = [is_desc for _, is_desc in selected]
             if not primary_keys:
                 # No all-NOT-NULL unique index qualified. Offer the nullable-relaxed
                 # candidate for the connector to promote when allow.nullable.index is set.
                 nullable_index_key = _select_unique_index_key(
-                    index_parts, by_number, nullable_by_name, allow_nullable=True
+                    index_parts, by_number, nullable_by_name, allow_nullable=True, unusable=unusable
                 )
         try:
             tabid = int(_field(columns[0], "tabid", 4))

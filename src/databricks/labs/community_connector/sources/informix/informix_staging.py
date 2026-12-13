@@ -1250,8 +1250,12 @@ class _StagingMixin:
             pipeline_scope,
             incremental=incremental,
         )
-        # An empty table needs no chunks; behave as a plain stream from here.
-        if incremental["done"]:
+        # An empty table needs no chunks; behave as a plain stream from here. Not a copy that
+        # follows the stream: its bound's window (-1) covers every key of an empty table, as
+        # it covers those above the bound of another, and the stream reads again what the
+        # boundary's log page holds from before the snapshot. Let go, the log held an update
+        # of a row deleted before the copy began.
+        if incremental["done"] and not incremental.get("exact"):
             seed.pop("incremental", None)
             return iter(()), seed
         return self._read_incremental_step(table, _validated_offset(seed), options)

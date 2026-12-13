@@ -1634,9 +1634,19 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
             )
             list(rows)
         options = {"snapshot.source": source, "snapshot.mode": "initial_only"}
-        rows, offset = self.connector(bridge).read_table("app.orders", {}, dict(options))
+        # The server refuses a CDC session below its log's minimum (-83713, probed on
+        # 14.10): checked there, initial_only's exemption failed all the same.
+        with mock.patch.object(
+            bridge, "validate_initial_lsn", side_effect=InformixError("cdc_activatesess -83713")
+        ):
+            rows, offset = self.connector(bridge).read_table("app.orders", {}, dict(options))
         self.assertEqual([row["id"] for row in rows], [1])
         self.assertEqual(offset["commit_lsn"], "55")
+        # A boundary of 0 starts no schema node, in any mode.
+        with self.assertRaisesRegex(InformixError, "retained/current log range"):
+            self.connector(bridge).read_table(
+                "app.orders", {}, {**options, "snapshot.boundary.lsn": "0"}
+            )
         connector = self.connector(FakeBridge())
         table = connector._table("app.orders", {})
         with self.assertRaisesRegex(ValueError, "supports only snapshot.mode=initial"):

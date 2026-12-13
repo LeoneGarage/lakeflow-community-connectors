@@ -1828,6 +1828,28 @@ class IncrementalSnapshotTests(unittest.TestCase):
         final = {row["id"]: row["value"] for row in source.rows}
         return None if state == final else (state, final)
 
+    def test_a_copy_of_a_table_empty_at_its_bound_judges_the_boundary_page_too(self):
+        # The boundary is its log page's start, so the stream reads again what committed on
+        # that page before the snapshot. A copy keeps a window for it (number -1); one of a
+        # table empty at its bound let it go, and the log held the update of a row deleted
+        # before the copy began, a change to a row it never had.
+        source = _CopySource(random_module.Random(5), transactions=0)
+        page = 2048
+        source.rows = []
+        source.log = [
+            {"op": "BEGIN", "tx_id": 1, "lsn": page + 2},
+            {"op": "BEFORE_UPDATE", "tx_id": 1, "lsn": page + 3, "row": {"id": 7, "value": "a"}},
+            {"op": "AFTER_UPDATE", "tx_id": 1, "lsn": page + 4, "row": {"id": 7, "value": "b"}},
+            {"op": "COMMIT", "tx_id": 1, "lsn": page + 5, "timestamp": source.clock},
+            {"op": "BEGIN", "tx_id": 2, "lsn": page + 6},
+            {"op": "DELETE", "tx_id": 2, "lsn": page + 7, "row": {"id": 7, "value": "b"}},
+            {"op": "COMMIT", "tx_id": 2, "lsn": page + 8, "timestamp": source.clock + 1},
+        ]
+        source.lsn, source.tx_id = page + 10, 2
+        options = {"append.only.ingestion": "true", "snapshot.mode": "incremental"}
+        rows = self._copy_log(source, options, "empty-at-bound", random_module.Random(5))
+        self.assertIsNone(self._history_fault(source, rows))
+
     def test_a_keyed_change_log_copied_incrementally_holds_each_change_once(self):
         # On the append path nothing merges what an incremental copy and the stream both hold:
         # a change to a key the copy had not read yet was in its chunk and in the stream, and

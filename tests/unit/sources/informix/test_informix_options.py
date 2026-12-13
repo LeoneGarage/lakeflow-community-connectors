@@ -106,6 +106,36 @@ class OptionsContractTests(LakeflowContractCase):
             list(rows)
         cleanup.assert_called()
 
+    def test_a_retried_read_without_an_offset_is_returned_as_it_is(self):
+        # set(None) failed the retry of a read that returns no offset.
+        connector = self.connector(FakeBridge())
+        result = (iter(()), None)
+        self.assertIs(connector._retried_result(result, {}), result)
+
+    def test_a_row_filter_keeps_a_fractional_fallback_of_an_integer_function_as_sql_does(self):
+        # Informix keeps NVL(LENGTH(s), 1.5) at 1.5 for a NULL s: = 1.5 matches the row, = 1
+        # none (probed on 14.10, YEAR alike). The change records' check took the fallback
+        # as the integer a transform lands it as, and the two disagreed.
+        table = dataclasses.replace(Table.parse(_table(), "demo"), row_filter="placeholder")
+        expectations = {
+            "NVL(LENGTH(value), 1.5) = 1.5": (True, False),
+            "NVL(LENGTH(value), 1.5) = 1": (False, False),
+            "NVL(LENGTH(value), 1.5) > 1": (True, True),
+            "NVL(LENGTH(value), 1.5) < 1.2": (False, False),
+        }
+        for text, (for_null, for_abc) in expectations.items():
+            with self.subTest(text):
+                predicate = informix_module._row_filter_predicate(
+                    dataclasses.replace(table, row_filter=text)
+                )
+                self.assertEqual(
+                    [
+                        informix_module._row_filter_matches(predicate, {"id": 1, "value": value})
+                        for value in (None, "abc")
+                    ],
+                    [for_null, for_abc],
+                )
+
     def test_a_round_past_a_decimals_scale_keeps_its_value_and_its_digits(self):
         # Quantized to more places than it has, a wide value gained trailing zeros past 38
         # digits, which Arrow's Decimal128 refused for the whole batch.

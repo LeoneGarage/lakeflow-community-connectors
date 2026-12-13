@@ -778,7 +778,8 @@ class _PartitionMixin:
         # directly while building this: successive reads reported 1, absent, 1, absent.
 
         _, end_offset = result
-        if _OFFSET_ADVISORY_FIELDS & set(end_offset):
+        # No offset to keep counts in (a read without one, as a snapshot-only read may be).
+        if not isinstance(end_offset, dict) or _OFFSET_ADVISORY_FIELDS & set(end_offset):
             return result
         return self._reset_retry_counts(result, start_offset)
 
