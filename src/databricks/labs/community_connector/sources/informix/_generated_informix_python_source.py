@@ -3248,6 +3248,8 @@ def register_lakeflow_source(spark):
             self._update_id = update_id
             self._lifetime_seconds = max(_STAGING_TOKEN_MIN_LIFETIME_SECONDS, int(lifetime_seconds))
             self._refresh_after = self._lifetime_seconds * _STAGING_TOKEN_REFRESH_FRACTION
+            # How long the current token lasts: the lifetime granted, which can be shorter.
+            self._expires_after = float(self._lifetime_seconds)
             self._clock = clock
             # Asked once, at the first mint: whether this process is the one to revoke the
             # tokens of the pipeline's earlier updates. Every flow process of an update
@@ -3302,7 +3304,15 @@ def register_lakeflow_source(spark):
                             lambda error: isinstance(error, WorkspaceHttpError)
                             and error.status_code == 401
                         )
-                    except Exception:  # noqa: BLE001 - keep the still-valid token on refresh failure
+                    except Exception as error:  # noqa: BLE001 - keep a still-valid token
+                        if now - self._minted_at >= self._expires_after:
+                            # Not one run out: handed out, it rode split descriptors to executors
+                            # that cannot refresh it, and every read of them was refused (401).
+                            # Dropped and rejected, as a failed refresh() leaves it.
+                            self._token, self.rejected = None, True
+                            raise WorkspaceHttpError(
+                                "the snapshot-staging token expired and could not be replaced", 401
+                            ) from error
                         # Tried again a minute on, not on the next call: every Files API
                         # request calls here, each 4 MiB chunk of a read included, and each
                         # failed refresh is a token request retried up to four times.
@@ -3389,6 +3399,7 @@ def register_lakeflow_source(spark):
                 [self._lifetime_seconds] + [value for value in (granted, minter_granted) if value]
             )
             self._refresh_after = lifetime * _STAGING_TOKEN_REFRESH_FRACTION
+            self._expires_after = float(lifetime)
             # Rotation, through the new minting token: revoke this provider's bearer before the
             # previous one, the minting token replaced, and, when this process is the one to,
             # earlier updates' tokens; best-effort inside the helper. The previous bearer goes
@@ -3636,7 +3647,12 @@ def register_lakeflow_source(spark):
             except Exception as error:
                 sqlstate = getattr(error, "sqlstate", None) or getattr(error, "pgcode", None)
                 constraint = getattr(getattr(error, "diag", None), "constraint_name", None)
-                if exists or sqlstate != "23505" or constraint != "pg_authid_rolname_index":
+                # Or "role already exists" (42710): a CREATE under another database's lock,
+                # which is per database, can see the role once it is committed.
+                raced = sqlstate == "42710" or (
+                    sqlstate == "23505" and constraint == "pg_authid_rolname_index"
+                )
+                if exists or not raced:
                     raise
                 # A caller not using this advisory-lock protocol created the global
                 # role after our pg_roles read.
@@ -3649,6 +3665,11 @@ def register_lakeflow_source(spark):
                 admin_connection.rollback()
                 exists = True
         with admin_connection.cursor() as cursor:
+            # The lock again, which the rollback above let go (taken twice, it is still one).
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"lakeflow-informix-login-role:{user}",),
+            )
             # Idempotent, and required for the role to create and own the schema.
             cursor.execute(f"GRANT ALL ON SCHEMA public TO {identifier}")
             cursor.execute(f"GRANT CREATE ON DATABASE {database_identifier} TO {identifier}")
@@ -8297,9 +8318,9 @@ def register_lakeflow_source(spark):
                     key = self._provision_key()
                     if LakebaseState._provisioned.get(key) is facts:
                         LakebaseState._provisioned.pop(key, None)
-                    self._facts = None
-                    # Minted for the endpoint that has gone, it was used for 45 minutes more.
-                    self._token = None
+                    if self._facts is facts:  # not a peer thread's, provisioned since
+                        # Minted for the endpoint that has gone, it was used for 45 minutes more.
+                        self._facts, self._token = None, None
                 raise
 
         def _admin_user(self) -> str:
@@ -10814,6 +10835,13 @@ def register_lakeflow_source(spark):
     }
 
 
+    def _ascii_digits(text: str) -> bool:
+        # Docstring: Whether ``text`` is ASCII digits alone: isdigit() takes any script's, which
+        # went into an SQL literal as they were.
+
+        return text.isascii() and text.isdigit()
+
+
     def _partial_datetime_sql(value: str, qualifier: int) -> str:
         start, end = (qualifier >> 8) & 0xF, qualifier & 0xF
         fields = [code for code in (0, 2, 4, 6, 8, 10) if start <= code <= min(end, 10)]
@@ -10827,8 +10855,11 @@ def register_lakeflow_source(spark):
             if (
                 # pylint: disable-next=too-many-boolean-expressions
                 len(components) != len(base_fields)
-                or any(len(component) != 2 or not component.isdigit() for component in components)
-                or (end > 10 and (not separator or len(fraction) != end - 10 or not fraction.isdigit()))
+                or any(len(component) != 2 or not _ascii_digits(component) for component in components)
+                or (
+                    end > 10
+                    and (not separator or len(fraction) != end - 10 or not _ascii_digits(fraction))
+                )
                 or (end <= 10 and separator)
             ):
                 raise ValueError("TIME string does not match its Informix DATETIME qualifier")
@@ -10843,7 +10874,7 @@ def register_lakeflow_source(spark):
                 raise ValueError("partial Informix DATETIME does not match its qualifier")
             component = part[len(prefix) :]
             width = 4 if name == "YEAR" else int(name[-2]) if name.startswith("FRACTION") else 2
-            if len(component) != width or not component.isdigit():
+            if len(component) != width or not _ascii_digits(component):
                 raise ValueError("invalid partial Informix DATETIME component")
             values.append(component)
 
@@ -11010,7 +11041,8 @@ def register_lakeflow_source(spark):
 
         start, end = (qualifier >> 8) & 0xF, qualifier & 0xF
         field_starts = {0, 2, 4, 6, 8, 10}
-        if start not in field_starts or end < start or end > 15:
+        # An odd end up to 9 names no field: it was cast as if it ended on the one before.
+        if start not in field_starts or end < start or end > 15 or (end < 10 and end % 2):
             return None
         # Canonical text fields present for this qualifier: whole date/time fields
         # from start up to min(end, SECOND), plus an optional trailing FRACTION.
@@ -15825,6 +15857,13 @@ def register_lakeflow_source(spark):
             with self._connect_lock:
                 if self._connected:
                     return
+                lease_lost = self.__dict__.get("_connection_lease_lost")
+                if lease_lost is not None and lease_lost.is_set():
+                    # A retry reconnecting in place inside an operation: with the slot not yet
+                    # given back, its session was outside max.concurrent.connections, and with
+                    # it given back, it claimed another for a result the operation discards.
+                    # 12: Informix connection-capacity lease was lost before the SQLI operation
+                    raise ConnectionCapacityUnavailable(_m(12))
                 # Before acquiring a slot -- a jittering reader holds nothing while it waits.
                 self._apply_startup_jitter()
                 bypass_capacity = bool(self._call_flag("bypass_capacity", False))
@@ -16493,6 +16532,8 @@ def register_lakeflow_source(spark):
             # timed from its return, a slow one overstated the lease left by its round trip.
             # The first from the claim's start (``claimed_at``), else from here.
             renewed = time.monotonic() if claimed_at is None else claimed_at
+            # Where the lease runs out, for the poisoning's wait (_poison_connection_slot_lease).
+            self._slot_lease_deadline = renewed + _CONNECTION_SLOT_LEASE_SECONDS
             wait = _CONNECTION_SLOT_HEARTBEAT_SECONDS
             try:
                 while not stop.wait(wait):
@@ -16523,6 +16564,7 @@ def register_lakeflow_source(spark):
                             report_lease_lost()
                             return
                         renewed = attempt
+                        self._slot_lease_deadline = renewed + _CONNECTION_SLOT_LEASE_SECONDS
                         # The next due from when this one began, as the lease counts: a whole
                         # heartbeat from a slow renewal's return began the next after Postgres
                         # could free the slot.
@@ -16660,9 +16702,16 @@ def register_lakeflow_source(spark):
                 # release, and this covers the residue: a reader whose operation
                 # outlives the lease still gets its transport closed and slot freed
                 # here rather than leaving the lease poisoned indefinitely.
+                # No longer than the lease has left, where the heartbeat recorded it: a renewal
+                # that stalled first gave the lease up after it ran out, and the session went
+                # on for the whole wait while Postgres had freed the slot.
+                wait = _POISON_OPERATION_LOCK_SECONDS
+                deadline = self.__dict__.get("_slot_lease_deadline")
+                if deadline is not None:
+                    wait = max(0.0, min(wait, deadline - time.monotonic()))
                 # Taken with a time limit and handed to the stack below, which a with cannot do.
                 # pylint: disable-next=consider-using-with
-                if operation_lock.acquire(timeout=_POISON_OPERATION_LOCK_SECONDS):
+                if operation_lock.acquire(timeout=wait):
                     context = contextlib.ExitStack()
                     context.callback(operation_lock.release)
                 else:
@@ -16670,7 +16719,7 @@ def register_lakeflow_source(spark):
                     # 25: Informix connection-slot lease loss could not take the operation lock within
                     # {:.0f}s; closing the transport while an operation is still in flight: {}
                     logging.getLogger(__name__).warning(
-                        _m(25, _POISON_OPERATION_LOCK_SECONDS, getattr(self, "_connection_slot", None)),
+                        _m(25, wait, getattr(self, "_connection_slot", None)),
                     )
             with context:
                 with self._connect_lock:
@@ -19258,6 +19307,11 @@ def register_lakeflow_source(spark):
                 raise SqliTransportError("Informix ended the SQLI session as the snapshot began")
             set_socket_timeout = getattr(self.transport, "set_socket_timeout", None)
             previous_socket_timeout = getattr(self.transport, "socket_timeout", None)
+
+            def lease_lost() -> bool:
+                event = self.__dict__.get("_connection_lease_lost")
+                return event is not None and event.is_set()
+
             try:
                 # Inside the try: raised before it, the BEGIN WORK above stayed open and the
                 # client kept whichever timeout was set for every later connection.
@@ -19274,12 +19328,16 @@ def register_lakeflow_source(spark):
                         )
                     )
                 yield execute_command
-                execute_command("COMMIT WORK")
+                # Nor under a lost lease, whose poisoning closes the session and with it the
+                # transaction: sent first, under the snapshot socket timeout, the COMMIT or the
+                # ROLLBACK held the operation lock that poisoning waits for.
+                if not lease_lost():
+                    execute_command("COMMIT WORK")
             except BaseException as primary_error:
                 try:
                     # A client that closed on the failure ended the transaction with its session:
                     # sent there, the rollback only failed, as a note on every such error.
-                    if not _transport_closed(self.transport):
+                    if not _transport_closed(self.transport) and not lease_lost():
                         execute_command("ROLLBACK WORK")
                 except Exception as cleanup_error:
                     add_informix_exception_note(
@@ -25411,7 +25469,17 @@ def register_lakeflow_source(spark):
             # Resolved after the manifest read, so a token that read found rejected (moving
             # ``auto`` to the mount) isn't handed to the executors.
             files_api = self._staging_transport()
-            token = files_api._credential.bearer() if files_api is not None else None
+            token = None
+            if files_api is not None:
+                try:
+                    token = files_api._credential.bearer()
+                except (StagingTokenUnavailable, WorkspaceHttpError):
+                    # Another thread's refresh failed and dropped the token since the transport
+                    # was resolved: under auto the executors read the mount, as that transport
+                    # would send them; under rest the failure stands.
+                    if self._staging_rest_required:
+                        raise
+                    files_api = None
             host = files_api._host if files_api is not None else None
             snapshot_filter = _unl_snapshot_filter(table, table_options)
             descriptors: list[dict] = []
@@ -25943,7 +26011,8 @@ def register_lakeflow_source(spark):
                     server, host, port = parse_redirect_detail(
                         redirect.detail, set(self.redirect_allowlist)
                     )
-                except Exception:
+                except BaseException:
+                    # A KeyboardInterrupt or an async exception too: it kept the socket open.
                     self._poison()
                     raise
 
@@ -26406,7 +26475,7 @@ def register_lakeflow_source(spark):
                         if exhausted:
                             break
                     return self._close_query(description, rows, output_stream)
-                except Exception as error:
+                except BaseException as error:  # an interrupted reply leaves its bytes unread
                     self._poison()
                     _raise_connection_loss(error)
                     raise
@@ -26482,7 +26551,7 @@ def register_lakeflow_source(spark):
                     self._read_query_group(description)
                     released = True
                     pages.finish()
-                except Exception as error:
+                except BaseException as error:  # a consumer's interrupt leaves rows unread
                     if not released:
                         self._poison()
                     if not pages.failed:
@@ -26509,7 +26578,7 @@ def register_lakeflow_source(spark):
                         # Completed, so it stands; the next operation finds the client closed
                         # and connects again.
                         self._poison()
-                except Exception as error:
+                except BaseException as error:  # an interrupted reply leaves its bytes unread
                     self._poison()
                     _raise_connection_loss(error)
                     raise
@@ -26604,13 +26673,17 @@ def register_lakeflow_source(spark):
                 read_smallint(self._input)
                 read_int32(self._input)
                 encoded_length = read_int32(self._input)
+                # VARCHAR and NVARCHAR pack their minimum length into the high byte of a 16-bit
+                # length (_read_tuple reads the low byte): from a minimum of 128 it passed the
+                # tuple bound, and every query of the table failed.
+                length_limit = 0xFFFF if type_code & 0xFF in (13, 16) else tuple_limit
                 if (
                     position < 0
                     or position > tuple_size
                     or encoded_length < 0
                     # Variable-width descriptors carry their declared maximum,
                     # which may exceed the current tuple's encoded size.
-                    or encoded_length > tuple_limit
+                    or encoded_length > length_limit
                 ):
                     raise SqliProtocolError("invalid result column position/length")
                 raw.append(
@@ -26778,7 +26851,7 @@ def register_lakeflow_source(spark):
                         if code == SQ_ERR:
                             raise _sql_error(self._read_error(), " during LODATA")
                         raise SqliProtocolError(f"unexpected SQLI message {code} during LODATA")
-                except Exception as error:
+                except BaseException as error:  # an interrupted reply leaves its bytes unread
                     self._poison()
                     _raise_connection_loss(error)
                     raise
@@ -27525,8 +27598,8 @@ def register_lakeflow_source(spark):
             table = _apply_column_transforms(
                 table,
                 _column_transforms(table_options),
-                self.options.get(_TRANSFORM_HASH_KEY_OPTION)
-                or table_options.get(_TRANSFORM_HASH_KEY_OPTION),
+                # A connection option only, as the spec has it (not in the allowlist).
+                self.options.get(_TRANSFORM_HASH_KEY_OPTION),
                 options=table_options,
             )
             return _apply_column_renames(table, _column_renames(table_options))
@@ -27779,15 +27852,15 @@ def register_lakeflow_source(spark):
                 # finished included.
                 self._reset_spilled_runs(table, ["delete"], int(end["commit_lsn"]))
             elif (
-                incoming is not None
-                and end.get("commit_lsn") is not None
-                and int(end["commit_lsn"]) < int(incoming)
+                end.get("commit_lsn") is not None
+                and (incoming is None or int(end["commit_lsn"]) < int(incoming))
                 and self._replay_stop_lsn(table_options) is None
             ):
                 # Started again below its checkpoint by any other way (auto_snapshot's expired
-                # checkpoint at the floor or the upsert reader's start, another floor's seed): a
-                # spilled run both channels had finished in between had no pages, and each read
-                # of it failed (221) until its record expired.
+                # checkpoint at the floor or the upsert reader's start, another floor's seed), or
+                # seeded with none (a full refresh's start, a floor: a page start, which the
+                # snapshot boundary's reset, past the boundary, misses): a spilled run both
+                # channels had finished there had no pages, and each read of it failed (221).
                 self._reset_spilled_runs(
                     table or self._table(table_name, table_options), ["delete"], int(end["commit_lsn"])
                 )
@@ -29183,9 +29256,7 @@ def register_lakeflow_source(spark):
             transforms = _column_transforms(table_options)
             if not transforms:
                 return rows
-            key = self.options.get(_TRANSFORM_HASH_KEY_OPTION) or table_options.get(
-                _TRANSFORM_HASH_KEY_OPTION
-            )
+            key = self.options.get(_TRANSFORM_HASH_KEY_OPTION)  # a connection option only
             context = {
                 "hash_key": key.encode("utf-8") if key else None,
                 "encoding": self._source_encoding(table_options),
@@ -32217,8 +32288,11 @@ def register_lakeflow_source(spark):
             os.makedirs(namespace, mode=0o700, exist_ok=True)
             target = os.path.join(namespace, page_name)
             if overwrite:
-                # After a REST refusal too: renamed onto the page there, it conflicted (218).
-                self._delete_snapshot_page(target)
+                # After a REST refusal too: renamed onto the page there, it conflicted (218). Not
+                # best-effort: a removal the mount refused left the page, and the chunk failed as
+                # a conflicting page, which nothing retries, where the mount's error is retried.
+                with contextlib.suppress(FileNotFoundError):
+                    PurePythonInformixBridge._remove_connection_slot_tree(target)
             candidate = os.path.join(namespace, f"candidate-{secrets.token_hex(16)}")
             try:
                 os.mkdir(candidate, mode=0o700)

@@ -874,6 +874,13 @@ _DATETIME_FIELD_NAMES = {
 }
 
 
+def _ascii_digits(text: str) -> bool:
+    # Docstring: Whether ``text`` is ASCII digits alone: isdigit() takes any script's, which
+    # went into an SQL literal as they were.
+
+    return text.isascii() and text.isdigit()
+
+
 def _partial_datetime_sql(value: str, qualifier: int) -> str:
     start, end = (qualifier >> 8) & 0xF, qualifier & 0xF
     fields = [code for code in (0, 2, 4, 6, 8, 10) if start <= code <= min(end, 10)]
@@ -887,8 +894,11 @@ def _partial_datetime_sql(value: str, qualifier: int) -> str:
         if (
             # pylint: disable-next=too-many-boolean-expressions
             len(components) != len(base_fields)
-            or any(len(component) != 2 or not component.isdigit() for component in components)
-            or (end > 10 and (not separator or len(fraction) != end - 10 or not fraction.isdigit()))
+            or any(len(component) != 2 or not _ascii_digits(component) for component in components)
+            or (
+                end > 10
+                and (not separator or len(fraction) != end - 10 or not _ascii_digits(fraction))
+            )
             or (end <= 10 and separator)
         ):
             raise ValueError("TIME string does not match its Informix DATETIME qualifier")
@@ -903,7 +913,7 @@ def _partial_datetime_sql(value: str, qualifier: int) -> str:
             raise ValueError("partial Informix DATETIME does not match its qualifier")
         component = part[len(prefix) :]
         width = 4 if name == "YEAR" else int(name[-2]) if name.startswith("FRACTION") else 2
-        if len(component) != width or not component.isdigit():
+        if len(component) != width or not _ascii_digits(component):
             raise ValueError("invalid partial Informix DATETIME component")
         values.append(component)
 
@@ -1070,7 +1080,8 @@ def datetime_order_preserving_cast(column: str, qualifier: int) -> str | None:
 
     start, end = (qualifier >> 8) & 0xF, qualifier & 0xF
     field_starts = {0, 2, 4, 6, 8, 10}
-    if start not in field_starts or end < start or end > 15:
+    # An odd end up to 9 names no field: it was cast as if it ended on the one before.
+    if start not in field_starts or end < start or end > 15 or (end < 10 and end % 2):
         return None
     # Canonical text fields present for this qualifier: whole date/time fields
     # from start up to min(end, SECOND), plus an optional trailing FRACTION.

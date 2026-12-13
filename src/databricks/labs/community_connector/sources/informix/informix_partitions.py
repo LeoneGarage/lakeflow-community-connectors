@@ -376,9 +376,7 @@ class _PartitionMixin:
         transforms = _column_transforms(table_options)
         if not transforms:
             return rows
-        key = self.options.get(_TRANSFORM_HASH_KEY_OPTION) or table_options.get(
-            _TRANSFORM_HASH_KEY_OPTION
-        )
+        key = self.options.get(_TRANSFORM_HASH_KEY_OPTION)  # a connection option only
         context = {
             "hash_key": key.encode("utf-8") if key else None,
             "encoding": self._source_encoding(table_options),

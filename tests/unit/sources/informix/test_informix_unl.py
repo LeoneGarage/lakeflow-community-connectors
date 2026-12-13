@@ -187,6 +187,37 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
                 informix_module._commit_time_value(1_700_000_000),
             )
 
+    def test_a_split_plan_whose_staging_token_is_gone_reads_the_mount_under_auto(self):
+        # The transport was resolved, then another thread's refresh failed and dropped the
+        # token: asking the credential for it raised, and the batch failed instead of
+        # sending its executors to the mount as auto does. Under rest the failure stands.
+        source = self._source("1|a|\n2|b|\n")
+        options = {"snapshot.source": source}
+        gone = informix_module.StagingTokenUnavailable("the staging token was dropped")
+        for required in (False, True):
+            with self.subTest(rest_required=required):
+                connector = self.connector(FakeBridge(), registration_scope=f"gone-{required}")
+                offset = connector.latest_offset("app.orders", options, {})
+                files_api = mock.Mock(_host="https://ws")
+                files_api.get.side_effect = informix_module.WorkspaceHttpError("no manifest", 404)
+                files_api._credential.bearer.side_effect = gone
+                connector._staging_rest_required = required
+                with mock.patch.object(connector, "_staging_transport", return_value=files_api):
+                    if required:
+                        with self.assertRaises(informix_module.StagingTokenUnavailable):
+                            connector.get_partitions("app.orders", options, {}, offset)
+                        continue
+                    partitions = connector.get_partitions("app.orders", options, {}, offset)
+                splits = [p for p in partitions if p.get("kind") == "unl_split"]
+                self.assertTrue(splits)
+                self.assertTrue(all(split.get("token") is None for split in splits))
+                rows = [
+                    row
+                    for partition in partitions
+                    for row in connector.read_partition("app.orders", partition, options)
+                ]
+                self.assertEqual(sorted(row["id"] for row in rows), [1, 2])
+
     def test_unl_partitions_skip_a_field_of_an_unsupported_type(self):
         # The extract holds the TEXT column's field; the descriptor names the columns
         # ingested so the executor drops it, as under exclude_columns.

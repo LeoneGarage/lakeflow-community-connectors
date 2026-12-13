@@ -822,6 +822,11 @@ class _BridgeReadMixin:
             raise SqliTransportError("Informix ended the SQLI session as the snapshot began")
         set_socket_timeout = getattr(self.transport, "set_socket_timeout", None)
         previous_socket_timeout = getattr(self.transport, "socket_timeout", None)
+
+        def lease_lost() -> bool:
+            event = self.__dict__.get("_connection_lease_lost")
+            return event is not None and event.is_set()
+
         try:
             # Inside the try: raised before it, the BEGIN WORK above stayed open and the
             # client kept whichever timeout was set for every later connection.
@@ -838,12 +843,16 @@ class _BridgeReadMixin:
                     )
                 )
             yield execute_command
-            execute_command("COMMIT WORK")
+            # Nor under a lost lease, whose poisoning closes the session and with it the
+            # transaction: sent first, under the snapshot socket timeout, the COMMIT or the
+            # ROLLBACK held the operation lock that poisoning waits for.
+            if not lease_lost():
+                execute_command("COMMIT WORK")
         except BaseException as primary_error:
             try:
                 # A client that closed on the failure ended the transaction with its session:
                 # sent there, the rollback only failed, as a note on every such error.
-                if not _transport_closed(self.transport):
+                if not _transport_closed(self.transport) and not lease_lost():
                     execute_command("ROLLBACK WORK")
             except Exception as cleanup_error:
                 add_informix_exception_note(

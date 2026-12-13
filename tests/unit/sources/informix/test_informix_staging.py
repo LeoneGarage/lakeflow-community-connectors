@@ -595,6 +595,30 @@ class StagingContractTests(LakeflowContractCase):
         record = connector._read_snapshot_stage_page_record(table, scope, "schema-copy", 100, 0)
         self.assertEqual(record["row_count"], 2)
 
+    def test_a_copy_chunk_page_that_cannot_be_removed_fails_as_the_volume_did(self):
+        # The page a copy chunk replaces was removed best-effort: a removal the mount refused
+        # left the old page, the rename met it, and the chunk failed as a conflicting page
+        # (218), which nothing retries, where the mount's error is retried.
+        connector = self.connector()
+        table = connector._table("app.orders", {})
+        scope = connector._pipeline_scope()
+        old, new = [{"id": 1, "value": "a"}], [{"id": 1, "value": "a"}, {"id": 2, "value": "b"}]
+        connector._publish_snapshot_stage_page(table, scope, "schema-gone", 100, 0, old, None)
+        refused = OSError(errno.EIO, "Input/output error")
+        with (
+            mock.patch.object(connector, "_staging_transport", return_value=None),
+            mock.patch.object(
+                informix_module.PurePythonInformixBridge,
+                "_remove_connection_slot_tree",
+                side_effect=refused,
+            ),
+            self.assertRaises(OSError) as raised,
+        ):
+            connector._publish_snapshot_stage_page(
+                table, scope, "schema-gone", 100, 0, new, None, overwrite=True
+            )
+        self.assertIs(raised.exception, refused)
+
     def test_the_sweep_keeps_the_pointer_of_a_scan_still_recording(self):
         # A scan's pointer is written once, as it begins: past the retention, the sweep took
         # it by its age while the scan's progress went on being recorded, and the scan's next

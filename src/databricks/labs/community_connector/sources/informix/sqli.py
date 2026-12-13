@@ -325,7 +325,8 @@ class InformixSqliClient:
                 server, host, port = parse_redirect_detail(
                     redirect.detail, set(self.redirect_allowlist)
                 )
-            except Exception:
+            except BaseException:
+                # A KeyboardInterrupt or an async exception too: it kept the socket open.
                 self._poison()
                 raise
 
@@ -788,7 +789,7 @@ class InformixSqliClient:
                     if exhausted:
                         break
                 return self._close_query(description, rows, output_stream)
-            except Exception as error:
+            except BaseException as error:  # an interrupted reply leaves its bytes unread
                 self._poison()
                 _raise_connection_loss(error)
                 raise
@@ -864,7 +865,7 @@ class InformixSqliClient:
                 self._read_query_group(description)
                 released = True
                 pages.finish()
-            except Exception as error:
+            except BaseException as error:  # a consumer's interrupt leaves rows unread
                 if not released:
                     self._poison()
                 if not pages.failed:
@@ -891,7 +892,7 @@ class InformixSqliClient:
                     # Completed, so it stands; the next operation finds the client closed
                     # and connects again.
                     self._poison()
-            except Exception as error:
+            except BaseException as error:  # an interrupted reply leaves its bytes unread
                 self._poison()
                 _raise_connection_loss(error)
                 raise
@@ -986,13 +987,17 @@ class InformixSqliClient:
             read_smallint(self._input)
             read_int32(self._input)
             encoded_length = read_int32(self._input)
+            # VARCHAR and NVARCHAR pack their minimum length into the high byte of a 16-bit
+            # length (_read_tuple reads the low byte): from a minimum of 128 it passed the
+            # tuple bound, and every query of the table failed.
+            length_limit = 0xFFFF if type_code & 0xFF in (13, 16) else tuple_limit
             if (
                 position < 0
                 or position > tuple_size
                 or encoded_length < 0
                 # Variable-width descriptors carry their declared maximum,
                 # which may exceed the current tuple's encoded size.
-                or encoded_length > tuple_limit
+                or encoded_length > length_limit
             ):
                 raise SqliProtocolError("invalid result column position/length")
             raw.append(
@@ -1160,7 +1165,7 @@ class InformixSqliClient:
                     if code == SQ_ERR:
                         raise _sql_error(self._read_error(), " during LODATA")
                     raise SqliProtocolError(f"unexpected SQLI message {code} during LODATA")
-            except Exception as error:
+            except BaseException as error:  # an interrupted reply leaves its bytes unread
                 self._poison()
                 _raise_connection_loss(error)
                 raise

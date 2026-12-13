@@ -420,6 +420,47 @@ class DeletesContractTests(LakeflowContractCase):
         self.assertEqual(list(delete_rows), [])
         self.assertEqual(delete_checkpoint["commit_lsn"], "125")
 
+    def test_a_full_refresh_delete_seed_reads_a_finished_spilled_run_again(self):
+        # A full refresh's delete reader seeds at the update's start, a page start, and reads
+        # from there in its next batch. A spilled transaction an earlier update had finished,
+        # committed on that page, came back marked done: its pages were not written again, and
+        # reading them failed (221) on every retry. The snapshot boundary's reset, past the
+        # boundary, does not reach it.
+        bridge = FakeBridge()
+        reader = self._floor_updates(bridge)
+        table = Table.parse(_table(), "demo")
+        bridge.now = 135
+        changes = [
+            {"op": "DELETE", "tx_id": 7, "lsn": 102 + i, "table": table.identity, "row": {"id": i}}
+            for i in range(3)
+        ]
+        with mock.patch.object(bridge, "prepare_initial_capture", return_value=128):
+            prior = reader(1)
+            part, run, key = self._spilled_run(prior, table, changes, commit=133)
+            informix_module.merge_spill_run(
+                prior._lakebase_connection(),
+                prior._lakebase_state_namespace(),
+                key,
+                {
+                    "done": {"upsert": True, "delete": True},
+                    "required": ["upsert", "delete"],
+                    "commit_lsn": "133",
+                },
+            )
+            shutil.rmtree(run, ignore_errors=True)
+            deletes = reader(2, "full_refresh")
+            _rows, seeded = deletes.read_table_deletes("app.orders", {}, {})
+            self.assertEqual(int(seeded["commit_lsn"]), 128)
+            self._spilled_run(deletes, table, changes, commit=133)
+            bridge.changes = [
+                {"op": "BEGIN", "tx_id": 7, "lsn": 101},
+                dict(part),
+                {"op": "COMMIT", "tx_id": 7, "lsn": 133},
+            ]
+            rows, _end = deletes.read_table_deletes("app.orders", seeded, {})
+
+            self.assertEqual(sorted(row["id"] for row in rows), [0, 1, 2])
+
     def test_a_resnapshot_seed_reads_the_floor_past_this_updates_boundary(self):
         # The boundary this update's full refresh started at was kept for the reader, and a
         # delete reader that resnapshotted in the same process took it back from there: below

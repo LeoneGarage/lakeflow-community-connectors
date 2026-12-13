@@ -1590,6 +1590,23 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
         bridge.transport = mock.Mock()
         return bridge
 
+    def test_a_reconnect_after_the_lease_was_lost_opens_no_session(self):
+        # A retry inside an operation (a CDC validation's, the clock read's) reconnects in
+        # place. With the lease lost and its slot not yet given back, it opened a session
+        # outside max.concurrent.connections; with the slot given back, it claimed another.
+        bridge = self._bridge()
+        bridge._connected = False
+        bridge._lakebase_slot = object()
+        bridge._connection_lease_lost.set()
+        with (
+            mock.patch.object(bridge, "_connect_transport") as connect,
+            mock.patch.object(bridge, "_acquire_connection_slot") as claim,
+            self.assertRaises(informix_module.ConnectionCapacityUnavailable),
+        ):
+            bridge._ensure_connected()
+        connect.assert_not_called()
+        claim.assert_not_called()
+
     def test_every_callback_the_heartbeat_is_handed_actually_exists(self):
         # The regression, stated directly: the acquisition path passes bound
         # methods to the heartbeat thread, and a missing one is invisible until a
@@ -1675,6 +1692,46 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
             informix_module._POISON_OPERATION_LOCK_SECONDS,
         )
         self.assertEqual(released, [True])
+
+    def test_poisoning_waits_for_the_operation_no_longer_than_the_lease_has_left(self):
+        # The wait for the operation in flight was a fixed 30 s from when the lease was
+        # given up: a renewal that stalled first gave it up after the lease had run out,
+        # and the session went on another 30 s while Postgres had freed its slot.
+        heartbeat = informix_module._CONNECTION_SLOT_HEARTBEAT_SECONDS
+        lease = informix_module._CONNECTION_SLOT_LEASE_SECONDS
+        for left, expected in ((-30.0, 0.0), (12.0, 12.0), (lease, None)):
+            with self.subTest(left=left):
+                bridge = self._bridge()
+                bridge._release_connection_slot = lambda **_: None
+                bridge._operation_lock = mock.Mock()
+                bridge._operation_lock.acquire.return_value = False
+                now = 1000.0
+                bridge._slot_lease_deadline = now + left
+                with mock.patch.object(informix_module.time, "monotonic", lambda: now):
+                    bridge._poison_connection_slot_lease()
+                waited = bridge._operation_lock.acquire.call_args.kwargs["timeout"]
+                poison = informix_module._POISON_OPERATION_LOCK_SECONDS
+                self.assertEqual(waited, poison if expected is None else expected)
+        # The heartbeat records the deadline: a lease from the claim, then from each renewal.
+        bridge = self._bridge()
+        stop, clock = threading.Event(), [0.0]
+        state = mock.Mock()
+        state.connect.return_value = mock.Mock(closed=False)
+        bridge._lakebase = lambda: state
+        deadlines = []
+
+        def wait(seconds):
+            clock[0] += seconds
+            deadlines.append(bridge._slot_lease_deadline)
+            return len(deadlines) >= 2
+
+        stop.wait = wait
+        with (
+            mock.patch.object(informix_module.time, "monotonic", lambda: clock[0]),
+            mock.patch.object(informix_module, "heartbeat_slot", return_value=True),
+        ):
+            bridge._heartbeat_connection_slot(object(), stop, None, claimed_at=0.0)
+        self.assertEqual(deadlines, [lease, heartbeat + lease])
 
     def test_an_operation_that_outlives_the_shutdown_still_finds_its_lease_lost(self):
         # The shutdown waits a bounded time for the operation in flight, then closes the

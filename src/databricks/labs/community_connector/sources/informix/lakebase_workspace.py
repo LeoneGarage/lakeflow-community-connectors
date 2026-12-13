@@ -780,6 +780,8 @@ class StagingCredentialProvider:
         self._update_id = update_id
         self._lifetime_seconds = max(_STAGING_TOKEN_MIN_LIFETIME_SECONDS, int(lifetime_seconds))
         self._refresh_after = self._lifetime_seconds * _STAGING_TOKEN_REFRESH_FRACTION
+        # How long the current token lasts: the lifetime granted, which can be shorter.
+        self._expires_after = float(self._lifetime_seconds)
         self._clock = clock
         # Asked once, at the first mint: whether this process is the one to revoke the
         # tokens of the pipeline's earlier updates. Every flow process of an update
@@ -834,7 +836,15 @@ class StagingCredentialProvider:
                         lambda error: isinstance(error, WorkspaceHttpError)
                         and error.status_code == 401
                     )
-                except Exception:  # noqa: BLE001 - keep the still-valid token on refresh failure
+                except Exception as error:  # noqa: BLE001 - keep a still-valid token
+                    if now - self._minted_at >= self._expires_after:
+                        # Not one run out: handed out, it rode split descriptors to executors
+                        # that cannot refresh it, and every read of them was refused (401).
+                        # Dropped and rejected, as a failed refresh() leaves it.
+                        self._token, self.rejected = None, True
+                        raise WorkspaceHttpError(
+                            "the snapshot-staging token expired and could not be replaced", 401
+                        ) from error
                     # Tried again a minute on, not on the next call: every Files API
                     # request calls here, each 4 MiB chunk of a read included, and each
                     # failed refresh is a token request retried up to four times.
@@ -921,6 +931,7 @@ class StagingCredentialProvider:
             [self._lifetime_seconds] + [value for value in (granted, minter_granted) if value]
         )
         self._refresh_after = lifetime * _STAGING_TOKEN_REFRESH_FRACTION
+        self._expires_after = float(lifetime)
         # Rotation, through the new minting token: revoke this provider's bearer before the
         # previous one, the minting token replaced, and, when this process is the one to,
         # earlier updates' tokens; best-effort inside the helper. The previous bearer goes
@@ -1168,7 +1179,12 @@ def ensure_login_role(admin_connection: Any, database: str, user: str, password:
         except Exception as error:
             sqlstate = getattr(error, "sqlstate", None) or getattr(error, "pgcode", None)
             constraint = getattr(getattr(error, "diag", None), "constraint_name", None)
-            if exists or sqlstate != "23505" or constraint != "pg_authid_rolname_index":
+            # Or "role already exists" (42710): a CREATE under another database's lock,
+            # which is per database, can see the role once it is committed.
+            raced = sqlstate == "42710" or (
+                sqlstate == "23505" and constraint == "pg_authid_rolname_index"
+            )
+            if exists or not raced:
                 raise
             # A caller not using this advisory-lock protocol created the global
             # role after our pg_roles read.
@@ -1181,6 +1197,11 @@ def ensure_login_role(admin_connection: Any, database: str, user: str, password:
             admin_connection.rollback()
             exists = True
     with admin_connection.cursor() as cursor:
+        # The lock again, which the rollback above let go (taken twice, it is still one).
+        cursor.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            (f"lakeflow-informix-login-role:{user}",),
+        )
         # Idempotent, and required for the role to create and own the schema.
         cursor.execute(f"GRANT ALL ON SCHEMA public TO {identifier}")
         cursor.execute(f"GRANT CREATE ON DATABASE {database_identifier} TO {identifier}")

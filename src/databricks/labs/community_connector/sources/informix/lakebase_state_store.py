@@ -351,9 +351,9 @@ class LakebaseState:
                 key = self._provision_key()
                 if LakebaseState._provisioned.get(key) is facts:
                     LakebaseState._provisioned.pop(key, None)
-                self._facts = None
-                # Minted for the endpoint that has gone, it was used for 45 minutes more.
-                self._token = None
+                if self._facts is facts:  # not a peer thread's, provisioned since
+                    # Minted for the endpoint that has gone, it was used for 45 minutes more.
+                    self._facts, self._token = None, None
             raise
 
     def _admin_user(self) -> str:

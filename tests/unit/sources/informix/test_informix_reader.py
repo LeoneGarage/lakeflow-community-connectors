@@ -749,6 +749,26 @@ class ReaderContractTests(LakeflowContractCase):
             with self.subTest(connection=options), self.assertRaisesRegex(Exception, message):
                 self.connector(FakeBridge(), **options)
 
+    def test_the_server_names_case_is_part_of_where_a_connections_state_lives(self):
+        # The state namespace and the staging root take the server name as given, while the
+        # Lakebase project and the slot pool fold its case. Folding it here too would move
+        # every record and staged page of a server named in upper case, its tables then
+        # starting over: pinned, so a change of the derivation is made on purpose.
+        table = Table.parse(_table(), "demo")
+        found = {}
+        for server in ("OL_INFORMIX", "ol_informix"):
+            connector = self.connector(FakeBridge(), server=server)
+            found[server] = (
+                connector._lakebase_state_namespace(),
+                connector._table_state_keys(table)[0],
+            )
+        self.assertEqual(
+            found["OL_INFORMIX"], ("b21e232344a1caa55c3d51cb", "b21e232344a1caa55c3d51cb")
+        )
+        self.assertEqual(
+            found["ol_informix"], ("8ba64a274d4df7b3d669bd93", "8ba64a274d4df7b3d669bd93")
+        )
+
     def test_a_table_named_on_the_connection_is_refused(self):
         # qualified_source_table on the connection reached the reads, which read that table,
         # while the metadata read the pipeline's source_table.

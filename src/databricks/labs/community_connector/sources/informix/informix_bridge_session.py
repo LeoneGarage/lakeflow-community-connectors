@@ -130,6 +130,13 @@ class _BridgeSessionMixin:
         with self._connect_lock:
             if self._connected:
                 return
+            lease_lost = self.__dict__.get("_connection_lease_lost")
+            if lease_lost is not None and lease_lost.is_set():
+                # A retry reconnecting in place inside an operation: with the slot not yet
+                # given back, its session was outside max.concurrent.connections, and with
+                # it given back, it claimed another for a result the operation discards.
+                # 12: Informix connection-capacity lease was lost before the SQLI operation
+                raise ConnectionCapacityUnavailable(_m(12))
             # Before acquiring a slot -- a jittering reader holds nothing while it waits.
             self._apply_startup_jitter()
             bypass_capacity = bool(self._call_flag("bypass_capacity", False))
@@ -798,6 +805,8 @@ class _BridgeSessionMixin:
         # timed from its return, a slow one overstated the lease left by its round trip.
         # The first from the claim's start (``claimed_at``), else from here.
         renewed = time.monotonic() if claimed_at is None else claimed_at
+        # Where the lease runs out, for the poisoning's wait (_poison_connection_slot_lease).
+        self._slot_lease_deadline = renewed + _CONNECTION_SLOT_LEASE_SECONDS
         wait = _CONNECTION_SLOT_HEARTBEAT_SECONDS
         try:
             while not stop.wait(wait):
@@ -828,6 +837,7 @@ class _BridgeSessionMixin:
                         report_lease_lost()
                         return
                     renewed = attempt
+                    self._slot_lease_deadline = renewed + _CONNECTION_SLOT_LEASE_SECONDS
                     # The next due from when this one began, as the lease counts: a whole
                     # heartbeat from a slow renewal's return began the next after Postgres
                     # could free the slot.
@@ -965,9 +975,16 @@ class _BridgeSessionMixin:
             # release, and this covers the residue: a reader whose operation
             # outlives the lease still gets its transport closed and slot freed
             # here rather than leaving the lease poisoned indefinitely.
+            # No longer than the lease has left, where the heartbeat recorded it: a renewal
+            # that stalled first gave the lease up after it ran out, and the session went
+            # on for the whole wait while Postgres had freed the slot.
+            wait = _POISON_OPERATION_LOCK_SECONDS
+            deadline = self.__dict__.get("_slot_lease_deadline")
+            if deadline is not None:
+                wait = max(0.0, min(wait, deadline - time.monotonic()))
             # Taken with a time limit and handed to the stack below, which a with cannot do.
             # pylint: disable-next=consider-using-with
-            if operation_lock.acquire(timeout=_POISON_OPERATION_LOCK_SECONDS):
+            if operation_lock.acquire(timeout=wait):
                 context = contextlib.ExitStack()
                 context.callback(operation_lock.release)
             else:
@@ -975,7 +992,7 @@ class _BridgeSessionMixin:
                 # 25: Informix connection-slot lease loss could not take the operation lock within
                 # {:.0f}s; closing the transport while an operation is still in flight: {}
                 logging.getLogger(__name__).warning(
-                    _m(25, _POISON_OPERATION_LOCK_SECONDS, getattr(self, "_connection_slot", None)),
+                    _m(25, wait, getattr(self, "_connection_slot", None)),
                 )
         with context:
             with self._connect_lock:

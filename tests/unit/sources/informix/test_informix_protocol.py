@@ -1108,6 +1108,38 @@ class SqliPacketTests(unittest.TestCase):
 
         self.assertEqual(client._input.tell(), len(transcript))
 
+    def test_an_operation_interrupted_by_a_base_exception_poisons_the_client(self):
+        # Only an Exception poisoned it: a KeyboardInterrupt or an async exception mid-reply
+        # left the client open with the reply's unread bytes, and the next statement read
+        # them, or a failed connect kept its socket open.
+        class Interrupting(io.BytesIO):
+            def read(self, *args):
+                raise KeyboardInterrupt
+
+        calls = {
+            "execute": lambda client: client.execute("SELECT value FROM t"),
+            "execute_command": lambda client: client.execute_command("COMMIT WORK"),
+            "read_lodata": lambda client: client.read_lodata(1, 10),
+            "connect": lambda client: client.connect(),
+        }
+        for name, call in calls.items():
+            with self.subTest(operation=name):
+                client = InformixSqliClient(
+                    "host", 9088, "db", "user", "password", server_name="informix"
+                )
+                with (
+                    patch.object(
+                        client, "_require_open", return_value=(Interrupting(), io.BytesIO())
+                    ),
+                    patch.object(client, "_read_query_group", side_effect=KeyboardInterrupt),
+                    patch.object(client, "_read_status_group", side_effect=KeyboardInterrupt),
+                    patch.object(client, "_connect_once", side_effect=KeyboardInterrupt),
+                    patch.object(client, "_poison") as poison,
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    call(client)
+                poison.assert_called_once()
+
     def test_a_connection_lost_mid_operation_is_a_transport_error(self):
         # A reset, a close without TLS close_notify, or a read timeout raises an OSError
         # from the socket, not the truncated-stream error a clean end gives: the readers'
@@ -2498,6 +2530,44 @@ class SqliPacketTests(unittest.TestCase):
         self.assertEqual(client.execute("SELECT ?", ("x'y",)), [{"a": 42, "b": "abc"}])
         self.assertIn(b"SELECT 'x''y'", client._output.getvalue())
 
+    def test_a_varchar_with_a_minimum_length_of_128_or_more_is_described(self):
+        # VARCHAR(m, r) and NVARCHAR(m, r) carry their minimum length r in the high byte of
+        # the column's length: from r = 128 it passed the 32767 bound, and every query of
+        # the table failed as an invalid description. The width is the low byte.
+        def descriptor(position, type_code, length):
+            return (
+                struct.pack(">iih", 0, position, type_code)
+                + struct.pack(">i", 0)
+                + encode_char("")
+                + encode_char("")
+                + struct.pack(">hhiii", 0, 0, type_code, length, 0)[:-4]
+            )
+
+        names = b"a\0b\0"
+        for type_code in (13, 16):
+            with self.subTest(type_code=type_code):
+                describe = (
+                    struct.pack(">h", 8)
+                    + struct.pack(">hhihhi", 1, 7, 1, 205, 2, len(names))
+                    + descriptor(0, 2, 4)
+                    + descriptor(4, type_code, (128 << 8) | 200)
+                    + names
+                )
+                payload = struct.pack(">i", 42) + b"\x03abc"
+                transcript = (
+                    describe
+                    + struct.pack(">hh", 12, 12)
+                    + struct.pack(">hhi", 14, 0, len(payload))
+                    + payload
+                    + struct.pack(">hhhh", 13, 100, 0, 0)
+                    + encode_char("")
+                    + struct.pack(">hhh", 12, 12, 12)
+                )
+                client = InformixSqliClient("host", 9088, "db", "user", "password")
+                client.state = ConnectionState.DATABASE_OPEN
+                client._input, client._output = io.BytesIO(transcript), io.BytesIO()
+                self.assertEqual(client.execute("SELECT a, b FROM t"), [{"a": 42, "b": "abc"}])
+
     def test_full_synthetic_connect_state_machine(self):
         asc_body = (
             struct.pack(">hh", 100, 101)
@@ -2584,6 +2654,19 @@ class WireTextDecodeTests(unittest.TestCase):
 
 
 class PartialDatetimeLiteralTests(unittest.TestCase):
+    def test_a_literal_takes_ascii_digits_only(self):
+        # isdigit() took any script's digits, which went into the SQL literal as they were.
+        from databricks.labs.community_connector.sources.informix.sqli import (
+            _partial_datetime_sql,
+        )
+
+        for value, qualifier in (
+            ("\u0661\u0662:\u0663\u0664", 0x0608),
+            ("YEAR=\u0662\u0660\u0662\u0664", 0x0000),
+        ):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                _partial_datetime_sql(value, qualifier)
+
     def test_a_single_field_qualifier_still_says_to(self):
         # Informix takes DATETIME(2024) YEAR TO YEAR and fails DATETIME(2024) YEAR with
         # -201 (checked on 14.10), the form a one-field key's keyset literal had.
@@ -2663,6 +2746,13 @@ class DatetimeResultSizeTests(unittest.TestCase):
 
 
 class DatetimeChunkCastTests(unittest.TestCase):
+    def test_a_qualifier_ending_between_fields_has_no_cast(self):
+        # The odd codes from 1 to 9 name no field: such a qualifier is malformed, and was
+        # cast to a width as if it ended on the field before.
+        for end in (1, 3, 5, 7, 9):
+            with self.subTest(end=end):
+                self.assertIsNone(datetime_order_preserving_cast("c", end))
+
     def test_contiguous_qualifiers_produce_fixed_width_casts(self):
         # (packed qualifier, expected CHAR width) for the column's own range.
         # Widths are the canonical zero-padded text length: YEAR..SECOND ->

@@ -1287,6 +1287,27 @@ class MixedDirectionKeyTests(unittest.TestCase):
         bridge._end_ansi_transaction()
         bridge.transport.execute_command.assert_not_called()
 
+    def test_a_snapshot_whose_lease_was_lost_sends_no_commit_or_rollback(self):
+        # As an operation's ANSI end: the lease's poisoning closes the session, which ends
+        # the snapshot's transaction, and a COMMIT or ROLLBACK sent first, under the snapshot
+        # socket timeout, held the operation lock that poisoning waits for.
+        for failed in (False, True):
+            with self.subTest(failed=failed):
+                bridge = object.__new__(PurePythonInformixBridge)
+                bridge.options, bridge.config = {}, {"database": "demo"}
+                bridge._is_ansi_database = False
+                bridge.transport = mock.Mock(state=None, socket_timeout=None)
+                bridge._connection_lease_lost = threading.Event()
+                try:
+                    with bridge._repeatable_read_transaction():
+                        bridge._connection_lease_lost.set()
+                        if failed:
+                            raise RuntimeError("the read failed")
+                except RuntimeError:
+                    pass
+                sent = [c.args[0] for c in bridge.transport.execute_command.call_args_list]
+                self.assertEqual(sent, ["SET ISOLATION TO REPEATABLE READ", "BEGIN WORK"])
+
     def test_a_refused_ansi_probe_is_not_asked_again_at_each_connect(self):
         # The refusal ends the session, so each later connect opened two, as the locale
         # and newline probes, which are remembered, do not.

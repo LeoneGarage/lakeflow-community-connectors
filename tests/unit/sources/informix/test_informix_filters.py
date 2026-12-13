@@ -1505,6 +1505,16 @@ class ColumnTransformTests(_TableOptionTestCase):
         unkeyed = self.connector(bridge)
         with self.assertRaisesRegex(InformixError, "transform.hash.key"):
             unkeyed._table("app.orders", {"transform_columns": '{"value": "HASH(value)"}'})
+        # A connection option only, as the spec has it: a table's configuration cannot carry
+        # it (it is not in the allowlist), and one given there is not the key.
+        with self.assertRaisesRegex(InformixError, "transform.hash.key"):
+            unkeyed._table(
+                "app.orders",
+                {
+                    "transform_columns": '{"value": "HASH(value)"}',
+                    "transform.hash.key": "a-key-of-16+chars-given-per-table",
+                },
+            )
         short = self.connector(bridge, **{"transform.hash.key": "short"})
         with self.assertRaisesRegex(InformixError, "at least 16 characters"):
             short._table("app.orders", {"transform_columns": '{"value": "HASH(value)"}'})

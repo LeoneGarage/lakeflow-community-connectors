@@ -86,6 +86,7 @@ from databricks.labs.community_connector.sources.informix.informix_unload import
     _unl_split_read_chunk,
 )
 from databricks.labs.community_connector.sources.informix.lakebase_workspace import (
+    StagingTokenUnavailable,
     WorkspaceHttpError,
 )
 from databricks.labs.community_connector.sources.informix.sqli_codec import (
@@ -1163,7 +1164,17 @@ class _UnlMixin:
         # Resolved after the manifest read, so a token that read found rejected (moving
         # ``auto`` to the mount) isn't handed to the executors.
         files_api = self._staging_transport()
-        token = files_api._credential.bearer() if files_api is not None else None
+        token = None
+        if files_api is not None:
+            try:
+                token = files_api._credential.bearer()
+            except (StagingTokenUnavailable, WorkspaceHttpError):
+                # Another thread's refresh failed and dropped the token since the transport
+                # was resolved: under auto the executors read the mount, as that transport
+                # would send them; under rest the failure stands.
+                if self._staging_rest_required:
+                    raise
+                files_api = None
         host = files_api._host if files_api is not None else None
         snapshot_filter = _unl_snapshot_filter(table, table_options)
         descriptors: list[dict] = []

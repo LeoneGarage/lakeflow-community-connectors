@@ -115,8 +115,8 @@ class _DeleteChannelMixin:
         table = _apply_column_transforms(
             table,
             _column_transforms(table_options),
-            self.options.get(_TRANSFORM_HASH_KEY_OPTION)
-            or table_options.get(_TRANSFORM_HASH_KEY_OPTION),
+            # A connection option only, as the spec has it (not in the allowlist).
+            self.options.get(_TRANSFORM_HASH_KEY_OPTION),
             options=table_options,
         )
         return _apply_column_renames(table, _column_renames(table_options))
@@ -369,15 +369,15 @@ class _DeleteChannelMixin:
             # finished included.
             self._reset_spilled_runs(table, ["delete"], int(end["commit_lsn"]))
         elif (
-            incoming is not None
-            and end.get("commit_lsn") is not None
-            and int(end["commit_lsn"]) < int(incoming)
+            end.get("commit_lsn") is not None
+            and (incoming is None or int(end["commit_lsn"]) < int(incoming))
             and self._replay_stop_lsn(table_options) is None
         ):
             # Started again below its checkpoint by any other way (auto_snapshot's expired
-            # checkpoint at the floor or the upsert reader's start, another floor's seed): a
-            # spilled run both channels had finished in between had no pages, and each read
-            # of it failed (221) until its record expired.
+            # checkpoint at the floor or the upsert reader's start, another floor's seed), or
+            # seeded with none (a full refresh's start, a floor: a page start, which the
+            # snapshot boundary's reset, past the boundary, misses): a spilled run both
+            # channels had finished there had no pages, and each read of it failed (221).
             self._reset_spilled_runs(
                 table or self._table(table_name, table_options), ["delete"], int(end["commit_lsn"])
             )

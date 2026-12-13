@@ -2320,8 +2320,45 @@ class LakebaseLoginRoleTests(unittest.TestCase):
             initial.__enter__.return_value.execute.call_args_list[0].args[0],
         )
         connection.rollback.assert_called_once_with()
-        self.assertEqual(grants.__enter__.return_value.execute.call_count, 2)
+        # The lock again, which the rollback let go, then the two grants.
+        self.assertEqual(grants.__enter__.return_value.execute.call_count, 3)
         connection.commit.assert_called_once_with()
+
+    def test_a_role_another_database_created_first_converges_and_grants_under_the_lock(self):
+        # Under the advisory lock of another database (it is per database), the role can be
+        # created first and the CREATE refused as "role already exists" (42710), not only as
+        # the unique-index race (23505): it failed provisioning. And the rollback that ends
+        # the race let the lock go, so the grants ran outside it.
+        for sqlstate, diag in (("42710", None), ("23505", "pg_authid_rolname_index")):
+            with self.subTest(sqlstate=sqlstate):
+
+                class AlreadyThere(Exception):
+                    pass
+
+                AlreadyThere.sqlstate = sqlstate
+                AlreadyThere.diag = type("Diag", (), {"constraint_name": diag})()
+                connection = mock.MagicMock()
+                initial, grants = mock.MagicMock(), mock.MagicMock()
+                connection.cursor.side_effect = [initial, grants]
+                initial.__enter__.return_value.fetchone.return_value = None
+                initial.__enter__.return_value.execute.side_effect = [None, None, AlreadyThere()]
+                with (
+                    mock.patch.object(
+                        lakebase_state,
+                        "_quoted_identifier",
+                        side_effect=['"informix_state_user"', '"db"'],
+                    ),
+                    mock.patch.object(lakebase_state, "_quoted_literal", return_value="'pw'"),
+                ):
+                    action = lakebase_state.ensure_login_role(
+                        connection, "db", "informix_state_user", "pw"
+                    )
+                self.assertEqual(action, "reset")
+                statements = [
+                    c.args[0] for c in grants.__enter__.return_value.execute.call_args_list
+                ]
+                self.assertIn("pg_advisory_xact_lock", statements[0])
+                self.assertEqual(sum("GRANT" in statement for statement in statements), 2)
 
     def test_advisory_lock_serializes_role_provisioning_across_connections(self):
         def provision(_: int) -> str:
@@ -2453,6 +2490,23 @@ class LakebasePasswordValidationTests(unittest.TestCase):
             state.connect()
         self.assertIsNone(state._facts)
         self.assertIsNone(state._token)
+
+    def test_a_stale_provisioning_keeps_what_a_peer_thread_provisioned_since(self):
+        # The heartbeat's thread and the reader's share the state handle: one whose connect
+        # failed on the old project's facts cleared the new facts and token another thread
+        # had just provisioned, which then provisioned or minted again.
+        state = self._state(**{"lakebase.password": "pw"})
+        fresh = {**self.facts, "host": "new-host"}
+
+        def refuse(_facts, _user, _password, **_):
+            state._facts, state._token = fresh, "new-endpoint-token"
+            raise RuntimeError("password authentication failed for user 'informix_state_user'")
+
+        state._open = refuse
+        with self.assertRaises(RuntimeError):
+            state.connect()
+        self.assertIs(state._facts, fresh)
+        self.assertEqual(state._token, "new-endpoint-token")
 
     def test_state_gc_keeps_records_made_since_its_cutoff(self):
         # A table of a pipeline back after a pause longer than the retention publishes its
@@ -3699,6 +3753,23 @@ class StagingCredentialProviderTests(unittest.TestCase):
         self.assertEqual(provider.bearer(), "dapi-1")
         now["t"] = 1800.0
         self.assertEqual(provider.bearer(), "dapi-2")
+
+    def test_a_token_past_its_lifetime_is_not_handed_out_when_its_refresh_fails(self):
+        # A failed refresh kept the current token, which is right while it lasts: past its
+        # lifetime it went on being handed out, into split descriptors whose executors
+        # cannot refresh it, and every read of them was refused (401), retries included.
+        api = _StagingTokenApi()
+        now = {"t": 0.0}
+        provider, _ = self._provider(api, clock=lambda: now["t"], lifetime_seconds=1000)
+        self.assertEqual(provider.bearer(), "dapi-1")
+        api.dead_credentials.update({"mint-1", "bootstrap-token"})
+        now["t"] = 600.0
+        self.assertEqual(provider.bearer(), "dapi-1")
+        now["t"] = 1001.0
+        with self.assertRaises(lakebase_state.WorkspaceHttpError) as raised:
+            provider.bearer()
+        self.assertEqual(raised.exception.status_code, 401)
+        self.assertTrue(provider.rejected)
 
     def test_a_rejected_token_is_replaced_through_the_minting_token(self):
         api = _StagingTokenApi()

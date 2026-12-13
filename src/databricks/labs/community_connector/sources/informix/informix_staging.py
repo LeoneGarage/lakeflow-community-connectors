@@ -300,8 +300,11 @@ class _StagingMixin:
         os.makedirs(namespace, mode=0o700, exist_ok=True)
         target = os.path.join(namespace, page_name)
         if overwrite:
-            # After a REST refusal too: renamed onto the page there, it conflicted (218).
-            self._delete_snapshot_page(target)
+            # After a REST refusal too: renamed onto the page there, it conflicted (218). Not
+            # best-effort: a removal the mount refused left the page, and the chunk failed as
+            # a conflicting page, which nothing retries, where the mount's error is retried.
+            with contextlib.suppress(FileNotFoundError):
+                PurePythonInformixBridge._remove_connection_slot_tree(target)
         candidate = os.path.join(namespace, f"candidate-{secrets.token_hex(16)}")
         try:
             os.mkdir(candidate, mode=0o700)
