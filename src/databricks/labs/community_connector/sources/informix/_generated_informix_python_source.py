@@ -2821,92 +2821,6 @@ def register_lakeflow_source(spark):
         return _CAPTURED_WORKSPACE
 
 
-    def pipeline_update(pipeline_id: str, update_id: str) -> dict[str, Any] | None:
-        # Docstring: The update as the pipelines API describes it, or None when it cannot be asked.
-        #
-        # Called on the driver while the pipeline module executes, with the credentials
-        # captured there. Spark gives an update no setting that says whether it is a full
-        # refresh; the API's ``full_refresh``, ``full_refresh_selection`` and ``cause`` do.
-        # Never fatal: a caller that learns nothing must assume nothing.
-
-        captured = capture_workspace_credentials()
-        host, token = captured.get("host"), captured.get("token")
-        if not host or not token:
-            return None
-        try:
-            answer = _WorkspaceApi(host, token).request(
-                "GET",
-                f"/api/2.0/pipelines/{pipeline_id}/updates/{update_id}",
-                deadline=time.monotonic() + 30,
-            )
-        except Exception:
-            _LOGGER.debug("Cannot read pipeline update %s", update_id, exc_info=True)
-            return None
-        update = (answer or {}).get("update")
-        return update if isinstance(update, dict) else None
-
-
-    def pipeline_updates(pipeline_id: str, pages: int = 3) -> list[dict[str, Any]] | None:
-        # Docstring: The pipeline's updates, newest first, up to ``pages`` pages of 100, as the
-        # pipelines API lists them, or None when it cannot be asked. As pipeline_update: on the
-        # driver, never fatal.
-
-        captured = capture_workspace_credentials()
-        host, token = captured.get("host"), captured.get("token")
-        if not host or not token:
-            return None
-        updates: list[dict[str, Any]] = []
-        page_token = None
-        try:
-            for _ in range(pages):
-                query = "max_results=100" + (
-                    f"&page_token={urllib.parse.quote(str(page_token), safe='')}" if page_token else ""
-                )
-                answer = _WorkspaceApi(host, token).request(
-                    "GET",
-                    f"/api/2.0/pipelines/{pipeline_id}/updates?{query}",
-                    deadline=time.monotonic() + 30,
-                )
-                updates += [u for u in (answer or {}).get("updates") or () if isinstance(u, dict)]
-                page_token = (answer or {}).get("next_page_token")
-                if not page_token:
-                    break
-        except Exception:
-            _LOGGER.debug("Cannot list the updates of pipeline %s", pipeline_id, exc_info=True)
-            return None
-        return updates
-
-
-    def pipeline_events(pipeline_id: str, since: str, pages: int = 3) -> list[dict[str, Any]] | None:
-        # Docstring: The pipeline's events from ``since`` (an ISO timestamp) on, oldest first, up
-        # to ``pages`` pages of 100, or None when the API cannot be asked. As pipeline_update.
-
-        captured = capture_workspace_credentials()
-        host, token = captured.get("host"), captured.get("token")
-        if not host or not token:
-            return None
-        first = {"max_results": "100", "order_by": "timestamp asc", "filter": f"timestamp >= '{since}'"}
-        query = urllib.parse.urlencode(first)
-        events: list[dict[str, Any]] = []
-        try:
-            for _ in range(pages):
-                answer = _WorkspaceApi(host, token).request(
-                    "GET",
-                    f"/api/2.0/pipelines/{pipeline_id}/events?{query}",
-                    deadline=time.monotonic() + 30,
-                )
-                events += [e for e in (answer or {}).get("events") or () if isinstance(e, dict)]
-                page_token = (answer or {}).get("next_page_token")
-                if not page_token:
-                    break
-                # A page token goes alone: the API refuses it beside the filter and the order.
-                query = urllib.parse.urlencode({"max_results": "100", "page_token": page_token})
-        except Exception:
-            _LOGGER.debug("Cannot list the events of pipeline %s", pipeline_id, exc_info=True)
-            return None
-        return events
-
-
     def _workspace_credentials(options: dict[str, str]) -> tuple[str, str]:
         # Docstring: Resolve the workspace host and bearer token for control-plane calls.
         #
@@ -3979,6 +3893,99 @@ def register_lakeflow_source(spark):
                 "nodename nor servname provided",
             )
         )
+
+
+    ########################################################
+    # src/databricks/labs/community_connector/sources/informix/lakebase_pipelines.py
+    ########################################################
+
+    _LOGGER = logging.getLogger(__name__)
+
+
+    def pipeline_update(pipeline_id: str, update_id: str) -> dict[str, Any] | None:
+        # Docstring: The update as the pipelines API describes it, or None when it cannot be asked.
+        #
+        # Called on the driver while the pipeline module executes, with the credentials
+        # captured there. Spark gives an update no setting that says whether it is a full
+        # refresh; the API's ``full_refresh``, ``full_refresh_selection`` and ``cause`` do.
+        # Never fatal: a caller that learns nothing must assume nothing.
+
+        captured = capture_workspace_credentials()
+        host, token = captured.get("host"), captured.get("token")
+        if not host or not token:
+            return None
+        try:
+            answer = _WorkspaceApi(host, token).request(
+                "GET",
+                f"/api/2.0/pipelines/{pipeline_id}/updates/{update_id}",
+                deadline=time.monotonic() + 30,
+            )
+        except Exception:
+            _LOGGER.debug("Cannot read pipeline update %s", update_id, exc_info=True)
+            return None
+        update = (answer or {}).get("update")
+        return update if isinstance(update, dict) else None
+
+
+    def pipeline_updates(pipeline_id: str, pages: int = 3) -> list[dict[str, Any]] | None:
+        # Docstring: The pipeline's updates, newest first, up to ``pages`` pages of 100, as the
+        # pipelines API lists them, or None when it cannot be asked. As pipeline_update: on the
+        # driver, never fatal.
+
+        captured = capture_workspace_credentials()
+        host, token = captured.get("host"), captured.get("token")
+        if not host or not token:
+            return None
+        updates: list[dict[str, Any]] = []
+        page_token = None
+        try:
+            for _ in range(pages):
+                query = "max_results=100" + (
+                    f"&page_token={urllib.parse.quote(str(page_token), safe='')}" if page_token else ""
+                )
+                answer = _WorkspaceApi(host, token).request(
+                    "GET",
+                    f"/api/2.0/pipelines/{pipeline_id}/updates?{query}",
+                    deadline=time.monotonic() + 30,
+                )
+                updates += [u for u in (answer or {}).get("updates") or () if isinstance(u, dict)]
+                page_token = (answer or {}).get("next_page_token")
+                if not page_token:
+                    break
+        except Exception:
+            _LOGGER.debug("Cannot list the updates of pipeline %s", pipeline_id, exc_info=True)
+            return None
+        return updates
+
+
+    def pipeline_events(pipeline_id: str, since: str, pages: int = 3) -> list[dict[str, Any]] | None:
+        # Docstring: The pipeline's events from ``since`` (an ISO timestamp) on, oldest first, up
+        # to ``pages`` pages of 100, or None when the API cannot be asked. As pipeline_update.
+
+        captured = capture_workspace_credentials()
+        host, token = captured.get("host"), captured.get("token")
+        if not host or not token:
+            return None
+        first = {"max_results": "100", "order_by": "timestamp asc", "filter": f"timestamp >= '{since}'"}
+        query = urllib.parse.urlencode(first)
+        events: list[dict[str, Any]] = []
+        try:
+            for _ in range(pages):
+                answer = _WorkspaceApi(host, token).request(
+                    "GET",
+                    f"/api/2.0/pipelines/{pipeline_id}/events?{query}",
+                    deadline=time.monotonic() + 30,
+                )
+                events += [e for e in (answer or {}).get("events") or () if isinstance(e, dict)]
+                page_token = (answer or {}).get("next_page_token")
+                if not page_token:
+                    break
+                # A page token goes alone: the API refuses it beside the filter and the order.
+                query = urllib.parse.urlencode({"max_results": "100", "page_token": page_token})
+        except Exception:
+            _LOGGER.debug("Cannot list the events of pipeline %s", pipeline_id, exc_info=True)
+            return None
+        return events
 
 
     ########################################################
@@ -7828,6 +7835,151 @@ def register_lakeflow_source(spark):
         if isinstance(value, (int, float, Decimal)):
             return _hash_number_text(value)
         return str(value)
+
+
+    ########################################################
+    # src/databricks/labs/community_connector/sources/informix/informix_unl_format.py
+    ########################################################
+
+    def _unl_char(value: object, name: str, *, allow_empty: bool) -> str:
+        # Docstring: Validate a `.unl`/HPL delimiter or escape option to a single character.
+        #
+        # HPL and UNLOAD field delimiters and escape characters are each one character. A
+        # multi-character value is a configuration error, caught eagerly rather than silently
+        # truncated. The escape takes ``none`` (``allow_empty``), which disables escape
+        # processing for an HPL extract that writes no escapes: given as "", which a form sends
+        # for a field nobody filled in, it turned escaping off on every load of the connection.
+
+        text = "" if value is None else str(value)
+        if allow_empty and text.lower() == _UNL_NO_ESCAPE:
+            return ""
+        if text == "":
+            # 359: Option '{}' must be a single character
+            raise ValueError(_m(359, name))
+        if len(text) != 1:
+            # 360: Option '{}' must be a single character, got {!r}
+            raise ValueError(_m(360, name, text))
+        if text in ("\n", "\r"):
+            # 512: Option '{}' cannot be a line break ({!r}): records end at a newline whatever the
+            # options say, so as a delimiter or escape it splits or merges them
+            raise ValueError(_m(512, name, text))
+        return text
+
+
+    def _validate_unl_field_format(options: dict[str, str]) -> None:
+        # Docstring: Eagerly validate the connection-scope `.unl`/HPL delimiter and escape options.
+        #
+        # Table-scope overrides are validated the same way at resolve time by
+        # ``_unl_field_format``; this catches a bad connection default at construction.
+
+        delimiter = _unl_char(
+            options.get(_UNL_DELIMITER_OPTION, _UNL_DEFAULT_DELIMITER),
+            _UNL_DELIMITER_OPTION,
+            allow_empty=False,
+        )
+        escape = _unl_char(
+            options.get(_UNL_ESCAPE_OPTION, _UNL_DEFAULT_ESCAPE),
+            _UNL_ESCAPE_OPTION,
+            allow_empty=True,
+        )
+        if escape and escape == delimiter:
+            # 259: Options '{}' and '{}' must differ
+            raise ValueError(_m(259, _UNL_DELIMITER_OPTION, _UNL_ESCAPE_OPTION))
+
+
+    class _UnloadEmpty(str):
+        # Docstring: An UNLOAD field that was one escaped space, which is how UNLOAD writes an
+        # empty VARCHAR, NVARCHAR or LVARCHAR (probed on 14.10: ``|\ |`` for '', ``| |`` for
+        # one blank, ``||`` for a NULL). It is the space it decodes to for every other use.
+        pass
+
+
+    def _parse_unload_fields(
+        line: str,
+        *,
+        delimiter: str = _UNL_DEFAULT_DELIMITER,
+        escape: str = _UNL_DEFAULT_ESCAPE,
+        fields: int | None = None,
+    ) -> list[str]:
+        # Docstring: Split one UNLOAD / HPL DELIMITED record into raw field strings.
+        #
+        # Delimited with a single-character field ``delimiter`` (``|`` for UNLOAD) and, when
+        # ``escape`` is non-empty (backslash for UNLOAD), backslash-style escaping: ``<esc>n``/
+        # ``<esc>r``/``<esc>t`` decode to the control chars and ``<esc><other>`` to the literal
+        # char. UNLOAD terminates each record with a trailing delimiter and HPL DELIMITED does
+        # not; both are handled -- a line ending in the delimiter yields no spurious trailing
+        # field (the final ``value`` is empty and dropped) and a line without one still yields
+        # its last field. An empty field is the empty string here -- ``_unload_value`` maps it
+        # to NULL (both writers render NULL as an empty field). An empty ``escape`` disables
+        # escape processing (raw split on the delimiter), for an HPL job that writes no escapes.
+
+        values: list[str] = []
+        value: list[str] = []
+        escaped = False
+        # Whether the field so far is one escaped space and nothing else: UNLOAD's form of
+        # an empty VARCHAR or LVARCHAR (see _UnloadEmpty).
+        empty = False
+
+        def field() -> str:
+            return _UnloadEmpty(" ") if empty else "".join(value)
+
+        def escaped_at(index: int) -> bool:
+            # Whether an odd run of escapes precedes line[index], making it data.
+            run = 0
+            while index - run > 0 and line[index - run - 1] == escape:
+                run += 1
+            return run % 2 == 1
+
+        # The line's own terminator only, where the caller left it on. A newline or carriage
+        # return after an escape is data: an HPL record has no trailing delimiter, so its last
+        # value can end in one, and the record splitter has taken the terminator off already.
+        for terminator in ("\n", "\r"):
+            if line.endswith(terminator) and not (escape and escaped_at(len(line) - 1)):
+                line = line[:-1]
+        for character in line:
+            if escape and escaped:
+                empty = character == " " and not value
+                value.append({"n": "\n", "r": "\r", "t": "\t"}.get(character, character))
+                escaped = False
+            elif escape and character == escape:
+                escaped = True
+            elif character == delimiter:
+                values.append(field())
+                value, empty = [], False
+            else:
+                empty = False
+                value.append(character)
+        if escape and escaped:
+            # 452: An UNLOAD record ends in a lone escape character '{}': the extract is cut
+            # short, or was written with another escape
+            raise InformixError(_m(452, escape))
+        # Short of ``fields``, an empty final field is real: HPL writes no trailing delimiter,
+        # so a NULL last column leaves the record ending in a delimiter, as UNLOAD's does.
+        if value or (fields is not None and len(values) < fields):
+            values.append(field())
+        return values
+
+
+    def _unload_float(text: str, type_name: str, single: bool) -> float:
+        # Docstring: An UNLOAD float field; a SMALLFLOAT's in its 32 bits, as SQLI and CDC give it,
+        # not the 9 digits UNLOAD writes (0.1 as 0.100000001): HASH read those digits, and a
+        # SMALLFLOAT key hashed apart from its CDC changes. A finite one past 32 bits is no
+        # SMALLFLOAT's.
+
+        value = float(text)
+        if math.isinf(value) and "inf" not in text.lower():
+            # A number past a double's range, read as infinity: 1e400 passed for "inf".
+            # 470: UNLOAD value {!r} in snapshot.source is not a finite number, which no
+            # Informix {} column holds
+            raise InformixError(_m(470, text, type_name))
+        if not single or not math.isfinite(value):
+            return value
+        rounded = _float32(value) if abs(value) < 3.5e38 else math.inf
+        if not math.isfinite(rounded):
+            # 470: UNLOAD value {!r} in snapshot.source is not a finite number, which no
+            # Informix {} column holds
+            raise InformixError(_m(470, text, type_name))
+        return rounded
 
 
     ########################################################
@@ -12568,7 +12720,7 @@ def register_lakeflow_source(spark):
 
 
     ########################################################
-    # src/databricks/labs/community_connector/sources/informix/informix_shards.py
+    # src/databricks/labs/community_connector/sources/informix/informix_table_rows.py
     ########################################################
 
     def _shape_delete(row, table, record, tx):
@@ -12786,6 +12938,158 @@ def register_lakeflow_source(spark):
             data[item.name] = value
         return data
 
+
+    def _ensure_key_columns_exist(table: Table) -> None:
+        # Docstring: Fail when a carried key names a column the catalog no longer has.
+        #
+        # A primary.keys override or a nullable-index promotion is carried as listed, so a
+        # key column dropped at the source would otherwise outlive the refresh and every row
+        # would then key on NULL.
+
+        known = {column.name for column in table.columns}
+        missing = [key for key in table.primary_keys if key not in known]
+        if missing:
+            # 373: Key column(s) {} of '{}' no longer exist at the source; run a full refresh
+            raise InformixError(_m(373, (", ".join(missing)), table.exposed_name))
+
+
+    def _wildcard_key(columns: Iterable[Column], excepted: Iterable[str]) -> list[str]:
+        # Docstring: The names of ``columns`` a wildcard key covers: all of them, in order, but
+        # the ``excepted`` ones of a "* except(...)" key.
+        #
+        # Matched ignoring case, as Informix folds an undelimited identifier to lower case, so
+        # "* except(Note)" leaves out a column catalogued as ``note``.
+
+        folded = {name.casefold() for name in excepted or ()}
+        return [column.name for column in columns if column.name.casefold() not in folded]
+
+
+    def _ensure_excepted_columns_exist(table: Table, excepted: Iterable[str]) -> None:
+        # Docstring: Fail when a "* except(...)" key names a column the table doesn't have.
+        #
+        # Checked against every catalog column, those the column selection or an unsupported
+        # type leaves out included, and ignoring case as _wildcard_key matches, so a typo fails
+        # instead of quietly keeping the column it meant in the key. After a named column is
+        # dropped at the source, take it out of the list: the key stays as it was, so the
+        # schema transition accepts that edit. A column still to be added can't be named
+        # ahead; add it to the list once it exists, before the pipeline restarts.
+
+        known = {column.name.casefold() for column in table.catalog_columns or table.columns}
+        missing = [name for name in excepted or () if name.casefold() not in known]
+        if missing:
+            # 374: Option '{}' excepts column(s) that '{}' does not have: {}
+            raise InformixError(_m(374, _PRIMARY_KEYS_OPTION, table.exposed_name, (", ".join(missing))))
+
+
+    def _carry_key_override(fresh: Table, overridden: Table) -> Table:
+        # Docstring: Carry a ``primary.keys`` override from ``overridden`` onto a re-read ``fresh``
+        # table.
+        #
+        # An explicit key list is preserved as-is, with its adopted key-index directions. A
+        # wildcard key is re-expanded to ``fresh``'s columns, less any its except(...) names,
+        # keeping the directions only when the key is unchanged. A name whose column was
+        # dropped fails, as it does when the option is applied.
+
+        keys = overridden.primary_keys
+        descending = overridden.key_descending
+        if overridden.key_wildcard:
+            _ensure_excepted_columns_exist(fresh, overridden.key_wildcard_except)
+            keys = tuple(_wildcard_key(fresh.columns, overridden.key_wildcard_except))
+            if not keys:
+                # 192: Option '{}' excepts every column of '{}', leaving no key
+                raise InformixError(_m(192, _PRIMARY_KEYS_OPTION, fresh.exposed_name))
+            if keys != overridden.primary_keys:
+                descending = ()
+        return replace(
+            fresh,
+            primary_keys=keys,
+            key_override=True,
+            key_wildcard=overridden.key_wildcard,
+            key_wildcard_except=overridden.key_wildcard_except,
+            key_descending=descending,
+            # As the option was applied: a key a nullable index gave the table before it,
+            # which the catalog's re-read no longer has, still makes the option's key not its
+            # only one.
+            key_only_from_option=overridden.key_only_from_option and not fresh.primary_keys,
+        )
+
+
+    def _recorded_transforms(recorded: tuple | None) -> tuple | None:
+        # Docstring: Parse recorded (column, canonical) transforms back to (column, text, operand).
+
+        if recorded is None:
+            return None
+        return tuple(
+            (
+                name,
+                canonical,
+                _RowFilterParser(canonical, _TRANSFORM_COLUMNS_OPTION, "transform").parse_expression(),
+            )
+            for name, canonical in recorded
+        )
+
+
+    def _carry_table_options(fresh: Table, previous: Table) -> Table:
+        # Docstring: Re-apply ``previous``'s option-derived state to ``fresh``, re-read from
+        # the catalog.
+        #
+        # A catalog read knows nothing of table options, so without this a refresh would
+        # revert a column selection, a primary.keys override, a nullable-index promotion, or a
+        # row_filter, change the fingerprint, and read as drift. The selection runs first so a
+        # wildcard key re-expands over the selected columns only.
+
+        fresh = _apply_column_selection(fresh, previous.column_selection)
+        # The key the carry below gives ``fresh``: the override or promotion carried, else
+        # the catalog's; a wildcard keys on whatever is ingested.
+        if previous.key_wildcard:
+            key = None
+        elif previous.key_override or previous.key_from_nullable_index:
+            key = previous.primary_keys
+        else:
+            key = fresh.primary_keys
+        fresh = _leave_out_unsupported_columns(fresh, key)
+        if previous.key_override:
+            # A wildcard key is re-expanded to the fresh columns instead of kept as listed.
+            fresh = _carry_key_override(fresh, previous)
+        elif previous.key_from_nullable_index and not fresh.primary_keys and fresh.nullable_index_key:
+            # The catalog re-derives the table as key-less (no all-NOT-NULL index), so without
+            # this the promoted key -- and its directions -- would be dropped and the
+            # key-order guard would trip mid-copy. Promoted again from this read, as the
+            # option does: copied from the earlier one, an index dropped or replaced since, or
+            # a primary key added, read as no change, and the key drift went unseen.
+            fresh = replace(
+                fresh,
+                primary_keys=fresh.nullable_index_key,
+                key_descending=fresh.nullable_index_descending,
+                key_from_nullable_index=True,
+            )
+        _ensure_key_columns_exist(fresh)
+        _ensure_selected_keys(fresh)
+        fresh = _apply_row_filter(fresh, previous.row_filter)
+        fresh = _apply_column_renames(fresh, previous.column_renames)
+        if previous.decimal_targets is not None:
+            # Those of the columns still there: a dropped column takes its entry with it, and
+            # one the table gained takes the table-wide type, which the catalog doesn't know.
+            known = {column.name for column in previous.columns}
+            entries = dict(previous.decimal_targets)
+            targets = []
+            for column in fresh.columns:
+                if not _is_variable_scale_decimal(column):
+                    continue
+                if column.name in entries:
+                    targets.append((column.name, entries[column.name]))
+                elif column.name not in known and previous.decimal_default is not None:
+                    targets.append((column.name, previous.decimal_default))
+            fresh = replace(
+                fresh, decimal_targets=tuple(sorted(targets)), decimal_default=previous.decimal_default
+            )
+        carried = _recorded_transforms(previous.column_transforms)
+        return _apply_column_transforms(fresh, carried, None, key_id=previous.transform_key_id)
+
+
+    ########################################################
+    # src/databricks/labs/community_connector/sources/informix/informix_shards.py
+    ########################################################
 
     class _SpilledRows:
         # Docstring: A batch that is one spilled transaction: its rows on one channel, shaped
@@ -13297,12 +13601,14 @@ def register_lakeflow_source(spark):
                 while buf and buf[0].commit_lsn <= checkpoint_commit_lsn:
                     buf.popleft()
                 reach = (self.read_position, self.reached_lsn, self.read_start_lsn)
-                if not buf and max(
-                    [self.examined.get(identity, 0), *(lsn for lsn in reach if lsn is not None)]
-                ) < int(checkpoint_commit_lsn):
+                if not buf and max([0, *(lsn for lsn in reach if lsn is not None)]) < int(
+                    checkpoint_commit_lsn
+                ):
                     # A direct read took the consumer past the shard's last read, on the page the
-                    # shard was idle on: that read's view, empty and caught up, ended an
-                    # AvailableNow update short of the commits between. It reads directly.
+                    # shard was idle on, or a table joining below pulled that read back: its view,
+                    # empty and caught up, ended an AvailableNow update short of the commits
+                    # between. It reads directly. The latest read's reach, not how far an earlier
+                    # one examined the table, which says nothing of this view.
                     return None
                 if not buf and self.throttled_locked():
                     # Another table's buffer at the cap stopped the shard reading: an empty view,
@@ -13619,154 +13925,6 @@ def register_lakeflow_source(spark):
         if lock is None:
             lock = _SHARED_CDC_REGISTRY_LOCK.setdefault("lock", threading.Lock())
         return lock
-
-
-    def _ensure_key_columns_exist(table: Table) -> None:
-        # Docstring: Fail when a carried key names a column the catalog no longer has.
-        #
-        # A primary.keys override or a nullable-index promotion is carried as listed, so a
-        # key column dropped at the source would otherwise outlive the refresh and every row
-        # would then key on NULL.
-
-        known = {column.name for column in table.columns}
-        missing = [key for key in table.primary_keys if key not in known]
-        if missing:
-            # 373: Key column(s) {} of '{}' no longer exist at the source; run a full refresh
-            raise InformixError(_m(373, (", ".join(missing)), table.exposed_name))
-
-
-    def _wildcard_key(columns: Iterable[Column], excepted: Iterable[str]) -> list[str]:
-        # Docstring: The names of ``columns`` a wildcard key covers: all of them, in order, but
-        # the ``excepted`` ones of a "* except(...)" key.
-        #
-        # Matched ignoring case, as Informix folds an undelimited identifier to lower case, so
-        # "* except(Note)" leaves out a column catalogued as ``note``.
-
-        folded = {name.casefold() for name in excepted or ()}
-        return [column.name for column in columns if column.name.casefold() not in folded]
-
-
-    def _ensure_excepted_columns_exist(table: Table, excepted: Iterable[str]) -> None:
-        # Docstring: Fail when a "* except(...)" key names a column the table doesn't have.
-        #
-        # Checked against every catalog column, those the column selection or an unsupported
-        # type leaves out included, and ignoring case as _wildcard_key matches, so a typo fails
-        # instead of quietly keeping the column it meant in the key. After a named column is
-        # dropped at the source, take it out of the list: the key stays as it was, so the
-        # schema transition accepts that edit. A column still to be added can't be named
-        # ahead; add it to the list once it exists, before the pipeline restarts.
-
-        known = {column.name.casefold() for column in table.catalog_columns or table.columns}
-        missing = [name for name in excepted or () if name.casefold() not in known]
-        if missing:
-            # 374: Option '{}' excepts column(s) that '{}' does not have: {}
-            raise InformixError(_m(374, _PRIMARY_KEYS_OPTION, table.exposed_name, (", ".join(missing))))
-
-
-    def _carry_key_override(fresh: Table, overridden: Table) -> Table:
-        # Docstring: Carry a ``primary.keys`` override from ``overridden`` onto a re-read ``fresh``
-        # table.
-        #
-        # An explicit key list is preserved as-is, with its adopted key-index directions. A
-        # wildcard key is re-expanded to ``fresh``'s columns, less any its except(...) names,
-        # keeping the directions only when the key is unchanged. A name whose column was
-        # dropped fails, as it does when the option is applied.
-
-        keys = overridden.primary_keys
-        descending = overridden.key_descending
-        if overridden.key_wildcard:
-            _ensure_excepted_columns_exist(fresh, overridden.key_wildcard_except)
-            keys = tuple(_wildcard_key(fresh.columns, overridden.key_wildcard_except))
-            if not keys:
-                # 192: Option '{}' excepts every column of '{}', leaving no key
-                raise InformixError(_m(192, _PRIMARY_KEYS_OPTION, fresh.exposed_name))
-            if keys != overridden.primary_keys:
-                descending = ()
-        return replace(
-            fresh,
-            primary_keys=keys,
-            key_override=True,
-            key_wildcard=overridden.key_wildcard,
-            key_wildcard_except=overridden.key_wildcard_except,
-            key_descending=descending,
-            # As the option was applied: a key a nullable index gave the table before it,
-            # which the catalog's re-read no longer has, still makes the option's key not its
-            # only one.
-            key_only_from_option=overridden.key_only_from_option and not fresh.primary_keys,
-        )
-
-
-    def _recorded_transforms(recorded: tuple | None) -> tuple | None:
-        # Docstring: Parse recorded (column, canonical) transforms back to (column, text, operand).
-
-        if recorded is None:
-            return None
-        return tuple(
-            (
-                name,
-                canonical,
-                _RowFilterParser(canonical, _TRANSFORM_COLUMNS_OPTION, "transform").parse_expression(),
-            )
-            for name, canonical in recorded
-        )
-
-
-    def _carry_table_options(fresh: Table, previous: Table) -> Table:
-        # Docstring: Re-apply ``previous``'s option-derived state to ``fresh``, re-read from
-        # the catalog.
-        #
-        # A catalog read knows nothing of table options, so without this a refresh would
-        # revert a column selection, a primary.keys override, a nullable-index promotion, or a
-        # row_filter, change the fingerprint, and read as drift. The selection runs first so a
-        # wildcard key re-expands over the selected columns only.
-
-        fresh = _apply_column_selection(fresh, previous.column_selection)
-        # The key the carry below gives ``fresh``: the override or promotion carried, else
-        # the catalog's; a wildcard keys on whatever is ingested.
-        if previous.key_wildcard:
-            key = None
-        elif previous.key_override or previous.key_from_nullable_index:
-            key = previous.primary_keys
-        else:
-            key = fresh.primary_keys
-        fresh = _leave_out_unsupported_columns(fresh, key)
-        if previous.key_override:
-            # A wildcard key is re-expanded to the fresh columns instead of kept as listed.
-            fresh = _carry_key_override(fresh, previous)
-        elif previous.key_from_nullable_index and not fresh.primary_keys and fresh.nullable_index_key:
-            # The catalog re-derives the table as key-less (no all-NOT-NULL index), so without
-            # this the promoted key -- and its directions -- would be dropped and the
-            # key-order guard would trip mid-copy. Promoted again from this read, as the
-            # option does: copied from the earlier one, an index dropped or replaced since, or
-            # a primary key added, read as no change, and the key drift went unseen.
-            fresh = replace(
-                fresh,
-                primary_keys=fresh.nullable_index_key,
-                key_descending=fresh.nullable_index_descending,
-                key_from_nullable_index=True,
-            )
-        _ensure_key_columns_exist(fresh)
-        _ensure_selected_keys(fresh)
-        fresh = _apply_row_filter(fresh, previous.row_filter)
-        fresh = _apply_column_renames(fresh, previous.column_renames)
-        if previous.decimal_targets is not None:
-            # Those of the columns still there: a dropped column takes its entry with it, and
-            # one the table gained takes the table-wide type, which the catalog doesn't know.
-            known = {column.name for column in previous.columns}
-            entries = dict(previous.decimal_targets)
-            targets = []
-            for column in fresh.columns:
-                if not _is_variable_scale_decimal(column):
-                    continue
-                if column.name in entries:
-                    targets.append((column.name, entries[column.name]))
-                elif column.name not in known and previous.decimal_default is not None:
-                    targets.append((column.name, previous.decimal_default))
-            fresh = replace(
-                fresh, decimal_targets=tuple(sorted(targets)), decimal_default=previous.decimal_default
-            )
-        carried = _recorded_transforms(previous.column_transforms)
-        return _apply_column_transforms(fresh, carried, None, key_id=previous.transform_key_id)
 
 
     def _shard_schema_map(
@@ -15621,145 +15779,1044 @@ def register_lakeflow_source(spark):
         }
 
 
-    def _unl_char(value: object, name: str, *, allow_empty: bool) -> str:
-        # Docstring: Validate a `.unl`/HPL delimiter or escape option to a single character.
-        #
-        # HPL and UNLOAD field delimiters and escape characters are each one character. A
-        # multi-character value is a configuration error, caught eagerly rather than silently
-        # truncated. The escape takes ``none`` (``allow_empty``), which disables escape
-        # processing for an HPL extract that writes no escapes: given as "", which a form sends
-        # for a field nobody filled in, it turned escaping off on every load of the connection.
+    ########################################################
+    # src/databricks/labs/community_connector/sources/informix/informix_bridge_session.py
+    ########################################################
 
-        text = "" if value is None else str(value)
-        if allow_empty and text.lower() == _UNL_NO_ESCAPE:
-            return ""
-        if text == "":
-            # 359: Option '{}' must be a single character
-            raise ValueError(_m(359, name))
-        if len(text) != 1:
-            # 360: Option '{}' must be a single character, got {!r}
-            raise ValueError(_m(360, name, text))
-        if text in ("\n", "\r"):
-            # 512: Option '{}' cannot be a line break ({!r}): records end at a newline whatever the
-            # options say, so as a delimiter or escape it splits or merges them
-            raise ValueError(_m(512, name, text))
-        return text
+    class _BridgeSessionMixin:
+        # Docstring: The bridge's sessions: connecting, connection slots and transactions (the
+        # catalog reads are _BridgeCatalogMixin's).
 
+        def _call_flag(self, name: str, default: Any = None) -> Any:
+            # Docstring: What the connector's call under way set for this thread: a capacity
+            # bypass, a slot-wait budget, a backlog rank (the connector's _call_context).
+            return getattr(getattr(self, "_call_context", None), name, default)
 
-    def _validate_unl_field_format(options: dict[str, str]) -> None:
-        # Docstring: Eagerly validate the connection-scope `.unl`/HPL delimiter and escape options.
-        #
-        # Table-scope overrides are validated the same way at resolve time by
-        # ``_unl_field_format``; this catches a bad connection default at construction.
+        def _apply_startup_jitter(self) -> None:
+            # Docstring: Sleep a one-time jittered delay before this reader's first connection.
+            #
+            # Spreads a pipeline's startup connection/CDC-session opens over a window so dozens of
+            # flows do not hit syscdcv1 simultaneously. One-shot per reader instance: the flag is
+            # set before sleeping, so a failed connect that retries does not re-delay, and every
+            # connection after the first is immediate.
 
-        delimiter = _unl_char(
-            options.get(_UNL_DELIMITER_OPTION, _UNL_DEFAULT_DELIMITER),
-            _UNL_DELIMITER_OPTION,
-            allow_empty=False,
-        )
-        escape = _unl_char(
-            options.get(_UNL_ESCAPE_OPTION, _UNL_DEFAULT_ESCAPE),
-            _UNL_ESCAPE_OPTION,
-            allow_empty=True,
-        )
-        if escape and escape == delimiter:
-            # 259: Options '{}' and '{}' must differ
-            raise ValueError(_m(259, _UNL_DELIMITER_OPTION, _UNL_ESCAPE_OPTION))
+            if getattr(self, "_startup_jitter_applied", True):
+                return
+            self._startup_jitter_applied = True
+            try:
+                jitter = float(self.options.get(_CONNECTION_STARTUP_JITTER_OPTION, "0") or 0)
+            except (TypeError, ValueError):
+                jitter = 0.0
+            if jitter > 0:
+                time.sleep(random.uniform(0, jitter))
 
+        def _ensure_connected(self) -> None:
+            # Tests and injected bridges built with ``object.__new__`` already
+            # supply a ready transport and intentionally bypass ``__init__``.
+            if getattr(self, "_connected", True):
+                transport = getattr(self, "transport", None)
+                if not (self.__dict__.get("_connected") and _transport_closed(transport)):
+                    return
+                # The client closed itself under a call that returned: a command done and then
+                # SQ_EXIT, the server ending the session. Taken for connected, the next query
+                # failed, "session is not open", where a caller without a reconnect loop gave up.
+                # Connected again, the slot kept, as after reset_transport.
+                self.reset_transport()
+            with self._connect_lock:
+                if self._connected:
+                    return
+                # Before acquiring a slot -- a jittering reader holds nothing while it waits.
+                self._apply_startup_jitter()
+                bypass_capacity = bool(self._call_flag("bypass_capacity", False))
+                # A reconnect after reset_transport still holds its slot and heartbeat; claiming
+                # another would strand the first, renewed until the process exits. Its connect
+                # failing keeps it too, for the retry: release_connection frees it in the end.
+                held = getattr(self, "_lakebase_slot", None) is not None
+                if not bypass_capacity and not held:
+                    budget = self._call_flag("attempt_budget")
+                    budget = float(budget) if budget else None
+                    # Lakebase can reap the state connection while this bridge sits idle
+                    # between reads, or drop it during a long wait for a slot, which psycopg
+                    # reports only once a query fails: reopen it and claim again. A live
+                    # connection's error is real. The wait as a whole keeps its limit: each
+                    # further claim gets what is left of it, not the whole of it again.
+                    limit = float(
+                        self.options.get(
+                            "connection.wait.timeout.seconds",
+                            str(_DEFAULT_CONNECTION_WAIT_TIMEOUT_SECONDS),
+                        )
+                    )
+                    limit = limit if budget is None else min(limit, budget)
+                    started, remaining = time.monotonic(), budget
+                    # A daemon with no budget of its own waits by turnover: its limit is a
+                    # window without any slot changing hands, begun again at each claim (see
+                    # _acquire_connection_slot), not a span of wall-clock time to share out.
+                    # Given what was left of that time, at least a second, a claim after a
+                    # long wait on a pool turning over failed within that second.
+                    turnover = budget is None and any(
+                        self.options.get(marker) == "true"
+                        for marker in (_DAEMON_SLOT_MARKER_OPTION, _SNAPSHOT_DAEMON_SLOT_MARKER_OPTION)
+                    )
+                    for attempt in range(_SLOT_CLAIM_RECONNECTS + 1):
+                        try:
+                            self._acquire_connection_slot(remaining)
+                            break
+                        except connection_lost_error_types():
+                            connection = getattr(self, "_lakebase_conn", None)
+                            if connection is not None and not connection.closed:
+                                raise
+                            if attempt >= _SLOT_CLAIM_RECONNECTS:
+                                raise
+                            # Closed by the client, it still held its descriptor until collected.
+                            if connection is not None:
+                                with contextlib.suppress(Exception):
+                                    connection.close()
+                            self._lakebase_conn = None
+                            remaining = (
+                                None if turnover else max(limit - (time.monotonic() - started), 1.0)
+                            )
+                try:
+                    self._connect_transport()
+                    if _transport_closed(self.transport):
+                        # A setup command the server ended the session after (SQ_EXIT): a lost
+                        # connection, not one ready.
+                        raise SqliTransportError("Informix ended the SQLI session during setup")
+                    self._connected = True
+                except Exception:
+                    # The session may be open already: a check after the login failed. Not
+                    # closed, it stayed open on the server while its slot went to another
+                    # reader, outside max.concurrent.connections, and release_connection
+                    # skips a bridge that is not connected.
+                    close = getattr(self.transport, "close", None)
+                    if callable(close):
+                        with contextlib.suppress(Exception):
+                            close()
+                    if not held:
+                        self._release_connection_slot()
+                    raise
 
-    class _UnloadEmpty(str):
-        # Docstring: An UNLOAD field that was one escaped space, which is how UNLOAD writes an
-        # empty VARCHAR, NVARCHAR or LVARCHAR (probed on 14.10: ``|\ |`` for '', ``| |`` for
-        # one blank, ``||`` for a NULL). It is the space it decodes to for every other use.
-        pass
+        def _session_probe_failed(self, error: BaseException) -> None:
+            # Docstring: After a session setup statement failed: raise if the connection broke or
+            # its slot's lease was lost; otherwise connect again, since a refused statement ends
+            # the SQLI session. A broken connection is not taken for a refusal: the caller
+            # retries, and the probe runs again on the next connection.
 
+            if isinstance(error, (SqliTransportError, OSError)):
+                raise error
+            lease_lost = getattr(self, "_connection_lease_lost", None)
+            if lease_lost is not None and lease_lost.is_set():
+                raise error
+            close = getattr(self.transport, "close", None)
+            if callable(close):
+                with contextlib.suppress(Exception):
+                    close()
+            connect = getattr(self.transport, "connect", None)
+            if callable(connect):
+                connect()
 
-    def _parse_unload_fields(
-        line: str,
-        *,
-        delimiter: str = _UNL_DEFAULT_DELIMITER,
-        escape: str = _UNL_DEFAULT_ESCAPE,
-        fields: int | None = None,
-    ) -> list[str]:
-        # Docstring: Split one UNLOAD / HPL DELIMITED record into raw field strings.
-        #
-        # Delimited with a single-character field ``delimiter`` (``|`` for UNLOAD) and, when
-        # ``escape`` is non-empty (backslash for UNLOAD), backslash-style escaping: ``<esc>n``/
-        # ``<esc>r``/``<esc>t`` decode to the control chars and ``<esc><other>`` to the literal
-        # char. UNLOAD terminates each record with a trailing delimiter and HPL DELIMITED does
-        # not; both are handled -- a line ending in the delimiter yields no spurious trailing
-        # field (the final ``value`` is empty and dropped) and a line without one still yields
-        # its last field. An empty field is the empty string here -- ``_unload_value`` maps it
-        # to NULL (both writers render NULL as an empty field). An empty ``escape`` disables
-        # escape processing (raw split on the delimiter), for an HPL job that writes no escapes.
+        def _end_ansi_transaction(self, *, rollback: bool = False) -> None:
+            # Docstring: End the transaction an operation's statements opened in an ANSI database,
+            # where every statement opens one and it keeps what it read locked until a COMMIT
+            # WORK. Left open, a CDC shard leader's catalog and log position reads held their
+            # locks on systables and the rest through a whole catch-up, and DDL on the tables
+            # waited. A snapshot's transaction ends itself (_repeatable_read_transaction). A
+            # failed operation's is rolled back.
 
-        values: list[str] = []
-        value: list[str] = []
-        escaped = False
-        # Whether the field so far is one escaped space and nothing else: UNLOAD's form of
-        # an empty VARCHAR or LVARCHAR (see _UnloadEmpty).
-        empty = False
+            lost = self.__dict__.get("_connection_lease_lost")
+            if lost is not None and lost.is_set():
+                # The lease's poisoning closes the session, which ends the transaction: a COMMIT
+                # sent first held the operation lock that poisoning waits for, up to 30 s more.
+                return
+            if self.__dict__.get("_is_ansi_database") and getattr(self.transport, "uncommitted", False):
+                try:
+                    self.transport.execute_command("ROLLBACK WORK" if rollback else "COMMIT WORK")
+                except (SqliProtocolError, OSError):
+                    # A session that broke under it ended its transaction, and the operation
+                    # stands: it read and returned. The next one connects again.
+                    self.reset_transport()
 
-        def field() -> str:
-            return _UnloadEmpty(" ") if empty else "".join(value)
+        def _connect_transport(self) -> None:
+            connect = getattr(self.transport, "connect", None)
+            if connect:
+                connect()
+            self._check_database_locale()
+            # Whether each operation's transaction is the bridge's to end (_end_ansi_transaction):
+            # known only to a snapshot's before, which a shard leader's reader never reads.
+            execute = getattr(self.transport, "execute", None)
+            if (
+                self.__dict__.get("_is_ansi_database") is None
+                and not self.__dict__.get("_ansi_probe_refused")
+                and callable(execute)
+            ):
+                try:
+                    rows = execute(
+                        "SELECT is_ansi FROM sysmaster:sysdatabases WHERE name = ?",
+                        (_sysmaster_database_name(self.config["database"]),),
+                    )
+                    # Unknown where no row says (a restricted view of sysmaster): left for the
+                    # snapshot to ask, which fails on it (47), not taken for a database without.
+                    if len(rows) == 1:
+                        self._is_ansi_database = bool(int(_field(rows[0], "is_ansi", 0)))
+                except (SqliProtocolError, OSError) as error:
+                    self._session_probe_failed(error)
+                    # Refused, not asked again: the refusal ended the session, and each later
+                    # connect opened two, as the locale and newline probes don't.
+                    self._ansi_probe_refused = True
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    pass  # left to the first snapshot to find out, as before
+            # Informix takes a string value as a quoted literal within the statement, and by
+            # default (ALLOW_NEWLINE 0) refuses one that holds a newline with -282, which
+            # also ends the session. A keyset bound or a looked-up key can hold one. The
+            # procedure allows them for this session (probed on 14.10: it must be sent as a
+            # command, and a value with a newline then compares as any other).
+            command = getattr(self.transport, "execute_command", None)
+            if not callable(command):
+                return
+            if not self.__dict__.get("_newline_refused"):
+                try:
+                    command("EXECUTE PROCEDURE ifx_allow_newline('t')")
+                except Exception as error:  # pylint: disable=broad-except
+                    # A refusal ends the session: connect again, and do not ask a second time.
+                    # A broken connection or a lost lease is no refusal: _session_probe_failed
+                    # raises for those, before anything is marked (a lease shutdown closing the
+                    # client shows as "session is not open", which is neither).
+                    self._session_probe_failed(error)
+                    self._newline_refused = True
+                    # 446: Informix did not allow newlines in quoted strings for this session
+                    # ({}); a string value that holds a newline fails with SQL error -282
+                    logging.getLogger(__name__).warning(_m(446, error))
+            # In an ANSI database the probes opened a transaction: ended here, as an operation's
+            # is, so that one connecting outside an operation does not hold its locks. A failure
+            # fails the connect.
+            if self.__dict__.get("_is_ansi_database") and getattr(self.transport, "uncommitted", False):
+                command("COMMIT WORK")
 
-        def escaped_at(index: int) -> bool:
-            # Whether an odd run of escapes precedes line[index], making it data.
-            run = 0
-            while index - run > 0 and line[index - run - 1] == escape:
-                run += 1
-            return run % 2 == 1
+        def _check_database_locale(self) -> None:
+            # Docstring: Fail a DB_LOCALE whose codeset is not the database's.
+            #
+            # The server sends every text in the database's codeset, and the client decodes it
+            # in that of its DB_LOCALE (InformixSqliClient._text_encoding). The default
+            # en_US.819 on a UTF-8 database decodes without an error, every byte being a
+            # Latin-1 character, and lands garbled text. The database's own locale is in
+            # sysmaster. Checked once per bridge; a client without a DB_LOCALE has nothing to
+            # check.
 
-        # The line's own terminator only, where the caller left it on. A newline or carriage
-        # return after an escape is data: an HPL record has no trailing delimiter, so its last
-        # value can end in one, and the record splitter has taken the terminator off already.
-        for terminator in ("\n", "\r"):
-            if line.endswith(terminator) and not (escape and escaped_at(len(line) - 1)):
-                line = line[:-1]
-        for character in line:
-            if escape and escaped:
-                empty = character == " " and not value
-                value.append({"n": "\n", "r": "\r", "t": "\t"}.get(character, character))
-                escaped = False
-            elif escape and character == escape:
-                escaped = True
-            elif character == delimiter:
-                values.append(field())
-                value, empty = [], False
+            if self.__dict__.get("_database_locale_checked"):
+                return
+            configured = getattr(self.transport, "db_locale", None)
+            database = (getattr(self, "config", None) or {}).get("database")
+            execute = getattr(self.transport, "execute", None)
+            if not isinstance(configured, str) or not database or not callable(execute):
+                return
+            try:
+                rows = execute(
+                    "SELECT dbs_collate FROM sysmaster:sysdbslocale WHERE dbs_dbsname = ?",
+                    (_sysmaster_database_name(database),),
+                )
+            except Exception as error:  # pylint: disable=broad-except
+                # A refusal ends the session: connect again, and do not ask a second time.
+                # A broken connection or a lost lease raises first (see above).
+                self._session_probe_failed(error)
+                self._database_locale_checked = True
+                # 456: Could not read the locale of the database from sysmaster ({}); its
+                # text is decoded in the codeset of DB_LOCALE without that check
+                logging.getLogger(__name__).warning(_m(456, error))
+                return
+            row = rows[0] if isinstance(rows, list) and rows else {}
+            actual = str((row.get("dbs_collate") if isinstance(row, dict) else "") or "").strip()
+            if actual:
+                try:
+                    same = (
+                        codecs.lookup(informix_locale_encoding(actual)).name
+                        == codecs.lookup(informix_locale_encoding(configured)).name
+                    )
+                except (LookupError, ValueError, SqliProtocolError):
+                    # A locale name the connector has no codec for: no telling whether it is
+                    # DB_LOCALE's codeset under another name, so it is not refused.
+                    same = True
+                if not same:
+                    # 455: DB_LOCALE is '{}' but database '{}' has the locale '{}': set DB_LOCALE
+                    # to it, since Informix sends the database's text in its codeset
+                    raise InformixError(_m(455, configured, database, actual))
+            self._database_locale_checked = True
+
+        @staticmethod
+        def _connection_identity_from(source: dict[str, Any]) -> str:
+            # Docstring: Identify the Informix endpoint whose capacity is being shared.
+            #
+            # Deliberately excludes the database name: capacity is a property of the
+            # server process, so every database on one server draws from one pool.
+            #
+            # Takes the mapping so a holder (which has a parsed ``config``) and a waiter
+            # (which has only ``options``) derive the *same* identity. They must: the
+            # holder publishes the backlog hint and the waiter reads it, so a divergence
+            # here would leave every hint silently unreadable rather than failing
+            # loudly.
+
+            return "\0".join(
+                (
+                    str(source.get("hostname", "")).strip().rstrip(".").casefold(),
+                    str(int(source.get("port", 9088) or 9088)),
+                    str(source.get("server", "")).strip().casefold(),
+                )
+            )
+
+        def _connection_identity(self) -> str:
+            return self._connection_identity_from(getattr(self, "config", None) or self.options)
+
+        def _lakebase(self) -> Any:
+            # Docstring: Return this process's Lakebase state handle, provisioning on first use.
+
+            existing = getattr(self, "_lakebase_state", None)
+            if existing is not None:
+                return existing
+            state = LakebaseState(self.options, self._connection_identity())
+            state.provision()
+            self._lakebase_state = state
+            return state
+
+        def _lakebase_connection(self) -> Any:
+            # Docstring: Return a per-bridge Postgres connection, reconnecting if it has died.
+            #
+            # One connection per bridge rather than a pool: a bridge serves a single
+            # table's reads sequentially, and the endpoint permits 450 connections
+            # (measured), which is ample for a pipeline's flows.
+
+            connection = _open_state_connection(getattr(self, "_lakebase_conn", None))
+            if connection is not None:
+                return connection
+            connection = self._lakebase().connect()
+            self._lakebase_conn = connection
+            return connection
+
+        def _lakebase_namespace(self) -> str:
+            # Docstring: Namespace every row by the Informix endpoint sharing the capacity.
+
+            return hashlib.sha256(self._connection_identity().encode()).hexdigest()[:24]
+
+        def _connection_hints_enabled(self) -> bool:
+            # Parsed as every other flag is: "False", "0" and "no" turned it off too.
+            return _option_bool(self.options, "connection.backlog.hint.enabled", True)
+
+        def _publish_connection_backlog_hint(self) -> None:
+            # Docstring: Record the endpoint's current log position for waiters to read.
+            #
+            # Called by a reader that still holds a slot, which is the only participant
+            # able to ask the server anything. One monotonic upsert: ``GREATEST`` makes
+            # concurrent publications converge, so every holder may publish and the
+            # value can never regress -- no per-quantum election is needed.
+            #
+            # Advisory. Every failure is swallowed, because a missing hint only degrades
+            # waiters to the unprioritised behaviour they had before hints existed and
+            # must never fail a read that otherwise succeeded.
+
+            if not self._connection_hints_enabled():
+                return
+            try:
+                publish_backlog_hint(
+                    self._lakebase_connection(),
+                    self._lakebase_namespace(),
+                    _LAKEBASE_ENDPOINT_HINT_KEY,
+                    self.current_lsn(),
+                )
+            except Exception:
+                # 15: Informix backlog hint publication failed
+                logging.getLogger(__name__).debug(_m(15), exc_info=True)
+
+        @classmethod
+        def _read_connection_backlog_hint_at(cls, options: dict[str, str]) -> int | None:
+            # Docstring: Return the published endpoint log position from Postgres, or None.
+            #
+            # Called by a *waiter*, which holds no slot and has no bridge, so it cannot
+            # reuse a bridge's connection. The handle is cached per process and keyed by
+            # endpoint identity; a waiter reads once per sweep, so one shared connection
+            # per process is enough.
+            #
+            # Advisory, so every failure yields None and the caller falls back to
+            # unprioritised waiting rather than failing.
+
+            identity = cls._connection_identity_from(options)
+            namespace = hashlib.sha256(identity.encode()).hexdigest()[:24]
+            key = None
+            try:
+                with _lakebase_waiter_lock():
+                    # Keyed by the endpoint and what the state was provisioned for: the
+                    # project, database and a digest of the password. By the endpoint alone a
+                    # warm process kept the state of an old lakebase.password or project, and
+                    # every sweep failed its login until the process ended.
+                    fresh = LakebaseState(options, identity)
+                    key = (namespace, *fresh._provision_key())
+                    state = _LAKEBASE_WAITER_STATE.get(key)
+                    if state is None:
+                        state = fresh
+                        state.provision()
+                        _LAKEBASE_WAITER_STATE[key] = state
+                    connection = _open_state_connection(_LAKEBASE_WAITER_CONNECTION.get(key))
+                    if connection is None:
+                        connection = state.connect()
+                        _LAKEBASE_WAITER_CONNECTION[key] = connection
+                    hints = read_backlog_hints(
+                        connection, namespace, max_age_seconds=_CONNECTION_HINT_MAX_AGE_SECONDS
+                    )
+                return hints.get(_LAKEBASE_ENDPOINT_HINT_KEY)
+            except Exception:
+                with _lakebase_waiter_lock():
+                    # Drop a connection that may be broken so the next read reopens, and the
+                    # state it came from: the next one provisions again, from the process's
+                    # cache when nothing changed.
+                    broken = _LAKEBASE_WAITER_CONNECTION.pop(key, None)
+                    _LAKEBASE_WAITER_STATE.pop(key, None)
+                if broken is not None:
+                    with contextlib.suppress(Exception):
+                        broken.close()
+                # 16: Informix Lakebase backlog hint read failed
+                logging.getLogger(__name__).debug(_m(16), exc_info=True)
+                return None
+
+        def _daemon_connection_reservation(self, slot_count: int) -> int:
+            reservation = int(
+                self.options.get(
+                    _DAEMON_RESERVATION_OPTION,
+                    str(_DEFAULT_DAEMON_CONNECTION_RESERVATION),
+                )
+            )
+            if not 0 <= reservation < slot_count:
+                # At slot_count a daemon could never claim a slot at all, stranding the
+                # sharded CDC session and the snapshot drain permanently.
+                # 17: Option '{}' must be >= 0 and < max.concurrent.connections ({})
+                raise ValueError(_m(17, _DAEMON_RESERVATION_OPTION, slot_count))
+            # A 0 (unset) reservation reserves a third of the pool by default (rounded up to
+            # at least 1 whenever the pool has 2+ slots, 0 only for a single-slot pool), so a
+            # fresh consumer bootstrap read always has slots the daemons cannot pin. Set a
+            # positive value to give the daemons more of the pool (down to reserving a single
+            # slot); a single-slot pool reserves nothing because it cannot spare one. Resolved
+            # through the shared helper so the snapshot-reader-thread default tracks the same value.
+            return _resolve_daemon_reservation(self.options, slot_count)
+
+        def _snapshot_daemon_connection_reservation(self, slot_count: int) -> int:
+            # Docstring: Floor for the snapshot-drain daemon: one band below the CDC daemon.
+            #
+            # The CDC daemon is deferrable and floored at ``daemon.connection.reservation``;
+            # a drain is bootstrap work that must make progress, so it sits ``snapshot.reader
+            # .threads`` slots lower, giving it that many slots the CDC daemon cannot claim.
+            # The band below it (``daemon.connection.reservation - snapshot.reader.threads``
+            # slots) stays reachable only by consumer bootstrap reads at floor 0. When the
+            # pool cannot spare a private drain band the floor collapses to 0, where the drain
+            # still reaches the CDC-free low slots (consumer reads release per microbatch, so
+            # those slots churn) -- it simply loses its dedicated headroom.
+
+            daemon_reservation = self._daemon_connection_reservation(slot_count)
+            # Reserve a band exactly as wide as the number of drain workers the pool will
+            # actually spawn -- resolved through the same module helper the connector's
+            # _snapshot_reader_thread_count uses, so a pool-relative default
+            # (max.concurrent.connections // 3) and an explicit override both stay in lockstep
+            # with the reservation. A flat constant here would under-reserve once the default
+            # scales with the pool.
+            threads = _resolve_snapshot_reader_threads(self.options)
+            return max(0, daemon_reservation - threads)
+
+        def _connection_sweep_rank_scale(self) -> float:
+            # Docstring: Shrink the gap between acquisition sweeps for a further-behind reader.
+            #
+            # The connector publishes the rank alongside the attempt budget, so this
+            # needs no offset access of its own. Returns 1.0 when no rank is present,
+            # which leaves the cadence byte-identical to the pre-rank behaviour.
+            #
+            # Linear between 1.0 (unranked) and ``_SLOT_SWEEP_RANK_FLOOR`` (top rank).
+            # Bounded deliberately: a freed slot goes to whoever sweeps next, so halving
+            # the gap is enough to bias that race, while an unbounded shrink would
+            # reintroduce exactly the metadata storm the wide interval exists to prevent.
+
+            raw = self._call_flag("attempt_rank", 0)
+            if not raw:
+                return 1.0
+            try:
+                rank = int(raw)
+            except (TypeError, ValueError):
+                return 1.0
+            top = _CONNECTION_BACKLOG_RANK_LEVELS - 1
+            if rank <= 0 or top <= 0:
+                return 1.0
+            fraction = min(1.0, rank / top)
+            return 1.0 - (1.0 - _SLOT_SWEEP_RANK_FLOOR) * fraction
+
+        def _connection_waiter_class(self) -> int:
+            # Docstring: The requester class this reader enqueues under for the round-robin policy.
+            #
+            # Derived from the private slot markers already on the reader's options, checked
+            # daemon-first so a daemon reader is never misclassified as a plain consumer. The
+            # class only interleaves the queue; it does not change which slots a reader may
+            # claim (that is the reservation ``floor``).
+
+            if self.options.get(_SNAPSHOT_DAEMON_SLOT_MARKER_OPTION) == "true":
+                return _SLOT_CLASS_SNAPSHOT_DAEMON
+            if self.options.get(_DAEMON_SLOT_MARKER_OPTION) == "true":
+                return _SLOT_CLASS_CDC_DAEMON
+            return _SLOT_CLASS_CONSUMER
+
+        # pylint: disable-next=too-many-statements
+        def _acquire_connection_slot(self, budget_seconds: float | None = None) -> None:
+            # Docstring: Claim a capacity slot from Postgres.
+            #
+            # Structurally the same wait loop as the Volume path -- the same timeout,
+            # the same rank-scaled cadence, the same reservation floor -- but each pass
+            # is a single atomic statement instead of a per-slot ``mkdir`` sweep, so
+            # there is no fence to check afterwards and no partial claim to unwind.
+
+            namespace = self._lakebase_namespace()
+            slot_count = int(
+                self.options.get(
+                    "max.concurrent.connections",
+                    str(_DEFAULT_MAX_CONCURRENT_CONNECTIONS),
+                )
+            )
+            floor = 0
+            # The sharded CDC daemon draws from the same pool but, unlike a consumer read,
+            # never releases per microbatch: a busy CDC shard re-reads in a tight loop. With
+            # ``cdc.shared.reader.threads`` threads on each of two channels, it can pin every
+            # slot and starve a fresh consumer bootstrap read (which then times out and fails
+            # the query). Floor it above the daemon reservation so those low slots stay
+            # reachable by consumer reads.
+            is_cdc_daemon = self.options.get(_DAEMON_SLOT_MARKER_OPTION) == "true"
+            if is_cdc_daemon:
+                floor = max(floor, self._daemon_connection_reservation(slot_count))
+            # The snapshot-drain daemon also holds its slot for the whole scan, but it is
+            # bootstrap work that must finish to unblock its consumer -- so it floors *below*
+            # the CDC daemon into a band the CDC daemon cannot claim, rather than sharing the
+            # CDC floor and being starved by a saturated CDC daemon.
+            is_snapshot_daemon = self.options.get(_SNAPSHOT_DAEMON_SLOT_MARKER_OPTION) == "true"
+            if is_snapshot_daemon:
+                floor = max(floor, self._snapshot_daemon_connection_reservation(slot_count))
+            connection_wait_timeout = float(
+                self.options.get(
+                    "connection.wait.timeout.seconds",
+                    str(_DEFAULT_CONNECTION_WAIT_TIMEOUT_SECONDS),
+                )
+            )
+            if budget_seconds is not None:
+                connection_wait_timeout = min(connection_wait_timeout, budget_seconds)
+            sweep_scale = self._connection_sweep_rank_scale()
+            sweep_min = _LAKEBASE_SWEEP_MIN_SECONDS * sweep_scale
+            sweep_max = _LAKEBASE_SWEEP_MAX_SECONDS * sweep_scale
+            connection = self._lakebase_connection()
+            # Capacity is the row count, so the rows must exist before the first
+            # claim. Seeding is idempotent and only ever adds rows, and both writes change
+            # nothing until the limit does, so a bridge makes them once per limit rather
+            # than on every claim. Both commit before the claim, so a claim that gives up
+            # leaves them in place.
+            seeded = (namespace, slot_count)
+            if getattr(self, "_seeded_connection_limit", None) != seeded:
+                seed_slots(connection, namespace, slot_count)
+                publish_connection_limit(
+                    connection, namespace, slot_count, _CONNECTION_LIMIT_CONFIG_VERSION
+                )
+                self._seeded_connection_limit = seeded
+            owner = secrets.token_hex(16)
+            deadline = time.monotonic() + connection_wait_timeout
+            # Slot-wait liveness (the two daemon roles). A daemon is not a consumer microbatch: it must
+            # not fail merely because the pool is *full* -- only when it is *wedged*. So its deadline is
+            # a liveness watchdog keyed on the pool's progress token: as long as slots keep being
+            # claimed, or the snapshot drains holding them keep staging pages (the token advances --
+            # other work is going on and will recycle capacity), reset the deadline; give up only
+            # after a whole window with neither. The snapshot drain additionally pings its
+            # waiting consumer each turnover. The CDC shard daemon uses the same watchdog so it holds
+            # its queue ticket long enough for the round-robin rotation to reach it -- a round is paid
+            # in turnover, not wall-clock -- rather than failing fast on a short budget and re-queuing
+            # at the back; on a genuine wedge it gives up and its consumers degrade to direct reads.
+            # Other callers keep the plain deadline (a consumer that cannot get a slot should fail its
+            # microbatch and retry, not wait out a backfill).
+            liveness = is_snapshot_daemon or is_cdc_daemon
+            progress_token = pool_progress_token(connection, namespace) if liveness else None
+            # Fair queue: enqueue a ticket so acquisition waits its turn instead of a raw race,
+            # then heartbeat it each sweep and drop it the moment we win or give up. The ticket
+            # carries this reader's requester class so the round-robin policy can interleave
+            # classes.
+            ticket_id = enqueue_waiter(
+                connection,
+                namespace,
+                owner,
+                floor=floor,
+                ceiling=slot_count,
+                waiter_class=self._connection_waiter_class(),
+            )
+            try:
+                while True:
+                    # Renew our place and reap any crashed/timed-out waiters so a dead ticket
+                    # cannot block us; a lost state connection here is transient, so let it
+                    # surface and be retried by the normal reconnect path. If our own ticket
+                    # was reaped (a stall longer than the waiter TTL between two sweeps), take
+                    # a fresh one: acquisition grants only to a live ticket, so sweeping on with
+                    # a dead one could never win. The new ticket joins the back of its class's
+                    # rotation, which is the fair outcome for a waiter that went dark.
+                    if not heartbeat_waiter(
+                        connection, namespace, ticket_id, waiter_ttl=_LAKEBASE_WAITER_TTL_SECONDS
+                    ):
+                        # 18: Informix connection-slot waiter ticket {} was reaped; re-enqueuing
+                        logging.getLogger(__name__).warning(
+                            _m(18, ticket_id),
+                        )
+                        ticket_id = enqueue_waiter(
+                            connection,
+                            namespace,
+                            owner,
+                            floor=floor,
+                            ceiling=slot_count,
+                            waiter_class=self._connection_waiter_class(),
+                        )
+                    # The lease runs from the claim's renewed_at, no earlier than this.
+                    claimed_at = time.monotonic()
+                    slot = acquire_slot(
+                        connection,
+                        namespace,
+                        owner,
+                        slot_count=slot_count,
+                        floor=floor,
+                        lease_seconds=_CONNECTION_SLOT_LEASE_SECONDS,
+                        ticket_id=ticket_id,
+                        waiter_ttl=_LAKEBASE_WAITER_TTL_SECONDS,
+                        waiter_class=self._connection_waiter_class(),
+                        num_classes=_SLOT_CLASS_COUNT,
+                    )
+                    if slot is not None:
+                        self._connection_slot = f"slot-{slot.slot_id:04d}"
+                        self._lakebase_slot = slot
+                        # Work counts for the lease it was done under (note_progress).
+                        self._slot_progressed = False
+                        stop = threading.Event()
+                        # Told which lease it was: a later read's is not this heartbeat's to end.
+                        lost = functools.partial(self._poison_connection_slot_lease, slot, stop)
+                        heartbeat = threading.Thread(
+                            target=self._heartbeat_connection_slot,
+                            args=(slot, stop, lost, claimed_at),
+                            daemon=True,
+                            name="informix-lakebase-slot-heartbeat",
+                        )
+                        self._connection_slot_heartbeat_stop = stop
+                        self._connection_slot_heartbeat = heartbeat
+                        try:
+                            heartbeat.start()
+                        except BaseException:
+                            # Not started (out of threads or memory): the slot goes back now,
+                            # not with a lease no one renews while the bridge takes itself for
+                            # its holder and connects outside the limit.
+                            self._release_connection_slot()
+                            raise
+                        return
+                    if liveness:
+                        # Poll the turnover token: if any slot was claimed, or a drain holding one
+                        # did work, since the last sweep the pool is busy and will free capacity,
+                        # so extend the window and tell the consumer's watchdog the drain is still
+                        # live. If it is frozen, fall through to the deadline check -- the pool is
+                        # genuinely wedged.
+                        token = pool_progress_token(connection, namespace)
+                        if token != progress_token:
+                            progress_token = token
+                            deadline = time.monotonic() + connection_wait_timeout
+                            if self._slot_wait_liveness is not None:
+                                self._slot_wait_liveness()
+                    if time.monotonic() >= deadline:
+                        if liveness:
+                            # 19: Timed out waiting for an Informix connection-capacity slot: the pool
+                            # made no progress for {:g}s (no slot was claimed, and no snapshot drain
+                            # holding one staged a page or read its table's changes), so capacity is
+                            # wedged rather than merely busy. Raise connection.wait.timeout.seconds or
+                            # max.concurrent.connections, or reduce concurrent daemon/consumer load.
+                            raise ConnectionCapacityUnavailable(_m(19, connection_wait_timeout))
+                        # 20: Timed out waiting for an Informix connection-capacity slot after {:g}
+                        # seconds
+                        raise ConnectionCapacityUnavailable(_m(20, connection_wait_timeout))
+                    time.sleep(random.uniform(sweep_min, sweep_max))
+            finally:
+                # Drop our ticket whether we won, timed out, or errored -- a lingering ticket
+                # would wrongly hold back younger waiters until it aged out. Best-effort: a
+                # dequeue failure must never mask a successful acquire or the real timeout.
+                # A statement that failed left the transaction aborted, so the dequeue failed
+                # too and the ticket held younger waiters back until it aged out: roll back.
+                try:
+                    self._give_back_ticket(connection, namespace, ticket_id)
+                except Exception:  # noqa: BLE001 - ticket ages out via the reaper anyway
+                    # 21: snapshot slot waiter dequeue failed
+                    logging.getLogger(__name__).debug(_m(21), exc_info=True)
+
+        def _give_back_ticket(self, connection: Any, namespace: str, ticket_id: int) -> None:
+            # Docstring: Dequeue a slot waiter's ticket, on a connection of its own when the
+            # wait's dropped: given back on that, the ticket stayed live until it aged out, and
+            # the wait taken up again queued behind it, as did every waiter of its class. Not
+            # the bridge's: reopened as that, the claim took the drop for an error on a live
+            # connection, and failed the read instead of claiming again.
+
+            live = _open_state_connection(connection)
+            if live is not None:
+                dequeue_waiter(live, namespace, ticket_id)
+                return
+            spare = self._lakebase().connect()
+            try:
+                dequeue_waiter(spare, namespace, ticket_id)
+            finally:
+                with contextlib.suppress(Exception):
+                    spare.close()
+
+        def note_progress(self) -> None:
+            # Docstring: Count work done holding this bridge's slot as the pool's progress, at
+            # the lease's next renewal (see _POOL_PROGRESS_TOKEN): a reader waiting for a slot
+            # behind a long snapshot drain then sees a busy pool, not a wedged one.
+
+            if getattr(self, "_lakebase_slot", None) is not None:
+                self._slot_progressed = True
+
+        def _heartbeat_connection_slot(
+            self,
+            slot: Any,
+            stop: threading.Event,
+            on_lease_lost: Callable[[], None] | None = None,
+            claimed_at: float | None = None,
+        ) -> None:
+            # Docstring: Renew a Postgres lease until released, poisoning it if renewal fails.
+            #
+            # Uses its own connection: the bridge's connection is busy serving reads,
+            # and psycopg connections are not safe to share across threads.
+
+            def report_lease_lost() -> None:
+                # Mirrors the Volume heartbeat: a lease whose owner is already
+                # releasing must not be poisoned, or the releaser (which sets ``stop``
+                # then joins this thread) and the poisoner (which wants the owner's
+                # operation lock) would wait on each other.
+                if stop.is_set() or on_lease_lost is None:
+                    return
+                on_lease_lost()
+
+            connection: Any = None
+            # The lease runs from its last renewal: Postgres frees the slot for another
+            # reader that long after renewed_at. Timed from the first failed renewal instead,
+            # at least a heartbeat later, the transport outlived the lease by up to a minute.
+            # Each renewal counts from when it began: Postgres stamps renewed_at as it runs, so
+            # timed from its return, a slow one overstated the lease left by its round trip.
+            # The first from the claim's start (``claimed_at``), else from here.
+            renewed = time.monotonic() if claimed_at is None else claimed_at
+            wait = _CONNECTION_SLOT_HEARTBEAT_SECONDS
+            try:
+                while not stop.wait(wait):
+                    wait = _CONNECTION_SLOT_HEARTBEAT_SECONDS
+                    try:
+                        if connection is None or connection.closed:
+                            # No longer than the lease has left, or a connect waiting out its
+                            # own timeout outlived it.
+                            left = _CONNECTION_SLOT_LEASE_SECONDS - (time.monotonic() - renewed)
+                            connection = self._lakebase().connect(timeout=max(1.0, left))
+                        # Taken before the renewal, so work done during it counts at the next.
+                        progressed = getattr(self, "_slot_progressed", False)
+                        self._slot_progressed = False
+                        attempt = time.monotonic()
+                        try:
+                            held = (
+                                heartbeat_slot(connection, slot, progressed=True)
+                                if progressed
+                                else heartbeat_slot(connection, slot)
+                            )
+                        except BaseException:
+                            # Counted at the renewal that succeeds.
+                            self._slot_progressed = self._slot_progressed or progressed
+                            raise
+                        if not held:
+                            # The guard rejected us: the lease was reclaimed and now
+                            # belongs to someone else. Nothing to retry.
+                            report_lease_lost()
+                            return
+                        renewed = attempt
+                        # The next due from when this one began, as the lease counts: a whole
+                        # heartbeat from a slow renewal's return began the next after Postgres
+                        # could free the slot.
+                        wait = max(0.0, renewed + _CONNECTION_SLOT_HEARTBEAT_SECONDS - time.monotonic())
+                    except Exception:
+                        now = time.monotonic()
+                        try:
+                            if connection is not None:
+                                connection.close()
+                        except Exception:
+                            pass
+                        connection = None
+                        # A transient error must not drop a healthy lease, but once the next
+                        # renewal would come after the lease has run out, another reader may
+                        # reclaim the slot first, so the transport has to go now.
+                        if now - renewed + _CONNECTION_SLOT_HEARTBEAT_SECONDS >= (
+                            _CONNECTION_SLOT_LEASE_SECONDS
+                        ):
+                            # 22: Informix Lakebase slot not renewed for {:.0f}s, and its lease runs
+                            # out before the next renewal; treating the lease as lost: {}
+                            logging.getLogger(__name__).warning(
+                                _m(22, now - renewed, slot),
+                                exc_info=True,
+                            )
+                            report_lease_lost()
+                            return
+                        # 23: Informix Lakebase slot renewal failed; will retry
+                        logging.getLogger(__name__).debug(_m(23), exc_info=True)
+            finally:
+                if connection is not None:
+                    try:
+                        connection.close()
+                    except Exception:
+                        pass
+
+        def _release_connection_slot(self, *, release: bool = True) -> None:
+            # Docstring: Free a Postgres lease, tolerating a lease already reclaimed.
+            #
+            # ``release=False`` only lets the lease go here: a poisoned one, which another
+            # reader reclaimed (its release is a no-op, by the epoch guard) or which renewals
+            # could no longer reach (it expires within a heartbeat).
+
+            slot = getattr(self, "_lakebase_slot", None)
+            # Stop the heartbeat before releasing, and clear the handles first so a
+            # re-entrant release cannot signal the same thread twice. Without this the
+            # thread outlives the lease it was renewing: the slot is freed, another
+            # reader claims it and bumps the epoch, and the stale heartbeat's next
+            # renewal is rejected -- which it correctly reports as a lost lease,
+            # poisoning a transport whose owner had already finished with it.
+            stop = getattr(self, "_connection_slot_heartbeat_stop", None)
+            heartbeat = getattr(self, "_connection_slot_heartbeat", None)
+            self._connection_slot_heartbeat_stop = None
+            self._connection_slot_heartbeat = None
+            if stop is not None:
+                # Under the lock a heartbeat reports a lost lease with: once set, it reports none.
+                with getattr(self, "_lease_signal_lock", None) or contextlib.nullcontext():
+                    stop.set()
+            if (
+                heartbeat is not None
+                and heartbeat is not threading.current_thread()
+                and heartbeat.ident is not None
+            ):
+                # Returns as soon as the thread exits, so an ordinary release pays
+                # nothing. The bound matters only if a renewal is mid-flight, and the
+                # epoch guard makes a late renewal harmless anyway. One never started is
+                # not joined: that raised, before the slot was let go.
+                heartbeat.join(timeout=_CONNECTION_SLOT_JOIN_SECONDS)
+            if slot is None:
+                return
+            self._lakebase_slot = None
+            # release_connection publishes a backlog hint only while a slot is held.
+            self._connection_slot = None
+            if not release:
+                return
+            try:
+                try:
+                    release_slot(self._lakebase_connection(), slot)
+                except Exception:  # pylint: disable=broad-except
+                    # Reaped while the read ran (the lease heartbeat has its own connection), or
+                    # left in a failed transaction by the advisory backlog-hint write: release
+                    # over a fresh one.
+                    stale, self._lakebase_conn = getattr(self, "_lakebase_conn", None), None
+                    with contextlib.suppress(Exception):
+                        stale.close()
+                    release_slot(self._lakebase_connection(), slot)
+            except Exception:
+                # Releasing is best effort: the lease expires on its own, so a failed
+                # release costs one slot for one lease period rather than a stranded
+                # slot as it did on the Volume.
+                # 24: Informix could not release Lakebase connection slot {}; its lease will expire
+                # instead
+                logging.getLogger(__name__).warning(
+                    _m(24, slot),
+                    exc_info=True,
+                )
+
+        def _poison_connection_slot_lease(
+            self, slot: Any = None, stop: threading.Event | None = None
+        ) -> None:
+            # Docstring: Abandon a lease that can no longer be renewed, closing the transport.
+            #
+            # Called from the heartbeat when renewal is rejected or fails persistently.
+            # The reader has provably lost its capacity slot, so continuing to use the
+            # SQLI connection would exceed the configured concurrency: another reader
+            # already owns the slot. Nothing here is Volume-specific -- it is about the
+            # Informix transport and the operation in flight on it. ``slot`` and ``stop`` are
+            # the heartbeat's: a slot released meanwhile is left alone, and so is one claimed
+            # since, which is another read's.
+
+            def superseded() -> bool:
+                held = getattr(self, "_lakebase_slot", None)
+                return slot is not None and ((stop is not None and stop.is_set()) or held is not slot)
+
+            lease_lost = getattr(self, "_connection_lease_lost", None)
+            # Checked and published as one, against a release stopping this heartbeat: one
+            # that checked first and published after release_connection had cleared the loss
+            # left it standing for the next read, whose first operation then failed on it.
+            with getattr(self, "_lease_signal_lock", None) or contextlib.nullcontext():
+                if superseded():
+                    return
+                if lease_lost is not None:
+                    # Publish loss before waiting. The active operation can finish its
+                    # bounded socket work, but its wrapper must discard the result.
+                    lease_lost.set()
+            operation_lock = getattr(self, "_operation_lock", None)
+            context: Any = contextlib.nullcontext()
+            # Whether an operation is still in flight when the transport is closed under it.
+            in_flight = False
+            if operation_lock is not None:
+                # Bound the wait for the active operation. The lease is already
+                # published as lost, so the operation's wrapper will discard its result
+                # regardless; what remains is closing the transport and freeing the
+                # slot. Waiting without a bound risks pairing with a releaser that is
+                # joining this thread. The guard in the heartbeat covers the ordinary
+                # release, and this covers the residue: a reader whose operation
+                # outlives the lease still gets its transport closed and slot freed
+                # here rather than leaving the lease poisoned indefinitely.
+                # Taken with a time limit and handed to the stack below, which a with cannot do.
+                # pylint: disable-next=consider-using-with
+                if operation_lock.acquire(timeout=_POISON_OPERATION_LOCK_SECONDS):
+                    context = contextlib.ExitStack()
+                    context.callback(operation_lock.release)
+                else:
+                    in_flight = True
+                    # 25: Informix connection-slot lease loss could not take the operation lock within
+                    # {:.0f}s; closing the transport while an operation is still in flight: {}
+                    logging.getLogger(__name__).warning(
+                        _m(25, _POISON_OPERATION_LOCK_SECONDS, getattr(self, "_connection_slot", None)),
+                    )
+            with context:
+                with self._connect_lock:
+                    if superseded():
+                        # Released while this waited for the operation lock: release_connection
+                        # closed the transport and cleared the loss, unless it ran before the loss
+                        # was set. A slot held now is a later read's, its transport too.
+                        if lease_lost is not None and getattr(self, "_lakebase_slot", None) is None:
+                            lease_lost.clear()
+                        return
+                    # 26: Informix connection-slot lease renewal failed persistently; closing SQLI
+                    # transport after the active operation exits
+                    logging.getLogger(__name__).error(_m(26))
+                    self._connected = False
+                    if in_flight and lease_lost is not None:
+                        # The operation still running must find the lease lost when it ends,
+                        # or it would return a result read without a slot, or take the closed
+                        # socket for a network drop and retry in place. Said before the
+                        # close: the close is what wakes that operation, and it looks at once.
+                        self._lease_loss_unseen = True
+                    try:
+                        close = getattr(self.transport, "close", None)
+                        if close is not None and in_flight:
+                            # Under an operation still reading: the socket is shut down
+                            # first, which is what wakes it (see InformixSqliClient.close).
+                            try:
+                                close(abrupt=True)
+                            except TypeError:  # a transport whose close takes no such word
+                                close()
+                        elif close is not None:
+                            close()
+                    except Exception:
+                        # 27: Failed to close SQLI transport after connection-slot lease loss
+                        logging.getLogger(__name__).warning(
+                            _m(27),
+                            exc_info=True,
+                        )
+                    finally:
+                        # Let go without Postgres I/O: a release of this lease is a no-op or
+                        # can't reach Lakebase, and here it ran under the bridge's locks.
+                        self._release_connection_slot(release=False)
+                        # With an operation in flight the loss stands until one has seen it.
+                        if lease_lost is not None and not in_flight:
+                            lease_lost.clear()
+
+        @classmethod
+        def _remove_connection_slot_tree(cls, path: str) -> None:
+            parent, name = os.path.split(path)
+            parts = os.path.normpath(path).split(os.sep)
+            if len(parts) >= 5 and parts[1] == "Volumes":
+                root = os.path.join(os.sep, *parts[1:5])
+                descriptor = _open_state_directory(root, parent)
             else:
-                empty = False
-                value.append(character)
-        if escape and escaped:
-            # 452: An UNLOAD record ends in a lone escape character '{}': the extract is cut
-            # short, or was written with another escape
-            raise InformixError(_m(452, escape))
-        # Short of ``fields``, an empty final field is real: HPL writes no trailing delimiter,
-        # so a NULL last column leaves the record ending in a delimiter, as UNLOAD's does.
-        if value or (fields is not None and len(values) < fields):
-            values.append(field())
-        return values
+                flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                descriptor = os.open(parent or ".", flags)
+            try:
+                info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                if not stat.S_ISDIR(info.st_mode):
+                    os.unlink(name, dir_fd=descriptor)
+                    return
+                _remove_candidate_tree_at(descriptor, name)
+                os.rmdir(name, dir_fd=descriptor)
+            finally:
+                os.close(descriptor)
 
+        def release_connection(self) -> None:
+            # Docstring: Release a finite worker poll's SQLI session without discarding metadata.
 
-    def _unload_float(text: str, type_name: str, single: bool) -> float:
-        # Docstring: An UNLOAD float field; a SMALLFLOAT's in its 32 bits, as SQLI and CDC give it,
-        # not the 9 digits UNLOAD writes (0.1 as 0.100000001): HASH read those digits, and a
-        # SMALLFLOAT key hashed apart from its CDC changes. A finite one past 32 bits is no
-        # SMALLFLOAT's.
+            operation_lock = getattr(self, "_operation_lock", None)
+            context = operation_lock if operation_lock is not None else contextlib.nullcontext()
+            with context:
+                with self._connect_lock:
+                    # Both locks held: no operation runs and no lease shutdown is under way,
+                    # so a lost lease left standing has nobody left to see it. Taken down
+                    # here, or the next read's first operation would fail on it before it
+                    # could claim a slot.
+                    lease_lost = getattr(self, "_connection_lease_lost", None)
+                    lost = lease_lost is not None and lease_lost.is_set()
+                    if lease_lost is not None:
+                        lease_lost.clear()
+                    self._lease_loss_unseen = False
+                    if not self._connected:
+                        self._release_connection_slot()
+                        self._clear_released_lease_loss()
+                        return
+                    # Publish the backlog hint here: this is the last point at which
+                    # the connection is still live *and* the slot is still held, which
+                    # is exactly the position a waiter cannot reach. Advisory, so it
+                    # must never turn a completed read into a failed one. Not with the lease
+                    # lost: the slot is another reader's, and the hint's read of the current
+                    # LSN was a query outside max.concurrent.connections. Nor on a client that
+                    # closed itself: the read reconnected it, a login to close at once, holding
+                    # the slot and both locks, on every failed read of an outage.
+                    slot = getattr(self, "_connection_slot", None)
+                    if slot is not None and not lost and not _transport_closed(self.transport):
+                        self._publish_connection_backlog_hint()
+                    try:
+                        close = getattr(self.transport, "close", None)
+                        if close:
+                            close()
+                    finally:
+                        self._connected = False
+                        self._release_connection_slot()
+                        self._clear_released_lease_loss()
 
-        value = float(text)
-        if math.isinf(value) and "inf" not in text.lower():
-            # A number past a double's range, read as infinity: 1e400 passed for "inf".
-            # 470: UNLOAD value {!r} in snapshot.source is not a finite number, which no
-            # Informix {} column holds
-            raise InformixError(_m(470, text, type_name))
-        if not single or not math.isfinite(value):
-            return value
-        rounded = _float32(value) if abs(value) < 3.5e38 else math.inf
-        if not math.isfinite(rounded):
-            # 470: UNLOAD value {!r} in snapshot.source is not a finite number, which no
-            # Informix {} column holds
-            raise InformixError(_m(470, text, type_name))
-        return rounded
+        def _clear_released_lease_loss(self) -> None:
+            # Docstring: Clear a lost lease a heartbeat published before the release stopped it.
+            #
+            # release_connection clears the loss on entry, but the heartbeat it then stops
+            # may have published one in between. Once the stop is set (under the same lock)
+            # it publishes none, so clearing after the release leaves nothing standing.
+
+            lease_lost = getattr(self, "_connection_lease_lost", None)
+            with getattr(self, "_lease_signal_lock", None) or contextlib.nullcontext():
+                if lease_lost is not None:
+                    lease_lost.clear()
+                self._lease_loss_unseen = False
+
+        def reset_transport(self) -> None:
+            # Docstring: Drop a dead SQLI transport but keep the connection slot held.
+            #
+            # Used to recover from a mid-read connection drop: close the (already
+            # broken) transport and mark the bridge disconnected so the next
+            # ``_ensure_connected`` reconnects, *without* releasing and re-acquiring
+            # the connection slot. Releasing the slot here would reintroduce capacity
+            # contention on what is a transient network blip, and the caller is
+            # retrying the same read in place under the slot it already owns.
+
+            operation_lock = getattr(self, "_operation_lock", None)
+            context = operation_lock if operation_lock is not None else contextlib.nullcontext()
+            with context:
+                with self._connect_lock:
+                    if not self._connected:
+                        return
+                    try:
+                        close = getattr(self.transport, "close", None)
+                        if close:
+                            close()
+                    except Exception:
+                        # 28: Failed to close SQLI transport during reset; reconnecting anyway
+                        logging.getLogger(__name__).warning(
+                            _m(28),
+                            exc_info=True,
+                        )
+                    finally:
+                        self._connected = False
 
 
     ########################################################
@@ -15811,9 +16868,14 @@ def register_lakeflow_source(spark):
             with localcontext() as decimal_context:
                 # Not the default context's 28 digits, which a DECIMAL(32) passes.
                 decimal_context.prec = 80
-                quantized = value.quantize(Decimal(1).scaleb(-scale))
-            if quantized != value or (
-                precision is not None and quantized and quantized.adjusted() >= precision - scale
+                try:
+                    quantized = value.quantize(Decimal(1).scaleb(-scale))
+                except InvalidOperation:
+                    quantized = None  # more digits than 80: no DECIMAL holds it either
+            if (
+                quantized is None
+                or quantized != value
+                or (precision is not None and quantized and quantized.adjusted() >= precision - scale)
             ):
                 # 514: UNLOAD value {!r} in snapshot.source does not fit its {} column (precision {},
                 # scale {}), which holds no such value: the extract does not match the column.
@@ -16981,6 +18043,445 @@ def register_lakeflow_source(spark):
 
 
     ########################################################
+    # src/databricks/labs/community_connector/sources/informix/informix_bridge_catalog.py
+    ########################################################
+
+    class _BridgeCatalogMixin:
+        # Docstring: The bridge's catalog reads: listing and describing tables, the capture
+        # layout a table is read under, and column defaults.
+
+        def _metadata_max_bytes(self) -> int | None:
+            # Docstring: ``metadata.max.bytes`` as a catalog query's result bound; ``0`` is unbounded.
+
+            return int(self.options.get("metadata.max.bytes", str(64 << 20))) or None
+
+        @_serialized_sqli_operation
+        def list_tables(self) -> list[dict[str, Any]]:
+            self._ensure_connected()
+            maximum = self._metadata_max_bytes()
+            # Every base table, the system catalog's included. Informix's CDC API refuses only
+            # views, temporary and non-logged tables and unlogged databases, so nothing else is
+            # left out by name or owner; tabtype 'T' already leaves views and synonyms out.
+            columns = self.transport.execute(
+                _CATALOG_COLUMNS_SQL.format(", t.owner, t.tabname")
+                + " ORDER BY t.owner, t.tabname, c.colno",
+                max_result_bytes=maximum,
+            )
+            keys = self.transport.execute(
+                _PRIMARY_KEY_SQL.format(",t.owner,t.tabname") + " ORDER BY t.owner,t.tabname",
+                max_result_bytes=maximum,
+            )
+            columns_by_table: dict[tuple[str, str], list[Any]] = {}
+            for row in columns:
+                # Without trailing blanks, as the targeted lookups key them (_describe_tables):
+                # systables.owner is CHAR(32), so a transport that keeps CHAR padding listed
+                # identities those lookups never matched.
+                identity = (
+                    str(_field(row, "owner", 8)).rstrip(" "),
+                    str(_field(row, "tabname", 9)).rstrip(" "),
+                )
+                columns_by_table.setdefault(identity, []).append(row)
+            keys_by_table = {
+                (
+                    str(_field(row, "owner", 16)).rstrip(" "),
+                    str(_field(row, "tabname", 17)).rstrip(" "),
+                ): [row]
+                for row in keys
+            }
+            # A table without a primary key is keyed by a UNIQUE index here too, as
+            # _describe_table keys it: the connector caches these tables, so a later read of
+            # one must see the key a direct lookup would.
+            unique_by_table: dict[tuple[str, str], list[Any]] = {}
+            if _option_bool(self.options, _PROMOTE_UNIQUE_INDEX_OPTION, True) and any(
+                table not in keys_by_table for table in columns_by_table
+            ):
+                for row in self.transport.execute(
+                    _UNIQUE_INDEX_SQL.format(",t.owner,t.tabname") + " ORDER BY t.owner,t.tabname",
+                    max_result_bytes=maximum,
+                ):
+                    table = (
+                        str(_field(row, "owner", 17)).rstrip(" "),
+                        str(_field(row, "tabname", 18)).rstrip(" "),
+                    )
+                    if table not in keys_by_table:
+                        unique_by_table.setdefault(table, []).append(row)
+            result = []
+            retained_bytes = (
+                _deep_size(result)
+                + _deep_size(columns)
+                + _deep_size(keys)
+                + _deep_size(unique_by_table)
+                if maximum
+                else 0
+            )
+            for (owner, name), table_columns in columns_by_table.items():
+                try:
+                    table = self._table_from_catalog_rows(
+                        owner,
+                        name,
+                        table_columns,
+                        keys_by_table.get((owner, name), []),
+                        unique_by_table.get((owner, name), []),
+                    )
+                except InformixError as error:
+                    # Not the whole list for one table (see _table_map).
+                    table = {"owner": owner, "name": name, "unreadable": str(error)}
+                if maximum:
+                    retained_bytes += _deep_size(table)
+                if maximum and retained_bytes > maximum:
+                    # 29: Informix metadata discovery exceeded metadata.max.bytes={}
+                    raise InformixError(_m(29, maximum))
+                result.append(table)
+            return result
+
+        @_serialized_sqli_operation
+        def get_table(self, identity: str) -> dict[str, Any]:
+            self._ensure_connected()
+            parts = _split_identity(identity)
+            if len(parts) != 3:
+                # 30: Invalid logical table identity {!r}
+                raise InformixError(_m(30, identity))
+            return self._describe_table(parts[1], parts[2])
+
+        @_serialized_sqli_operation
+        def table_versions(self, tabids: Sequence[int]) -> dict[int, tuple[str, str, int]]:
+            # Docstring: ``systables.version`` of the tables with these IDs, as table ID ->
+            # (owner, name, version), in one catalog query per _CATALOG_BATCH IDs.
+            #
+            # Informix bumps the version on every change to a table's definition -- a column
+            # added, changed, dropped, or renamed, an index or constraint created or dropped, a
+            # default changed, the table renamed -- and on UPDATE STATISTICS. An ID missing from
+            # the result no longer names a table.
+
+            self._ensure_connected()
+            maximum = self._metadata_max_bytes()
+            wanted = sorted({int(tabid) for tabid in tabids})
+            versions: dict[int, tuple[str, str, int]] = {}
+            for start in range(0, len(wanted), _CATALOG_BATCH):
+                batch = wanted[start : start + _CATALOG_BATCH]
+                rows = self.transport.execute(
+                    "SELECT tabid, owner, tabname, version FROM systables "
+                    f"WHERE tabtype = 'T' AND tabid IN ({', '.join('?' * len(batch))})",
+                    tuple(batch),
+                    max_result_bytes=maximum,
+                )
+                for row in rows:
+                    versions[int(_field(row, "tabid", 0))] = (
+                        # The padding of a CHAR column only: a delimited name can begin
+                        # with a space.
+                        str(_field(row, "owner", 1)).rstrip(" "),
+                        str(_field(row, "tabname", 2)).rstrip(" "),
+                        int(_field(row, "version", 3)),
+                    )
+            return versions
+
+        @_serialized_sqli_operation
+        def get_tables(self, identities: Sequence[str]) -> dict[str, dict[str, Any]]:
+            # Docstring: Describe several tables as get_table does, as identity -> table, in
+            # two or three catalog queries per _CATALOG_BATCH tables rather than per table; an
+            # identity missing from the result names no table. See _describe_tables.
+
+            self._ensure_connected()
+            wanted: dict[tuple[str, str], str] = {}
+            for identity in identities:
+                parts = _split_identity(identity)
+                if len(parts) != 3:
+                    # 30: Invalid logical table identity {!r}
+                    raise InformixError(_m(30, identity))
+                wanted[(parts[1], parts[2])] = identity
+            described = self._describe_tables(wanted)
+            return {wanted[table]: raw for table, raw in described.items()}
+
+        def _describe_tables(
+            self, tables: Iterable[tuple[str, str]]
+        ) -> dict[tuple[str, str], dict[str, Any]]:
+            # Docstring: _describe_table for several (owner, name) tables at once, as
+            # (owner, name) -> table; a table missing from the result doesn't exist.
+            #
+            # The queries select by table name and keep the owners asked for, so a same-named
+            # table of another owner is read and dropped. The UNIQUE-index query runs only for
+            # the tables without a primary key, as in _describe_table.
+
+            maximum = self._metadata_max_bytes()
+            wanted = set(tables)
+            names = sorted({name for _, name in wanted})
+            columns: dict[tuple[str, str], list[Any]] = {}
+            keys: dict[tuple[str, str], list[Any]] = {}
+            unique_indexes: dict[tuple[str, str], list[Any]] = {}
+
+            def rows_by_table(sql: str, batch: list[str], owner_at: int, into: dict) -> None:
+                for row in self.transport.execute(
+                    sql + f" AND t.tabname IN ({', '.join('?' * len(batch))})",
+                    tuple(batch),
+                    max_result_bytes=maximum,
+                ):
+                    table = (
+                        str(_field(row, "owner", owner_at)).rstrip(" "),
+                        str(_field(row, "tabname", owner_at + 1)).rstrip(" "),
+                    )
+                    if table in wanted:
+                        into.setdefault(table, []).append(row)
+
+            for start in range(0, len(names), _CATALOG_BATCH):
+                batch = names[start : start + _CATALOG_BATCH]
+                rows_by_table(
+                    _CATALOG_COLUMNS_SQL.format(", t.owner, t.tabname"),
+                    batch,
+                    8,
+                    columns,
+                )
+                rows_by_table(
+                    _PRIMARY_KEY_SQL.format(",t.owner,t.tabname"),
+                    batch,
+                    16,
+                    keys,
+                )
+            keyless = sorted({table[1] for table in wanted if table in columns and table not in keys})
+            if keyless and _option_bool(self.options, _PROMOTE_UNIQUE_INDEX_OPTION, True):
+                for start in range(0, len(keyless), _CATALOG_BATCH):
+                    rows_by_table(
+                        _UNIQUE_INDEX_SQL.format(",t.owner,t.tabname"),
+                        keyless[start : start + _CATALOG_BATCH],
+                        17,
+                        unique_indexes,
+                    )
+            described: dict[tuple[str, str], dict[str, Any]] = {}
+            for table in wanted:
+                if table not in columns:
+                    continue
+                ordered = sorted(columns[table], key=lambda row: int(_field(row, "colno", 3)))
+                try:
+                    described[table] = self._table_from_catalog_rows(
+                        table[0],
+                        table[1],
+                        ordered,
+                        keys.get(table, [])[:1],
+                        unique_indexes.get(table, []),
+                    )
+                except InformixError as error:
+                    # Its own, as list_tables marks one: a shard's batch failed with it, and every
+                    # table of the shard went to direct reads (see _ShardCatalog).
+                    described[table] = {"owner": table[0], "name": table[1], "unreadable": str(error)}
+            return described
+
+        @staticmethod
+        def _capture_table(capture: dict[str, Any]) -> tuple[str, str, str]:
+            # Docstring: A capture's native identity as (database, owner, name).
+
+            native = str(capture["identity"])
+            try:
+                database, qualified = native.split(":", 1)
+                owner, name = _split_identity(qualified)
+            except ValueError as error:
+                # 31: Invalid native table identity {!r}
+                raise InformixError(_m(31, native)) from error
+            return database, owner, name
+
+        def _assert_capture_layout(
+            self,
+            capture: dict[str, Any],
+            encoding: str,
+            catalog: dict[tuple[str, str], dict[str, Any]],
+        ) -> None:
+            # Docstring: Fail before decoding rows when catalog metadata changed mid-session.
+            #
+            # ``catalog`` is the read's captured tables as _describe_tables read them, once,
+            # when the first CDC metadata record arrived (see read_changes).
+
+            native = str(capture["identity"])
+            database, owner, name = self._capture_table(capture)
+            described = catalog.get((owner, name))
+            if described is None:
+                # 32: Informix schema changed for {!r} during CDC; run a full refresh before decoding
+                # additional records
+                raise InformixError(_m(32, native))
+            if described.get("unreadable"):
+                raise InformixError(described["unreadable"])
+            refreshed = _capture_descriptor(Table.parse(described, database), encoding)
+
+            def layout(value: dict[str, Any]) -> dict[str, tuple[Any, ...]]:
+                return {
+                    str(column["name"]): (
+                        str(column["type_name"]),
+                        int(column.get("length") or 0),
+                        column.get("precision"),
+                        column.get("scale"),
+                        str(column.get("encoding") or "utf-8"),
+                    )
+                    for column in value["descriptors"]
+                }
+
+            # Every captured column must still exist with the layout it is decoded by. Matched
+            # by name, not position: a column selection captures a subset of the catalog, and
+            # the CDC metadata record already fixes the order rows arrive in.
+            refreshed_layout = layout(refreshed)
+            capture_layout = layout(capture)
+            captured_unchanged = all(
+                refreshed_layout.get(column) == capture_layout[column] for column in capture["columns"]
+            )
+            if not captured_unchanged:
+                # 32: Informix schema changed for {!r} during CDC; run a full refresh before decoding
+                # additional records
+                raise InformixError(_m(32, native))
+
+        def _describe_table(self, owner: str, name: str) -> dict[str, Any]:
+            columns = self.transport.execute(
+                _CATALOG_COLUMNS_SQL.format("") + " AND t.owner = ? AND t.tabname = ? ORDER BY c.colno",
+                (owner, name),
+                max_result_bytes=self._metadata_max_bytes(),
+            )
+            keys = self.transport.execute(
+                _PRIMARY_KEY_SQL.format("") + " AND t.owner=? AND t.tabname=?",
+                (owner, name),
+                max_result_bytes=self._metadata_max_bytes(),
+            )
+            unique_indexes: list[Any] = []
+            # No primary key: fall back to a UNIQUE index (see _select_unique_index_key). Only
+            # queried when the table is physically key-less and the feature is enabled, so a
+            # normal keyed table pays nothing extra. The index name is fetched so the selection
+            # can break ties on it deterministically.
+            if not keys and _option_bool(self.options, _PROMOTE_UNIQUE_INDEX_OPTION, True):
+                unique_indexes = self.transport.execute(
+                    _UNIQUE_INDEX_SQL.format("") + " AND t.owner=? AND t.tabname=?",
+                    (owner, name),
+                    max_result_bytes=self._metadata_max_bytes(),
+                )
+            return self._table_from_catalog_rows(owner, name, columns, keys, unique_indexes)
+
+        def _table_from_catalog_rows(
+            self,
+            owner: str,
+            name: str,
+            columns: list[Any],
+            keys: list[Any],
+            unique_indexes: list[Any] | None = None,
+        ) -> dict[str, Any]:
+            parsed_columns = [_catalog_column(row) for row in columns]
+            for column in parsed_columns:
+                if column["type_name"] in {"INT8", "SERIAL8"}:
+                    column["cdc_supported"] = True
+                if column["type_name"] == "DATETIME":
+                    start, end = (column["length"] >> 8) & 0xF, column["length"] & 0xF
+                    column["cdc_supported"] = (
+                        start in {0, 2, 4, 6, 8, 10}
+                        and end in {0, 2, 4, 6, 8, 10, 11, 12, 13, 14, 15}
+                        and end >= start
+                    )
+            by_number = {
+                int(_field(row, "colno", 3)): str(_field(row, "colname", 0)) for row in columns
+            }
+            primary_keys = []
+            # Per-column index direction, parallel to primary_keys: True == the column
+            # is stored DESC in the key index (a negative catalog part number). Kept so
+            # a mixed-direction key can be paged in the index's own order instead of
+            # forcing an all-ascending sort. Normalized to [] when every column is ASC
+            # so the common case carries no extra state and behaves exactly as before.
+            key_descending: list[bool] = []
+            # A UNIQUE index with nullable column(s) that could stand in as the key only if the
+            # per-table allow.nullable.index option is set. Reported as a catalog fact (columns
+            # + directions); the connector promotes it, since that option is table-level.
+            nullable_index_key: list[tuple[str, bool]] = []
+            if keys:
+                for position in range(16):
+                    column_number = int(_field(keys[0], f"part{position + 1}", position))
+                    if column_number != 0:
+                        primary_keys.append(by_number[abs(column_number)])
+                        key_descending.append(column_number < 0)
+            elif unique_indexes:
+                # No primary-key constraint: stand a UNIQUE index in for it (deterministically
+                # chosen -- see _select_unique_index_key). The resulting key is catalog-derived,
+                # so a schema refresh re-derives it; an explicit primary.keys option still
+                # overrides it downstream in _apply_primary_key_override.
+                nullable_by_name = {
+                    column["name"]: bool(column["nullable"]) for column in parsed_columns
+                }
+                index_parts = [
+                    (
+                        str(_field(index, "idxname", 0)),
+                        [
+                            int(_field(index, f"part{position + 1}", position + 1))
+                            for position in range(16)
+                        ],
+                    )
+                    for index in unique_indexes
+                ]
+                # Only a table whose chosen index holds such a column keys differently: one that
+                # reads today keeps its key.
+                unusable = frozenset(
+                    column["name"]
+                    for column in parsed_columns
+                    if _unsupported_column(Column.parse(column))
+                )
+                selected = _select_unique_index_key(
+                    index_parts, by_number, nullable_by_name, unusable=unusable
+                )
+                primary_keys = [name for name, _ in selected]
+                key_descending = [is_desc for _, is_desc in selected]
+                if not primary_keys:
+                    # No all-NOT-NULL unique index qualified. Offer the nullable-relaxed
+                    # candidate for the connector to promote when allow.nullable.index is set.
+                    nullable_index_key = _select_unique_index_key(
+                        index_parts, by_number, nullable_by_name, allow_nullable=True, unusable=unusable
+                    )
+            try:
+                tabid = int(_field(columns[0], "tabid", 4))
+            except (IndexError, KeyError, TypeError, ValueError) as error:
+                # 33: Informix catalog metadata for {}.{} is missing tabid
+                raise InformixError(_m(33, owner, name)) from error
+            if tabid <= 0:
+                # 34: Informix catalog metadata for {}.{} has invalid tabid {}
+                raise InformixError(_m(34, owner, name, tabid))
+            table = {
+                "database": self.config["database"],
+                "owner": owner,
+                "name": name,
+                "columns": parsed_columns,
+                "primary_keys": primary_keys,
+                # Only carry directions for a genuinely mixed/descending key; an
+                # all-ascending key stays [] so nothing downstream changes for it.
+                "key_descending": key_descending if any(key_descending) else [],
+                # The nullable-relaxed unique-index candidate as [[name, descending], ...],
+                # promotable only when the table sets allow.nullable.index.
+                "nullable_index_key": [[name, is_desc] for name, is_desc in nullable_index_key],
+                "incarnation": str(tabid),
+            }
+            self._refresh_paging_facts(owner, name, table)
+            return table
+
+        @_serialized_sqli_operation
+        def column_defaults(self, identity, columns):
+            # Docstring: Return which of ``columns`` have a non-NULL default in the catalog.
+            #
+            # ``sysdefaults`` holds one row per column with an explicit default; type ``N`` is
+            # ``DEFAULT NULL``, which leaves existing rows NULL like no default at all, so it is
+            # not reported.
+
+            self._ensure_connected()
+            database, owner, name = _split_identity(identity)
+            for identifier in (database, owner, name, *columns):
+                if not _IDENTIFIER.fullmatch(identifier):
+                    # 35: Unsafe column-default identifier {!r}
+                    raise InformixError(_m(35, identifier))
+            rows = self.transport.execute(
+                "SELECT c.colname, d.type FROM systables t "
+                "JOIN syscolumns c ON t.tabid = c.tabid "
+                "JOIN sysdefaults d ON d.tabid = c.tabid AND d.colno = c.colno "
+                "WHERE t.tabtype = 'T' AND t.owner = ? AND t.tabname = ?",
+                (owner, name),
+                max_result_bytes=self._metadata_max_bytes(),
+            )
+            wanted = set(columns)
+            return sorted(
+                {
+                    str(_field(row, "colname", 0)).rstrip(" ")
+                    for row in rows
+                    if str(_field(row, "colname", 0)).rstrip(" ") in wanted
+                    and str(_field(row, "type", 1)).strip().upper() != "N"
+                }
+            )
+
+
+    ########################################################
     # src/databricks/labs/community_connector/sources/informix/informix_bridge_reads.py
     ########################################################
 
@@ -18092,1462 +19593,6 @@ def register_lakeflow_source(spark):
                     after = [accepted[-1][key] for key in primary_keys]
                     page_index += 1
                 return snapshot_lsn, rows
-
-
-    ########################################################
-    # src/databricks/labs/community_connector/sources/informix/informix_bridge_session.py
-    ########################################################
-
-    class _BridgeSessionMixin:
-        # Docstring: The bridge's sessions: connecting, connection slots, transactions and the
-        # catalog.
-
-        def _call_flag(self, name: str, default: Any = None) -> Any:
-            # Docstring: What the connector's call under way set for this thread: a capacity
-            # bypass, a slot-wait budget, a backlog rank (the connector's _call_context).
-            return getattr(getattr(self, "_call_context", None), name, default)
-
-        def _apply_startup_jitter(self) -> None:
-            # Docstring: Sleep a one-time jittered delay before this reader's first connection.
-            #
-            # Spreads a pipeline's startup connection/CDC-session opens over a window so dozens of
-            # flows do not hit syscdcv1 simultaneously. One-shot per reader instance: the flag is
-            # set before sleeping, so a failed connect that retries does not re-delay, and every
-            # connection after the first is immediate.
-
-            if getattr(self, "_startup_jitter_applied", True):
-                return
-            self._startup_jitter_applied = True
-            try:
-                jitter = float(self.options.get(_CONNECTION_STARTUP_JITTER_OPTION, "0") or 0)
-            except (TypeError, ValueError):
-                jitter = 0.0
-            if jitter > 0:
-                time.sleep(random.uniform(0, jitter))
-
-        def _ensure_connected(self) -> None:
-            # Tests and injected bridges built with ``object.__new__`` already
-            # supply a ready transport and intentionally bypass ``__init__``.
-            if getattr(self, "_connected", True):
-                transport = getattr(self, "transport", None)
-                if not (self.__dict__.get("_connected") and _transport_closed(transport)):
-                    return
-                # The client closed itself under a call that returned: a command done and then
-                # SQ_EXIT, the server ending the session. Taken for connected, the next query
-                # failed, "session is not open", where a caller without a reconnect loop gave up.
-                # Connected again, the slot kept, as after reset_transport.
-                self.reset_transport()
-            with self._connect_lock:
-                if self._connected:
-                    return
-                # Before acquiring a slot -- a jittering reader holds nothing while it waits.
-                self._apply_startup_jitter()
-                bypass_capacity = bool(self._call_flag("bypass_capacity", False))
-                # A reconnect after reset_transport still holds its slot and heartbeat; claiming
-                # another would strand the first, renewed until the process exits. Its connect
-                # failing keeps it too, for the retry: release_connection frees it in the end.
-                held = getattr(self, "_lakebase_slot", None) is not None
-                if not bypass_capacity and not held:
-                    budget = self._call_flag("attempt_budget")
-                    budget = float(budget) if budget else None
-                    # Lakebase can reap the state connection while this bridge sits idle
-                    # between reads, or drop it during a long wait for a slot, which psycopg
-                    # reports only once a query fails: reopen it and claim again. A live
-                    # connection's error is real. The wait as a whole keeps its limit: each
-                    # further claim gets what is left of it, not the whole of it again.
-                    limit = float(
-                        self.options.get(
-                            "connection.wait.timeout.seconds",
-                            str(_DEFAULT_CONNECTION_WAIT_TIMEOUT_SECONDS),
-                        )
-                    )
-                    limit = limit if budget is None else min(limit, budget)
-                    started, remaining = time.monotonic(), budget
-                    # A daemon with no budget of its own waits by turnover: its limit is a
-                    # window without any slot changing hands, begun again at each claim (see
-                    # _acquire_connection_slot), not a span of wall-clock time to share out.
-                    # Given what was left of that time, at least a second, a claim after a
-                    # long wait on a pool turning over failed within that second.
-                    turnover = budget is None and any(
-                        self.options.get(marker) == "true"
-                        for marker in (_DAEMON_SLOT_MARKER_OPTION, _SNAPSHOT_DAEMON_SLOT_MARKER_OPTION)
-                    )
-                    for attempt in range(_SLOT_CLAIM_RECONNECTS + 1):
-                        try:
-                            self._acquire_connection_slot(remaining)
-                            break
-                        except connection_lost_error_types():
-                            connection = getattr(self, "_lakebase_conn", None)
-                            if connection is not None and not connection.closed:
-                                raise
-                            if attempt >= _SLOT_CLAIM_RECONNECTS:
-                                raise
-                            # Closed by the client, it still held its descriptor until collected.
-                            if connection is not None:
-                                with contextlib.suppress(Exception):
-                                    connection.close()
-                            self._lakebase_conn = None
-                            remaining = (
-                                None if turnover else max(limit - (time.monotonic() - started), 1.0)
-                            )
-                try:
-                    self._connect_transport()
-                    if _transport_closed(self.transport):
-                        # A setup command the server ended the session after (SQ_EXIT): a lost
-                        # connection, not one ready.
-                        raise SqliTransportError("Informix ended the SQLI session during setup")
-                    self._connected = True
-                except Exception:
-                    # The session may be open already: a check after the login failed. Not
-                    # closed, it stayed open on the server while its slot went to another
-                    # reader, outside max.concurrent.connections, and release_connection
-                    # skips a bridge that is not connected.
-                    close = getattr(self.transport, "close", None)
-                    if callable(close):
-                        with contextlib.suppress(Exception):
-                            close()
-                    if not held:
-                        self._release_connection_slot()
-                    raise
-
-        def _session_probe_failed(self, error: BaseException) -> None:
-            # Docstring: After a session setup statement failed: raise if the connection broke or
-            # its slot's lease was lost; otherwise connect again, since a refused statement ends
-            # the SQLI session. A broken connection is not taken for a refusal: the caller
-            # retries, and the probe runs again on the next connection.
-
-            if isinstance(error, (SqliTransportError, OSError)):
-                raise error
-            lease_lost = getattr(self, "_connection_lease_lost", None)
-            if lease_lost is not None and lease_lost.is_set():
-                raise error
-            close = getattr(self.transport, "close", None)
-            if callable(close):
-                with contextlib.suppress(Exception):
-                    close()
-            connect = getattr(self.transport, "connect", None)
-            if callable(connect):
-                connect()
-
-        def _end_ansi_transaction(self, *, rollback: bool = False) -> None:
-            # Docstring: End the transaction an operation's statements opened in an ANSI database,
-            # where every statement opens one and it keeps what it read locked until a COMMIT
-            # WORK. Left open, a CDC shard leader's catalog and log position reads held their
-            # locks on systables and the rest through a whole catch-up, and DDL on the tables
-            # waited. A snapshot's transaction ends itself (_repeatable_read_transaction). A
-            # failed operation's is rolled back.
-
-            lost = self.__dict__.get("_connection_lease_lost")
-            if lost is not None and lost.is_set():
-                # The lease's poisoning closes the session, which ends the transaction: a COMMIT
-                # sent first held the operation lock that poisoning waits for, up to 30 s more.
-                return
-            if self.__dict__.get("_is_ansi_database") and getattr(self.transport, "uncommitted", False):
-                try:
-                    self.transport.execute_command("ROLLBACK WORK" if rollback else "COMMIT WORK")
-                except (SqliProtocolError, OSError):
-                    # A session that broke under it ended its transaction, and the operation
-                    # stands: it read and returned. The next one connects again.
-                    self.reset_transport()
-
-        def _connect_transport(self) -> None:
-            connect = getattr(self.transport, "connect", None)
-            if connect:
-                connect()
-            self._check_database_locale()
-            # Whether each operation's transaction is the bridge's to end (_end_ansi_transaction):
-            # known only to a snapshot's before, which a shard leader's reader never reads.
-            execute = getattr(self.transport, "execute", None)
-            if (
-                self.__dict__.get("_is_ansi_database") is None
-                and not self.__dict__.get("_ansi_probe_refused")
-                and callable(execute)
-            ):
-                try:
-                    rows = execute(
-                        "SELECT is_ansi FROM sysmaster:sysdatabases WHERE name = ?",
-                        (_sysmaster_database_name(self.config["database"]),),
-                    )
-                    # Unknown where no row says (a restricted view of sysmaster): left for the
-                    # snapshot to ask, which fails on it (47), not taken for a database without.
-                    if len(rows) == 1:
-                        self._is_ansi_database = bool(int(_field(rows[0], "is_ansi", 0)))
-                except (SqliProtocolError, OSError) as error:
-                    self._session_probe_failed(error)
-                    # Refused, not asked again: the refusal ended the session, and each later
-                    # connect opened two, as the locale and newline probes don't.
-                    self._ansi_probe_refused = True
-                except (AttributeError, KeyError, TypeError, ValueError):
-                    pass  # left to the first snapshot to find out, as before
-            # Informix takes a string value as a quoted literal within the statement, and by
-            # default (ALLOW_NEWLINE 0) refuses one that holds a newline with -282, which
-            # also ends the session. A keyset bound or a looked-up key can hold one. The
-            # procedure allows them for this session (probed on 14.10: it must be sent as a
-            # command, and a value with a newline then compares as any other).
-            command = getattr(self.transport, "execute_command", None)
-            if not callable(command):
-                return
-            if not self.__dict__.get("_newline_refused"):
-                try:
-                    command("EXECUTE PROCEDURE ifx_allow_newline('t')")
-                except Exception as error:  # pylint: disable=broad-except
-                    # A refusal ends the session: connect again, and do not ask a second time.
-                    # A broken connection or a lost lease is no refusal: _session_probe_failed
-                    # raises for those, before anything is marked (a lease shutdown closing the
-                    # client shows as "session is not open", which is neither).
-                    self._session_probe_failed(error)
-                    self._newline_refused = True
-                    # 446: Informix did not allow newlines in quoted strings for this session
-                    # ({}); a string value that holds a newline fails with SQL error -282
-                    logging.getLogger(__name__).warning(_m(446, error))
-            # In an ANSI database the probes opened a transaction: ended here, as an operation's
-            # is, so that one connecting outside an operation does not hold its locks. A failure
-            # fails the connect.
-            if self.__dict__.get("_is_ansi_database") and getattr(self.transport, "uncommitted", False):
-                command("COMMIT WORK")
-
-        def _check_database_locale(self) -> None:
-            # Docstring: Fail a DB_LOCALE whose codeset is not the database's.
-            #
-            # The server sends every text in the database's codeset, and the client decodes it
-            # in that of its DB_LOCALE (InformixSqliClient._text_encoding). The default
-            # en_US.819 on a UTF-8 database decodes without an error, every byte being a
-            # Latin-1 character, and lands garbled text. The database's own locale is in
-            # sysmaster. Checked once per bridge; a client without a DB_LOCALE has nothing to
-            # check.
-
-            if self.__dict__.get("_database_locale_checked"):
-                return
-            configured = getattr(self.transport, "db_locale", None)
-            database = (getattr(self, "config", None) or {}).get("database")
-            execute = getattr(self.transport, "execute", None)
-            if not isinstance(configured, str) or not database or not callable(execute):
-                return
-            try:
-                rows = execute(
-                    "SELECT dbs_collate FROM sysmaster:sysdbslocale WHERE dbs_dbsname = ?",
-                    (_sysmaster_database_name(database),),
-                )
-            except Exception as error:  # pylint: disable=broad-except
-                # A refusal ends the session: connect again, and do not ask a second time.
-                # A broken connection or a lost lease raises first (see above).
-                self._session_probe_failed(error)
-                self._database_locale_checked = True
-                # 456: Could not read the locale of the database from sysmaster ({}); its
-                # text is decoded in the codeset of DB_LOCALE without that check
-                logging.getLogger(__name__).warning(_m(456, error))
-                return
-            row = rows[0] if isinstance(rows, list) and rows else {}
-            actual = str((row.get("dbs_collate") if isinstance(row, dict) else "") or "").strip()
-            if actual:
-                try:
-                    same = (
-                        codecs.lookup(informix_locale_encoding(actual)).name
-                        == codecs.lookup(informix_locale_encoding(configured)).name
-                    )
-                except (LookupError, ValueError, SqliProtocolError):
-                    # A locale name the connector has no codec for: no telling whether it is
-                    # DB_LOCALE's codeset under another name, so it is not refused.
-                    same = True
-                if not same:
-                    # 455: DB_LOCALE is '{}' but database '{}' has the locale '{}': set DB_LOCALE
-                    # to it, since Informix sends the database's text in its codeset
-                    raise InformixError(_m(455, configured, database, actual))
-            self._database_locale_checked = True
-
-        @staticmethod
-        def _connection_identity_from(source: dict[str, Any]) -> str:
-            # Docstring: Identify the Informix endpoint whose capacity is being shared.
-            #
-            # Deliberately excludes the database name: capacity is a property of the
-            # server process, so every database on one server draws from one pool.
-            #
-            # Takes the mapping so a holder (which has a parsed ``config``) and a waiter
-            # (which has only ``options``) derive the *same* identity. They must: the
-            # holder publishes the backlog hint and the waiter reads it, so a divergence
-            # here would leave every hint silently unreadable rather than failing
-            # loudly.
-
-            return "\0".join(
-                (
-                    str(source.get("hostname", "")).strip().rstrip(".").casefold(),
-                    str(int(source.get("port", 9088) or 9088)),
-                    str(source.get("server", "")).strip().casefold(),
-                )
-            )
-
-        def _connection_identity(self) -> str:
-            return self._connection_identity_from(getattr(self, "config", None) or self.options)
-
-        def _lakebase(self) -> Any:
-            # Docstring: Return this process's Lakebase state handle, provisioning on first use.
-
-            existing = getattr(self, "_lakebase_state", None)
-            if existing is not None:
-                return existing
-            state = LakebaseState(self.options, self._connection_identity())
-            state.provision()
-            self._lakebase_state = state
-            return state
-
-        def _lakebase_connection(self) -> Any:
-            # Docstring: Return a per-bridge Postgres connection, reconnecting if it has died.
-            #
-            # One connection per bridge rather than a pool: a bridge serves a single
-            # table's reads sequentially, and the endpoint permits 450 connections
-            # (measured), which is ample for a pipeline's flows.
-
-            connection = _open_state_connection(getattr(self, "_lakebase_conn", None))
-            if connection is not None:
-                return connection
-            connection = self._lakebase().connect()
-            self._lakebase_conn = connection
-            return connection
-
-        def _lakebase_namespace(self) -> str:
-            # Docstring: Namespace every row by the Informix endpoint sharing the capacity.
-
-            return hashlib.sha256(self._connection_identity().encode()).hexdigest()[:24]
-
-        def _connection_hints_enabled(self) -> bool:
-            # Parsed as every other flag is: "False", "0" and "no" turned it off too.
-            return _option_bool(self.options, "connection.backlog.hint.enabled", True)
-
-        def _publish_connection_backlog_hint(self) -> None:
-            # Docstring: Record the endpoint's current log position for waiters to read.
-            #
-            # Called by a reader that still holds a slot, which is the only participant
-            # able to ask the server anything. One monotonic upsert: ``GREATEST`` makes
-            # concurrent publications converge, so every holder may publish and the
-            # value can never regress -- no per-quantum election is needed.
-            #
-            # Advisory. Every failure is swallowed, because a missing hint only degrades
-            # waiters to the unprioritised behaviour they had before hints existed and
-            # must never fail a read that otherwise succeeded.
-
-            if not self._connection_hints_enabled():
-                return
-            try:
-                publish_backlog_hint(
-                    self._lakebase_connection(),
-                    self._lakebase_namespace(),
-                    _LAKEBASE_ENDPOINT_HINT_KEY,
-                    self.current_lsn(),
-                )
-            except Exception:
-                # 15: Informix backlog hint publication failed
-                logging.getLogger(__name__).debug(_m(15), exc_info=True)
-
-        @classmethod
-        def _read_connection_backlog_hint_at(cls, options: dict[str, str]) -> int | None:
-            # Docstring: Return the published endpoint log position from Postgres, or None.
-            #
-            # Called by a *waiter*, which holds no slot and has no bridge, so it cannot
-            # reuse a bridge's connection. The handle is cached per process and keyed by
-            # endpoint identity; a waiter reads once per sweep, so one shared connection
-            # per process is enough.
-            #
-            # Advisory, so every failure yields None and the caller falls back to
-            # unprioritised waiting rather than failing.
-
-            identity = cls._connection_identity_from(options)
-            namespace = hashlib.sha256(identity.encode()).hexdigest()[:24]
-            key = None
-            try:
-                with _lakebase_waiter_lock():
-                    # Keyed by the endpoint and what the state was provisioned for: the
-                    # project, database and a digest of the password. By the endpoint alone a
-                    # warm process kept the state of an old lakebase.password or project, and
-                    # every sweep failed its login until the process ended.
-                    fresh = LakebaseState(options, identity)
-                    key = (namespace, *fresh._provision_key())
-                    state = _LAKEBASE_WAITER_STATE.get(key)
-                    if state is None:
-                        state = fresh
-                        state.provision()
-                        _LAKEBASE_WAITER_STATE[key] = state
-                    connection = _open_state_connection(_LAKEBASE_WAITER_CONNECTION.get(key))
-                    if connection is None:
-                        connection = state.connect()
-                        _LAKEBASE_WAITER_CONNECTION[key] = connection
-                    hints = read_backlog_hints(
-                        connection, namespace, max_age_seconds=_CONNECTION_HINT_MAX_AGE_SECONDS
-                    )
-                return hints.get(_LAKEBASE_ENDPOINT_HINT_KEY)
-            except Exception:
-                with _lakebase_waiter_lock():
-                    # Drop a connection that may be broken so the next read reopens, and the
-                    # state it came from: the next one provisions again, from the process's
-                    # cache when nothing changed.
-                    broken = _LAKEBASE_WAITER_CONNECTION.pop(key, None)
-                    _LAKEBASE_WAITER_STATE.pop(key, None)
-                if broken is not None:
-                    with contextlib.suppress(Exception):
-                        broken.close()
-                # 16: Informix Lakebase backlog hint read failed
-                logging.getLogger(__name__).debug(_m(16), exc_info=True)
-                return None
-
-        def _daemon_connection_reservation(self, slot_count: int) -> int:
-            reservation = int(
-                self.options.get(
-                    _DAEMON_RESERVATION_OPTION,
-                    str(_DEFAULT_DAEMON_CONNECTION_RESERVATION),
-                )
-            )
-            if not 0 <= reservation < slot_count:
-                # At slot_count a daemon could never claim a slot at all, stranding the
-                # sharded CDC session and the snapshot drain permanently.
-                # 17: Option '{}' must be >= 0 and < max.concurrent.connections ({})
-                raise ValueError(_m(17, _DAEMON_RESERVATION_OPTION, slot_count))
-            # A 0 (unset) reservation reserves a third of the pool by default (rounded up to
-            # at least 1 whenever the pool has 2+ slots, 0 only for a single-slot pool), so a
-            # fresh consumer bootstrap read always has slots the daemons cannot pin. Set a
-            # positive value to give the daemons more of the pool (down to reserving a single
-            # slot); a single-slot pool reserves nothing because it cannot spare one. Resolved
-            # through the shared helper so the snapshot-reader-thread default tracks the same value.
-            return _resolve_daemon_reservation(self.options, slot_count)
-
-        def _snapshot_daemon_connection_reservation(self, slot_count: int) -> int:
-            # Docstring: Floor for the snapshot-drain daemon: one band below the CDC daemon.
-            #
-            # The CDC daemon is deferrable and floored at ``daemon.connection.reservation``;
-            # a drain is bootstrap work that must make progress, so it sits ``snapshot.reader
-            # .threads`` slots lower, giving it that many slots the CDC daemon cannot claim.
-            # The band below it (``daemon.connection.reservation - snapshot.reader.threads``
-            # slots) stays reachable only by consumer bootstrap reads at floor 0. When the
-            # pool cannot spare a private drain band the floor collapses to 0, where the drain
-            # still reaches the CDC-free low slots (consumer reads release per microbatch, so
-            # those slots churn) -- it simply loses its dedicated headroom.
-
-            daemon_reservation = self._daemon_connection_reservation(slot_count)
-            # Reserve a band exactly as wide as the number of drain workers the pool will
-            # actually spawn -- resolved through the same module helper the connector's
-            # _snapshot_reader_thread_count uses, so a pool-relative default
-            # (max.concurrent.connections // 3) and an explicit override both stay in lockstep
-            # with the reservation. A flat constant here would under-reserve once the default
-            # scales with the pool.
-            threads = _resolve_snapshot_reader_threads(self.options)
-            return max(0, daemon_reservation - threads)
-
-        def _connection_sweep_rank_scale(self) -> float:
-            # Docstring: Shrink the gap between acquisition sweeps for a further-behind reader.
-            #
-            # The connector publishes the rank alongside the attempt budget, so this
-            # needs no offset access of its own. Returns 1.0 when no rank is present,
-            # which leaves the cadence byte-identical to the pre-rank behaviour.
-            #
-            # Linear between 1.0 (unranked) and ``_SLOT_SWEEP_RANK_FLOOR`` (top rank).
-            # Bounded deliberately: a freed slot goes to whoever sweeps next, so halving
-            # the gap is enough to bias that race, while an unbounded shrink would
-            # reintroduce exactly the metadata storm the wide interval exists to prevent.
-
-            raw = self._call_flag("attempt_rank", 0)
-            if not raw:
-                return 1.0
-            try:
-                rank = int(raw)
-            except (TypeError, ValueError):
-                return 1.0
-            top = _CONNECTION_BACKLOG_RANK_LEVELS - 1
-            if rank <= 0 or top <= 0:
-                return 1.0
-            fraction = min(1.0, rank / top)
-            return 1.0 - (1.0 - _SLOT_SWEEP_RANK_FLOOR) * fraction
-
-        def _connection_waiter_class(self) -> int:
-            # Docstring: The requester class this reader enqueues under for the round-robin policy.
-            #
-            # Derived from the private slot markers already on the reader's options, checked
-            # daemon-first so a daemon reader is never misclassified as a plain consumer. The
-            # class only interleaves the queue; it does not change which slots a reader may
-            # claim (that is the reservation ``floor``).
-
-            if self.options.get(_SNAPSHOT_DAEMON_SLOT_MARKER_OPTION) == "true":
-                return _SLOT_CLASS_SNAPSHOT_DAEMON
-            if self.options.get(_DAEMON_SLOT_MARKER_OPTION) == "true":
-                return _SLOT_CLASS_CDC_DAEMON
-            return _SLOT_CLASS_CONSUMER
-
-        # pylint: disable-next=too-many-statements
-        def _acquire_connection_slot(self, budget_seconds: float | None = None) -> None:
-            # Docstring: Claim a capacity slot from Postgres.
-            #
-            # Structurally the same wait loop as the Volume path -- the same timeout,
-            # the same rank-scaled cadence, the same reservation floor -- but each pass
-            # is a single atomic statement instead of a per-slot ``mkdir`` sweep, so
-            # there is no fence to check afterwards and no partial claim to unwind.
-
-            namespace = self._lakebase_namespace()
-            slot_count = int(
-                self.options.get(
-                    "max.concurrent.connections",
-                    str(_DEFAULT_MAX_CONCURRENT_CONNECTIONS),
-                )
-            )
-            floor = 0
-            # The sharded CDC daemon draws from the same pool but, unlike a consumer read,
-            # never releases per microbatch: a busy CDC shard re-reads in a tight loop. With
-            # ``cdc.shared.reader.threads`` threads on each of two channels, it can pin every
-            # slot and starve a fresh consumer bootstrap read (which then times out and fails
-            # the query). Floor it above the daemon reservation so those low slots stay
-            # reachable by consumer reads.
-            is_cdc_daemon = self.options.get(_DAEMON_SLOT_MARKER_OPTION) == "true"
-            if is_cdc_daemon:
-                floor = max(floor, self._daemon_connection_reservation(slot_count))
-            # The snapshot-drain daemon also holds its slot for the whole scan, but it is
-            # bootstrap work that must finish to unblock its consumer -- so it floors *below*
-            # the CDC daemon into a band the CDC daemon cannot claim, rather than sharing the
-            # CDC floor and being starved by a saturated CDC daemon.
-            is_snapshot_daemon = self.options.get(_SNAPSHOT_DAEMON_SLOT_MARKER_OPTION) == "true"
-            if is_snapshot_daemon:
-                floor = max(floor, self._snapshot_daemon_connection_reservation(slot_count))
-            connection_wait_timeout = float(
-                self.options.get(
-                    "connection.wait.timeout.seconds",
-                    str(_DEFAULT_CONNECTION_WAIT_TIMEOUT_SECONDS),
-                )
-            )
-            if budget_seconds is not None:
-                connection_wait_timeout = min(connection_wait_timeout, budget_seconds)
-            sweep_scale = self._connection_sweep_rank_scale()
-            sweep_min = _LAKEBASE_SWEEP_MIN_SECONDS * sweep_scale
-            sweep_max = _LAKEBASE_SWEEP_MAX_SECONDS * sweep_scale
-            connection = self._lakebase_connection()
-            # Capacity is the row count, so the rows must exist before the first
-            # claim. Seeding is idempotent and only ever adds rows, and both writes change
-            # nothing until the limit does, so a bridge makes them once per limit rather
-            # than on every claim. Both commit before the claim, so a claim that gives up
-            # leaves them in place.
-            seeded = (namespace, slot_count)
-            if getattr(self, "_seeded_connection_limit", None) != seeded:
-                seed_slots(connection, namespace, slot_count)
-                publish_connection_limit(
-                    connection, namespace, slot_count, _CONNECTION_LIMIT_CONFIG_VERSION
-                )
-                self._seeded_connection_limit = seeded
-            owner = secrets.token_hex(16)
-            deadline = time.monotonic() + connection_wait_timeout
-            # Slot-wait liveness (the two daemon roles). A daemon is not a consumer microbatch: it must
-            # not fail merely because the pool is *full* -- only when it is *wedged*. So its deadline is
-            # a liveness watchdog keyed on the pool's progress token: as long as slots keep being
-            # claimed, or the snapshot drains holding them keep staging pages (the token advances --
-            # other work is going on and will recycle capacity), reset the deadline; give up only
-            # after a whole window with neither. The snapshot drain additionally pings its
-            # waiting consumer each turnover. The CDC shard daemon uses the same watchdog so it holds
-            # its queue ticket long enough for the round-robin rotation to reach it -- a round is paid
-            # in turnover, not wall-clock -- rather than failing fast on a short budget and re-queuing
-            # at the back; on a genuine wedge it gives up and its consumers degrade to direct reads.
-            # Other callers keep the plain deadline (a consumer that cannot get a slot should fail its
-            # microbatch and retry, not wait out a backfill).
-            liveness = is_snapshot_daemon or is_cdc_daemon
-            progress_token = pool_progress_token(connection, namespace) if liveness else None
-            # Fair queue: enqueue a ticket so acquisition waits its turn instead of a raw race,
-            # then heartbeat it each sweep and drop it the moment we win or give up. The ticket
-            # carries this reader's requester class so the round-robin policy can interleave
-            # classes.
-            ticket_id = enqueue_waiter(
-                connection,
-                namespace,
-                owner,
-                floor=floor,
-                ceiling=slot_count,
-                waiter_class=self._connection_waiter_class(),
-            )
-            try:
-                while True:
-                    # Renew our place and reap any crashed/timed-out waiters so a dead ticket
-                    # cannot block us; a lost state connection here is transient, so let it
-                    # surface and be retried by the normal reconnect path. If our own ticket
-                    # was reaped (a stall longer than the waiter TTL between two sweeps), take
-                    # a fresh one: acquisition grants only to a live ticket, so sweeping on with
-                    # a dead one could never win. The new ticket joins the back of its class's
-                    # rotation, which is the fair outcome for a waiter that went dark.
-                    if not heartbeat_waiter(
-                        connection, namespace, ticket_id, waiter_ttl=_LAKEBASE_WAITER_TTL_SECONDS
-                    ):
-                        # 18: Informix connection-slot waiter ticket {} was reaped; re-enqueuing
-                        logging.getLogger(__name__).warning(
-                            _m(18, ticket_id),
-                        )
-                        ticket_id = enqueue_waiter(
-                            connection,
-                            namespace,
-                            owner,
-                            floor=floor,
-                            ceiling=slot_count,
-                            waiter_class=self._connection_waiter_class(),
-                        )
-                    # The lease runs from the claim's renewed_at, no earlier than this.
-                    claimed_at = time.monotonic()
-                    slot = acquire_slot(
-                        connection,
-                        namespace,
-                        owner,
-                        slot_count=slot_count,
-                        floor=floor,
-                        lease_seconds=_CONNECTION_SLOT_LEASE_SECONDS,
-                        ticket_id=ticket_id,
-                        waiter_ttl=_LAKEBASE_WAITER_TTL_SECONDS,
-                        waiter_class=self._connection_waiter_class(),
-                        num_classes=_SLOT_CLASS_COUNT,
-                    )
-                    if slot is not None:
-                        self._connection_slot = f"slot-{slot.slot_id:04d}"
-                        self._lakebase_slot = slot
-                        # Work counts for the lease it was done under (note_progress).
-                        self._slot_progressed = False
-                        stop = threading.Event()
-                        # Told which lease it was: a later read's is not this heartbeat's to end.
-                        lost = functools.partial(self._poison_connection_slot_lease, slot, stop)
-                        heartbeat = threading.Thread(
-                            target=self._heartbeat_connection_slot,
-                            args=(slot, stop, lost, claimed_at),
-                            daemon=True,
-                            name="informix-lakebase-slot-heartbeat",
-                        )
-                        self._connection_slot_heartbeat_stop = stop
-                        self._connection_slot_heartbeat = heartbeat
-                        try:
-                            heartbeat.start()
-                        except BaseException:
-                            # Not started (out of threads or memory): the slot goes back now,
-                            # not with a lease no one renews while the bridge takes itself for
-                            # its holder and connects outside the limit.
-                            self._release_connection_slot()
-                            raise
-                        return
-                    if liveness:
-                        # Poll the turnover token: if any slot was claimed, or a drain holding one
-                        # did work, since the last sweep the pool is busy and will free capacity,
-                        # so extend the window and tell the consumer's watchdog the drain is still
-                        # live. If it is frozen, fall through to the deadline check -- the pool is
-                        # genuinely wedged.
-                        token = pool_progress_token(connection, namespace)
-                        if token != progress_token:
-                            progress_token = token
-                            deadline = time.monotonic() + connection_wait_timeout
-                            if self._slot_wait_liveness is not None:
-                                self._slot_wait_liveness()
-                    if time.monotonic() >= deadline:
-                        if liveness:
-                            # 19: Timed out waiting for an Informix connection-capacity slot: the pool
-                            # made no progress for {:g}s (no slot was claimed, and no snapshot drain
-                            # holding one staged a page or read its table's changes), so capacity is
-                            # wedged rather than merely busy. Raise connection.wait.timeout.seconds or
-                            # max.concurrent.connections, or reduce concurrent daemon/consumer load.
-                            raise ConnectionCapacityUnavailable(_m(19, connection_wait_timeout))
-                        # 20: Timed out waiting for an Informix connection-capacity slot after {:g}
-                        # seconds
-                        raise ConnectionCapacityUnavailable(_m(20, connection_wait_timeout))
-                    time.sleep(random.uniform(sweep_min, sweep_max))
-            finally:
-                # Drop our ticket whether we won, timed out, or errored -- a lingering ticket
-                # would wrongly hold back younger waiters until it aged out. Best-effort: a
-                # dequeue failure must never mask a successful acquire or the real timeout.
-                # A statement that failed left the transaction aborted, so the dequeue failed
-                # too and the ticket held younger waiters back until it aged out: roll back.
-                try:
-                    # On a new connection when this one dropped: given back on it, the ticket
-                    # stayed live until it aged out, and the wait taken up again queued behind it,
-                    # as did every waiter of its class.
-                    live = _open_state_connection(connection) or self._lakebase_connection()
-                    dequeue_waiter(live, namespace, ticket_id)
-                except Exception:  # noqa: BLE001 - ticket ages out via the reaper anyway
-                    # 21: snapshot slot waiter dequeue failed
-                    logging.getLogger(__name__).debug(_m(21), exc_info=True)
-
-        def note_progress(self) -> None:
-            # Docstring: Count work done holding this bridge's slot as the pool's progress, at
-            # the lease's next renewal (see _POOL_PROGRESS_TOKEN): a reader waiting for a slot
-            # behind a long snapshot drain then sees a busy pool, not a wedged one.
-
-            if getattr(self, "_lakebase_slot", None) is not None:
-                self._slot_progressed = True
-
-        def _heartbeat_connection_slot(
-            self,
-            slot: Any,
-            stop: threading.Event,
-            on_lease_lost: Callable[[], None] | None = None,
-            claimed_at: float | None = None,
-        ) -> None:
-            # Docstring: Renew a Postgres lease until released, poisoning it if renewal fails.
-            #
-            # Uses its own connection: the bridge's connection is busy serving reads,
-            # and psycopg connections are not safe to share across threads.
-
-            def report_lease_lost() -> None:
-                # Mirrors the Volume heartbeat: a lease whose owner is already
-                # releasing must not be poisoned, or the releaser (which sets ``stop``
-                # then joins this thread) and the poisoner (which wants the owner's
-                # operation lock) would wait on each other.
-                if stop.is_set() or on_lease_lost is None:
-                    return
-                on_lease_lost()
-
-            connection: Any = None
-            # The lease runs from its last renewal: Postgres frees the slot for another
-            # reader that long after renewed_at. Timed from the first failed renewal instead,
-            # at least a heartbeat later, the transport outlived the lease by up to a minute.
-            # Each renewal counts from when it began: Postgres stamps renewed_at as it runs, so
-            # timed from its return, a slow one overstated the lease left by its round trip.
-            # The first from the claim's start (``claimed_at``), else from here.
-            renewed = time.monotonic() if claimed_at is None else claimed_at
-            wait = _CONNECTION_SLOT_HEARTBEAT_SECONDS
-            try:
-                while not stop.wait(wait):
-                    wait = _CONNECTION_SLOT_HEARTBEAT_SECONDS
-                    try:
-                        if connection is None or connection.closed:
-                            # No longer than the lease has left, or a connect waiting out its
-                            # own timeout outlived it.
-                            left = _CONNECTION_SLOT_LEASE_SECONDS - (time.monotonic() - renewed)
-                            connection = self._lakebase().connect(timeout=max(1.0, left))
-                        # Taken before the renewal, so work done during it counts at the next.
-                        progressed = getattr(self, "_slot_progressed", False)
-                        self._slot_progressed = False
-                        attempt = time.monotonic()
-                        try:
-                            held = (
-                                heartbeat_slot(connection, slot, progressed=True)
-                                if progressed
-                                else heartbeat_slot(connection, slot)
-                            )
-                        except BaseException:
-                            # Counted at the renewal that succeeds.
-                            self._slot_progressed = self._slot_progressed or progressed
-                            raise
-                        if not held:
-                            # The guard rejected us: the lease was reclaimed and now
-                            # belongs to someone else. Nothing to retry.
-                            report_lease_lost()
-                            return
-                        renewed = attempt
-                        # The next due from when this one began, as the lease counts: a whole
-                        # heartbeat from a slow renewal's return began the next after Postgres
-                        # could free the slot.
-                        wait = max(0.0, renewed + _CONNECTION_SLOT_HEARTBEAT_SECONDS - time.monotonic())
-                    except Exception:
-                        now = time.monotonic()
-                        try:
-                            if connection is not None:
-                                connection.close()
-                        except Exception:
-                            pass
-                        connection = None
-                        # A transient error must not drop a healthy lease, but once the next
-                        # renewal would come after the lease has run out, another reader may
-                        # reclaim the slot first, so the transport has to go now.
-                        if now - renewed + _CONNECTION_SLOT_HEARTBEAT_SECONDS >= (
-                            _CONNECTION_SLOT_LEASE_SECONDS
-                        ):
-                            # 22: Informix Lakebase slot not renewed for {:.0f}s, and its lease runs
-                            # out before the next renewal; treating the lease as lost: {}
-                            logging.getLogger(__name__).warning(
-                                _m(22, now - renewed, slot),
-                                exc_info=True,
-                            )
-                            report_lease_lost()
-                            return
-                        # 23: Informix Lakebase slot renewal failed; will retry
-                        logging.getLogger(__name__).debug(_m(23), exc_info=True)
-            finally:
-                if connection is not None:
-                    try:
-                        connection.close()
-                    except Exception:
-                        pass
-
-        def _release_connection_slot(self, *, release: bool = True) -> None:
-            # Docstring: Free a Postgres lease, tolerating a lease already reclaimed.
-            #
-            # ``release=False`` only lets the lease go here: a poisoned one, which another
-            # reader reclaimed (its release is a no-op, by the epoch guard) or which renewals
-            # could no longer reach (it expires within a heartbeat).
-
-            slot = getattr(self, "_lakebase_slot", None)
-            # Stop the heartbeat before releasing, and clear the handles first so a
-            # re-entrant release cannot signal the same thread twice. Without this the
-            # thread outlives the lease it was renewing: the slot is freed, another
-            # reader claims it and bumps the epoch, and the stale heartbeat's next
-            # renewal is rejected -- which it correctly reports as a lost lease,
-            # poisoning a transport whose owner had already finished with it.
-            stop = getattr(self, "_connection_slot_heartbeat_stop", None)
-            heartbeat = getattr(self, "_connection_slot_heartbeat", None)
-            self._connection_slot_heartbeat_stop = None
-            self._connection_slot_heartbeat = None
-            if stop is not None:
-                # Under the lock a heartbeat reports a lost lease with: once set, it reports none.
-                with getattr(self, "_lease_signal_lock", None) or contextlib.nullcontext():
-                    stop.set()
-            if (
-                heartbeat is not None
-                and heartbeat is not threading.current_thread()
-                and heartbeat.ident is not None
-            ):
-                # Returns as soon as the thread exits, so an ordinary release pays
-                # nothing. The bound matters only if a renewal is mid-flight, and the
-                # epoch guard makes a late renewal harmless anyway. One never started is
-                # not joined: that raised, before the slot was let go.
-                heartbeat.join(timeout=_CONNECTION_SLOT_JOIN_SECONDS)
-            if slot is None:
-                return
-            self._lakebase_slot = None
-            # release_connection publishes a backlog hint only while a slot is held.
-            self._connection_slot = None
-            if not release:
-                return
-            try:
-                try:
-                    release_slot(self._lakebase_connection(), slot)
-                except Exception:  # pylint: disable=broad-except
-                    # Reaped while the read ran (the lease heartbeat has its own connection), or
-                    # left in a failed transaction by the advisory backlog-hint write: release
-                    # over a fresh one.
-                    stale, self._lakebase_conn = getattr(self, "_lakebase_conn", None), None
-                    with contextlib.suppress(Exception):
-                        stale.close()
-                    release_slot(self._lakebase_connection(), slot)
-            except Exception:
-                # Releasing is best effort: the lease expires on its own, so a failed
-                # release costs one slot for one lease period rather than a stranded
-                # slot as it did on the Volume.
-                # 24: Informix could not release Lakebase connection slot {}; its lease will expire
-                # instead
-                logging.getLogger(__name__).warning(
-                    _m(24, slot),
-                    exc_info=True,
-                )
-
-        def _poison_connection_slot_lease(
-            self, slot: Any = None, stop: threading.Event | None = None
-        ) -> None:
-            # Docstring: Abandon a lease that can no longer be renewed, closing the transport.
-            #
-            # Called from the heartbeat when renewal is rejected or fails persistently.
-            # The reader has provably lost its capacity slot, so continuing to use the
-            # SQLI connection would exceed the configured concurrency: another reader
-            # already owns the slot. Nothing here is Volume-specific -- it is about the
-            # Informix transport and the operation in flight on it. ``slot`` and ``stop`` are
-            # the heartbeat's: a slot released meanwhile is left alone, and so is one claimed
-            # since, which is another read's.
-
-            def superseded() -> bool:
-                held = getattr(self, "_lakebase_slot", None)
-                return slot is not None and ((stop is not None and stop.is_set()) or held is not slot)
-
-            lease_lost = getattr(self, "_connection_lease_lost", None)
-            # Checked and published as one, against a release stopping this heartbeat: one
-            # that checked first and published after release_connection had cleared the loss
-            # left it standing for the next read, whose first operation then failed on it.
-            with getattr(self, "_lease_signal_lock", None) or contextlib.nullcontext():
-                if superseded():
-                    return
-                if lease_lost is not None:
-                    # Publish loss before waiting. The active operation can finish its
-                    # bounded socket work, but its wrapper must discard the result.
-                    lease_lost.set()
-            operation_lock = getattr(self, "_operation_lock", None)
-            context: Any = contextlib.nullcontext()
-            # Whether an operation is still in flight when the transport is closed under it.
-            in_flight = False
-            if operation_lock is not None:
-                # Bound the wait for the active operation. The lease is already
-                # published as lost, so the operation's wrapper will discard its result
-                # regardless; what remains is closing the transport and freeing the
-                # slot. Waiting without a bound risks pairing with a releaser that is
-                # joining this thread. The guard in the heartbeat covers the ordinary
-                # release, and this covers the residue: a reader whose operation
-                # outlives the lease still gets its transport closed and slot freed
-                # here rather than leaving the lease poisoned indefinitely.
-                # Taken with a time limit and handed to the stack below, which a with cannot do.
-                # pylint: disable-next=consider-using-with
-                if operation_lock.acquire(timeout=_POISON_OPERATION_LOCK_SECONDS):
-                    context = contextlib.ExitStack()
-                    context.callback(operation_lock.release)
-                else:
-                    in_flight = True
-                    # 25: Informix connection-slot lease loss could not take the operation lock within
-                    # {:.0f}s; closing the transport while an operation is still in flight: {}
-                    logging.getLogger(__name__).warning(
-                        _m(25, _POISON_OPERATION_LOCK_SECONDS, getattr(self, "_connection_slot", None)),
-                    )
-            with context:
-                with self._connect_lock:
-                    if superseded():
-                        # Released while this waited for the operation lock: release_connection
-                        # closed the transport and cleared the loss, unless it ran before the loss
-                        # was set. A slot held now is a later read's, its transport too.
-                        if lease_lost is not None and getattr(self, "_lakebase_slot", None) is None:
-                            lease_lost.clear()
-                        return
-                    # 26: Informix connection-slot lease renewal failed persistently; closing SQLI
-                    # transport after the active operation exits
-                    logging.getLogger(__name__).error(_m(26))
-                    self._connected = False
-                    if in_flight and lease_lost is not None:
-                        # The operation still running must find the lease lost when it ends,
-                        # or it would return a result read without a slot, or take the closed
-                        # socket for a network drop and retry in place. Said before the
-                        # close: the close is what wakes that operation, and it looks at once.
-                        self._lease_loss_unseen = True
-                    try:
-                        close = getattr(self.transport, "close", None)
-                        if close is not None and in_flight:
-                            # Under an operation still reading: the socket is shut down
-                            # first, which is what wakes it (see InformixSqliClient.close).
-                            try:
-                                close(abrupt=True)
-                            except TypeError:  # a transport whose close takes no such word
-                                close()
-                        elif close is not None:
-                            close()
-                    except Exception:
-                        # 27: Failed to close SQLI transport after connection-slot lease loss
-                        logging.getLogger(__name__).warning(
-                            _m(27),
-                            exc_info=True,
-                        )
-                    finally:
-                        # Let go without Postgres I/O: a release of this lease is a no-op or
-                        # can't reach Lakebase, and here it ran under the bridge's locks.
-                        self._release_connection_slot(release=False)
-                        # With an operation in flight the loss stands until one has seen it.
-                        if lease_lost is not None and not in_flight:
-                            lease_lost.clear()
-
-        @classmethod
-        def _remove_connection_slot_tree(cls, path: str) -> None:
-            parent, name = os.path.split(path)
-            parts = os.path.normpath(path).split(os.sep)
-            if len(parts) >= 5 and parts[1] == "Volumes":
-                root = os.path.join(os.sep, *parts[1:5])
-                descriptor = _open_state_directory(root, parent)
-            else:
-                flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-                descriptor = os.open(parent or ".", flags)
-            try:
-                info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-                if not stat.S_ISDIR(info.st_mode):
-                    os.unlink(name, dir_fd=descriptor)
-                    return
-                _remove_candidate_tree_at(descriptor, name)
-                os.rmdir(name, dir_fd=descriptor)
-            finally:
-                os.close(descriptor)
-
-        def release_connection(self) -> None:
-            # Docstring: Release a finite worker poll's SQLI session without discarding metadata.
-
-            operation_lock = getattr(self, "_operation_lock", None)
-            context = operation_lock if operation_lock is not None else contextlib.nullcontext()
-            with context:
-                with self._connect_lock:
-                    # Both locks held: no operation runs and no lease shutdown is under way,
-                    # so a lost lease left standing has nobody left to see it. Taken down
-                    # here, or the next read's first operation would fail on it before it
-                    # could claim a slot.
-                    lease_lost = getattr(self, "_connection_lease_lost", None)
-                    lost = lease_lost is not None and lease_lost.is_set()
-                    if lease_lost is not None:
-                        lease_lost.clear()
-                    self._lease_loss_unseen = False
-                    if not self._connected:
-                        self._release_connection_slot()
-                        self._clear_released_lease_loss()
-                        return
-                    # Publish the backlog hint here: this is the last point at which
-                    # the connection is still live *and* the slot is still held, which
-                    # is exactly the position a waiter cannot reach. Advisory, so it
-                    # must never turn a completed read into a failed one. Not with the lease
-                    # lost: the slot is another reader's, and the hint's read of the current
-                    # LSN was a query outside max.concurrent.connections. Nor on a client that
-                    # closed itself: the read reconnected it, a login to close at once, holding
-                    # the slot and both locks, on every failed read of an outage.
-                    slot = getattr(self, "_connection_slot", None)
-                    if slot is not None and not lost and not _transport_closed(self.transport):
-                        self._publish_connection_backlog_hint()
-                    try:
-                        close = getattr(self.transport, "close", None)
-                        if close:
-                            close()
-                    finally:
-                        self._connected = False
-                        self._release_connection_slot()
-                        self._clear_released_lease_loss()
-
-        def _clear_released_lease_loss(self) -> None:
-            # Docstring: Clear a lost lease a heartbeat published before the release stopped it.
-            #
-            # release_connection clears the loss on entry, but the heartbeat it then stops
-            # may have published one in between. Once the stop is set (under the same lock)
-            # it publishes none, so clearing after the release leaves nothing standing.
-
-            lease_lost = getattr(self, "_connection_lease_lost", None)
-            with getattr(self, "_lease_signal_lock", None) or contextlib.nullcontext():
-                if lease_lost is not None:
-                    lease_lost.clear()
-                self._lease_loss_unseen = False
-
-        def reset_transport(self) -> None:
-            # Docstring: Drop a dead SQLI transport but keep the connection slot held.
-            #
-            # Used to recover from a mid-read connection drop: close the (already
-            # broken) transport and mark the bridge disconnected so the next
-            # ``_ensure_connected`` reconnects, *without* releasing and re-acquiring
-            # the connection slot. Releasing the slot here would reintroduce capacity
-            # contention on what is a transient network blip, and the caller is
-            # retrying the same read in place under the slot it already owns.
-
-            operation_lock = getattr(self, "_operation_lock", None)
-            context = operation_lock if operation_lock is not None else contextlib.nullcontext()
-            with context:
-                with self._connect_lock:
-                    if not self._connected:
-                        return
-                    try:
-                        close = getattr(self.transport, "close", None)
-                        if close:
-                            close()
-                    except Exception:
-                        # 28: Failed to close SQLI transport during reset; reconnecting anyway
-                        logging.getLogger(__name__).warning(
-                            _m(28),
-                            exc_info=True,
-                        )
-                    finally:
-                        self._connected = False
-
-        def _metadata_max_bytes(self) -> int | None:
-            # Docstring: ``metadata.max.bytes`` as a catalog query's result bound; ``0`` is unbounded.
-
-            return int(self.options.get("metadata.max.bytes", str(64 << 20))) or None
-
-        @_serialized_sqli_operation
-        def list_tables(self) -> list[dict[str, Any]]:
-            self._ensure_connected()
-            maximum = self._metadata_max_bytes()
-            # Every base table, the system catalog's included. Informix's CDC API refuses only
-            # views, temporary and non-logged tables and unlogged databases, so nothing else is
-            # left out by name or owner; tabtype 'T' already leaves views and synonyms out.
-            columns = self.transport.execute(
-                _CATALOG_COLUMNS_SQL.format(", t.owner, t.tabname")
-                + " ORDER BY t.owner, t.tabname, c.colno",
-                max_result_bytes=maximum,
-            )
-            keys = self.transport.execute(
-                _PRIMARY_KEY_SQL.format(",t.owner,t.tabname") + " ORDER BY t.owner,t.tabname",
-                max_result_bytes=maximum,
-            )
-            columns_by_table: dict[tuple[str, str], list[Any]] = {}
-            for row in columns:
-                # Without trailing blanks, as the targeted lookups key them (_describe_tables):
-                # systables.owner is CHAR(32), so a transport that keeps CHAR padding listed
-                # identities those lookups never matched.
-                identity = (
-                    str(_field(row, "owner", 8)).rstrip(" "),
-                    str(_field(row, "tabname", 9)).rstrip(" "),
-                )
-                columns_by_table.setdefault(identity, []).append(row)
-            keys_by_table = {
-                (
-                    str(_field(row, "owner", 16)).rstrip(" "),
-                    str(_field(row, "tabname", 17)).rstrip(" "),
-                ): [row]
-                for row in keys
-            }
-            # A table without a primary key is keyed by a UNIQUE index here too, as
-            # _describe_table keys it: the connector caches these tables, so a later read of
-            # one must see the key a direct lookup would.
-            unique_by_table: dict[tuple[str, str], list[Any]] = {}
-            if _option_bool(self.options, _PROMOTE_UNIQUE_INDEX_OPTION, True) and any(
-                table not in keys_by_table for table in columns_by_table
-            ):
-                for row in self.transport.execute(
-                    _UNIQUE_INDEX_SQL.format(",t.owner,t.tabname") + " ORDER BY t.owner,t.tabname",
-                    max_result_bytes=maximum,
-                ):
-                    table = (
-                        str(_field(row, "owner", 17)).rstrip(" "),
-                        str(_field(row, "tabname", 18)).rstrip(" "),
-                    )
-                    if table not in keys_by_table:
-                        unique_by_table.setdefault(table, []).append(row)
-            result = []
-            retained_bytes = (
-                _deep_size(result)
-                + _deep_size(columns)
-                + _deep_size(keys)
-                + _deep_size(unique_by_table)
-                if maximum
-                else 0
-            )
-            for (owner, name), table_columns in columns_by_table.items():
-                try:
-                    table = self._table_from_catalog_rows(
-                        owner,
-                        name,
-                        table_columns,
-                        keys_by_table.get((owner, name), []),
-                        unique_by_table.get((owner, name), []),
-                    )
-                except InformixError as error:
-                    # Not the whole list for one table (see _table_map).
-                    table = {"owner": owner, "name": name, "unreadable": str(error)}
-                if maximum:
-                    retained_bytes += _deep_size(table)
-                if maximum and retained_bytes > maximum:
-                    # 29: Informix metadata discovery exceeded metadata.max.bytes={}
-                    raise InformixError(_m(29, maximum))
-                result.append(table)
-            return result
-
-        @_serialized_sqli_operation
-        def get_table(self, identity: str) -> dict[str, Any]:
-            self._ensure_connected()
-            parts = _split_identity(identity)
-            if len(parts) != 3:
-                # 30: Invalid logical table identity {!r}
-                raise InformixError(_m(30, identity))
-            return self._describe_table(parts[1], parts[2])
-
-        @_serialized_sqli_operation
-        def table_versions(self, tabids: Sequence[int]) -> dict[int, tuple[str, str, int]]:
-            # Docstring: ``systables.version`` of the tables with these IDs, as table ID ->
-            # (owner, name, version), in one catalog query per _CATALOG_BATCH IDs.
-            #
-            # Informix bumps the version on every change to a table's definition -- a column
-            # added, changed, dropped, or renamed, an index or constraint created or dropped, a
-            # default changed, the table renamed -- and on UPDATE STATISTICS. An ID missing from
-            # the result no longer names a table.
-
-            self._ensure_connected()
-            maximum = self._metadata_max_bytes()
-            wanted = sorted({int(tabid) for tabid in tabids})
-            versions: dict[int, tuple[str, str, int]] = {}
-            for start in range(0, len(wanted), _CATALOG_BATCH):
-                batch = wanted[start : start + _CATALOG_BATCH]
-                rows = self.transport.execute(
-                    "SELECT tabid, owner, tabname, version FROM systables "
-                    f"WHERE tabtype = 'T' AND tabid IN ({', '.join('?' * len(batch))})",
-                    tuple(batch),
-                    max_result_bytes=maximum,
-                )
-                for row in rows:
-                    versions[int(_field(row, "tabid", 0))] = (
-                        # The padding of a CHAR column only: a delimited name can begin
-                        # with a space.
-                        str(_field(row, "owner", 1)).rstrip(" "),
-                        str(_field(row, "tabname", 2)).rstrip(" "),
-                        int(_field(row, "version", 3)),
-                    )
-            return versions
-
-        @_serialized_sqli_operation
-        def get_tables(self, identities: Sequence[str]) -> dict[str, dict[str, Any]]:
-            # Docstring: Describe several tables as get_table does, as identity -> table, in
-            # two or three catalog queries per _CATALOG_BATCH tables rather than per table; an
-            # identity missing from the result names no table. See _describe_tables.
-
-            self._ensure_connected()
-            wanted: dict[tuple[str, str], str] = {}
-            for identity in identities:
-                parts = _split_identity(identity)
-                if len(parts) != 3:
-                    # 30: Invalid logical table identity {!r}
-                    raise InformixError(_m(30, identity))
-                wanted[(parts[1], parts[2])] = identity
-            described = self._describe_tables(wanted)
-            return {wanted[table]: raw for table, raw in described.items()}
-
-        def _describe_tables(
-            self, tables: Iterable[tuple[str, str]]
-        ) -> dict[tuple[str, str], dict[str, Any]]:
-            # Docstring: _describe_table for several (owner, name) tables at once, as
-            # (owner, name) -> table; a table missing from the result doesn't exist.
-            #
-            # The queries select by table name and keep the owners asked for, so a same-named
-            # table of another owner is read and dropped. The UNIQUE-index query runs only for
-            # the tables without a primary key, as in _describe_table.
-
-            maximum = self._metadata_max_bytes()
-            wanted = set(tables)
-            names = sorted({name for _, name in wanted})
-            columns: dict[tuple[str, str], list[Any]] = {}
-            keys: dict[tuple[str, str], list[Any]] = {}
-            unique_indexes: dict[tuple[str, str], list[Any]] = {}
-
-            def rows_by_table(sql: str, batch: list[str], owner_at: int, into: dict) -> None:
-                for row in self.transport.execute(
-                    sql + f" AND t.tabname IN ({', '.join('?' * len(batch))})",
-                    tuple(batch),
-                    max_result_bytes=maximum,
-                ):
-                    table = (
-                        str(_field(row, "owner", owner_at)).rstrip(" "),
-                        str(_field(row, "tabname", owner_at + 1)).rstrip(" "),
-                    )
-                    if table in wanted:
-                        into.setdefault(table, []).append(row)
-
-            for start in range(0, len(names), _CATALOG_BATCH):
-                batch = names[start : start + _CATALOG_BATCH]
-                rows_by_table(
-                    _CATALOG_COLUMNS_SQL.format(", t.owner, t.tabname"),
-                    batch,
-                    8,
-                    columns,
-                )
-                rows_by_table(
-                    _PRIMARY_KEY_SQL.format(",t.owner,t.tabname"),
-                    batch,
-                    16,
-                    keys,
-                )
-            keyless = sorted({table[1] for table in wanted if table in columns and table not in keys})
-            if keyless and _option_bool(self.options, _PROMOTE_UNIQUE_INDEX_OPTION, True):
-                for start in range(0, len(keyless), _CATALOG_BATCH):
-                    rows_by_table(
-                        _UNIQUE_INDEX_SQL.format(",t.owner,t.tabname"),
-                        keyless[start : start + _CATALOG_BATCH],
-                        17,
-                        unique_indexes,
-                    )
-            described: dict[tuple[str, str], dict[str, Any]] = {}
-            for table in wanted:
-                if table not in columns:
-                    continue
-                ordered = sorted(columns[table], key=lambda row: int(_field(row, "colno", 3)))
-                try:
-                    described[table] = self._table_from_catalog_rows(
-                        table[0],
-                        table[1],
-                        ordered,
-                        keys.get(table, [])[:1],
-                        unique_indexes.get(table, []),
-                    )
-                except InformixError as error:
-                    # Its own, as list_tables marks one: a shard's batch failed with it, and every
-                    # table of the shard went to direct reads (see _ShardCatalog).
-                    described[table] = {"owner": table[0], "name": table[1], "unreadable": str(error)}
-            return described
-
-        @staticmethod
-        def _capture_table(capture: dict[str, Any]) -> tuple[str, str, str]:
-            # Docstring: A capture's native identity as (database, owner, name).
-
-            native = str(capture["identity"])
-            try:
-                database, qualified = native.split(":", 1)
-                owner, name = _split_identity(qualified)
-            except ValueError as error:
-                # 31: Invalid native table identity {!r}
-                raise InformixError(_m(31, native)) from error
-            return database, owner, name
-
-        def _assert_capture_layout(
-            self,
-            capture: dict[str, Any],
-            encoding: str,
-            catalog: dict[tuple[str, str], dict[str, Any]],
-        ) -> None:
-            # Docstring: Fail before decoding rows when catalog metadata changed mid-session.
-            #
-            # ``catalog`` is the read's captured tables as _describe_tables read them, once,
-            # when the first CDC metadata record arrived (see read_changes).
-
-            native = str(capture["identity"])
-            database, owner, name = self._capture_table(capture)
-            described = catalog.get((owner, name))
-            if described is None:
-                # 32: Informix schema changed for {!r} during CDC; run a full refresh before decoding
-                # additional records
-                raise InformixError(_m(32, native))
-            if described.get("unreadable"):
-                raise InformixError(described["unreadable"])
-            refreshed = _capture_descriptor(Table.parse(described, database), encoding)
-
-            def layout(value: dict[str, Any]) -> dict[str, tuple[Any, ...]]:
-                return {
-                    str(column["name"]): (
-                        str(column["type_name"]),
-                        int(column.get("length") or 0),
-                        column.get("precision"),
-                        column.get("scale"),
-                        str(column.get("encoding") or "utf-8"),
-                    )
-                    for column in value["descriptors"]
-                }
-
-            # Every captured column must still exist with the layout it is decoded by. Matched
-            # by name, not position: a column selection captures a subset of the catalog, and
-            # the CDC metadata record already fixes the order rows arrive in.
-            refreshed_layout = layout(refreshed)
-            capture_layout = layout(capture)
-            captured_unchanged = all(
-                refreshed_layout.get(column) == capture_layout[column] for column in capture["columns"]
-            )
-            if not captured_unchanged:
-                # 32: Informix schema changed for {!r} during CDC; run a full refresh before decoding
-                # additional records
-                raise InformixError(_m(32, native))
-
-        def _describe_table(self, owner: str, name: str) -> dict[str, Any]:
-            columns = self.transport.execute(
-                _CATALOG_COLUMNS_SQL.format("") + " AND t.owner = ? AND t.tabname = ? ORDER BY c.colno",
-                (owner, name),
-                max_result_bytes=self._metadata_max_bytes(),
-            )
-            keys = self.transport.execute(
-                _PRIMARY_KEY_SQL.format("") + " AND t.owner=? AND t.tabname=?",
-                (owner, name),
-                max_result_bytes=self._metadata_max_bytes(),
-            )
-            unique_indexes: list[Any] = []
-            # No primary key: fall back to a UNIQUE index (see _select_unique_index_key). Only
-            # queried when the table is physically key-less and the feature is enabled, so a
-            # normal keyed table pays nothing extra. The index name is fetched so the selection
-            # can break ties on it deterministically.
-            if not keys and _option_bool(self.options, _PROMOTE_UNIQUE_INDEX_OPTION, True):
-                unique_indexes = self.transport.execute(
-                    _UNIQUE_INDEX_SQL.format("") + " AND t.owner=? AND t.tabname=?",
-                    (owner, name),
-                    max_result_bytes=self._metadata_max_bytes(),
-                )
-            return self._table_from_catalog_rows(owner, name, columns, keys, unique_indexes)
-
-        def _table_from_catalog_rows(
-            self,
-            owner: str,
-            name: str,
-            columns: list[Any],
-            keys: list[Any],
-            unique_indexes: list[Any] | None = None,
-        ) -> dict[str, Any]:
-            parsed_columns = [_catalog_column(row) for row in columns]
-            for column in parsed_columns:
-                if column["type_name"] in {"INT8", "SERIAL8"}:
-                    column["cdc_supported"] = True
-                if column["type_name"] == "DATETIME":
-                    start, end = (column["length"] >> 8) & 0xF, column["length"] & 0xF
-                    column["cdc_supported"] = (
-                        start in {0, 2, 4, 6, 8, 10}
-                        and end in {0, 2, 4, 6, 8, 10, 11, 12, 13, 14, 15}
-                        and end >= start
-                    )
-            by_number = {
-                int(_field(row, "colno", 3)): str(_field(row, "colname", 0)) for row in columns
-            }
-            primary_keys = []
-            # Per-column index direction, parallel to primary_keys: True == the column
-            # is stored DESC in the key index (a negative catalog part number). Kept so
-            # a mixed-direction key can be paged in the index's own order instead of
-            # forcing an all-ascending sort. Normalized to [] when every column is ASC
-            # so the common case carries no extra state and behaves exactly as before.
-            key_descending: list[bool] = []
-            # A UNIQUE index with nullable column(s) that could stand in as the key only if the
-            # per-table allow.nullable.index option is set. Reported as a catalog fact (columns
-            # + directions); the connector promotes it, since that option is table-level.
-            nullable_index_key: list[tuple[str, bool]] = []
-            if keys:
-                for position in range(16):
-                    column_number = int(_field(keys[0], f"part{position + 1}", position))
-                    if column_number != 0:
-                        primary_keys.append(by_number[abs(column_number)])
-                        key_descending.append(column_number < 0)
-            elif unique_indexes:
-                # No primary-key constraint: stand a UNIQUE index in for it (deterministically
-                # chosen -- see _select_unique_index_key). The resulting key is catalog-derived,
-                # so a schema refresh re-derives it; an explicit primary.keys option still
-                # overrides it downstream in _apply_primary_key_override.
-                nullable_by_name = {
-                    column["name"]: bool(column["nullable"]) for column in parsed_columns
-                }
-                index_parts = [
-                    (
-                        str(_field(index, "idxname", 0)),
-                        [
-                            int(_field(index, f"part{position + 1}", position + 1))
-                            for position in range(16)
-                        ],
-                    )
-                    for index in unique_indexes
-                ]
-                # Only a table whose chosen index holds such a column keys differently: one that
-                # reads today keeps its key.
-                unusable = frozenset(
-                    column["name"]
-                    for column in parsed_columns
-                    if _unsupported_column(Column.parse(column))
-                )
-                selected = _select_unique_index_key(
-                    index_parts, by_number, nullable_by_name, unusable=unusable
-                )
-                primary_keys = [name for name, _ in selected]
-                key_descending = [is_desc for _, is_desc in selected]
-                if not primary_keys:
-                    # No all-NOT-NULL unique index qualified. Offer the nullable-relaxed
-                    # candidate for the connector to promote when allow.nullable.index is set.
-                    nullable_index_key = _select_unique_index_key(
-                        index_parts, by_number, nullable_by_name, allow_nullable=True, unusable=unusable
-                    )
-            try:
-                tabid = int(_field(columns[0], "tabid", 4))
-            except (IndexError, KeyError, TypeError, ValueError) as error:
-                # 33: Informix catalog metadata for {}.{} is missing tabid
-                raise InformixError(_m(33, owner, name)) from error
-            if tabid <= 0:
-                # 34: Informix catalog metadata for {}.{} has invalid tabid {}
-                raise InformixError(_m(34, owner, name, tabid))
-            table = {
-                "database": self.config["database"],
-                "owner": owner,
-                "name": name,
-                "columns": parsed_columns,
-                "primary_keys": primary_keys,
-                # Only carry directions for a genuinely mixed/descending key; an
-                # all-ascending key stays [] so nothing downstream changes for it.
-                "key_descending": key_descending if any(key_descending) else [],
-                # The nullable-relaxed unique-index candidate as [[name, descending], ...],
-                # promotable only when the table sets allow.nullable.index.
-                "nullable_index_key": [[name, is_desc] for name, is_desc in nullable_index_key],
-                "incarnation": str(tabid),
-            }
-            self._refresh_paging_facts(owner, name, table)
-            return table
-
-        @_serialized_sqli_operation
-        def column_defaults(self, identity, columns):
-            # Docstring: Return which of ``columns`` have a non-NULL default in the catalog.
-            #
-            # ``sysdefaults`` holds one row per column with an explicit default; type ``N`` is
-            # ``DEFAULT NULL``, which leaves existing rows NULL like no default at all, so it is
-            # not reported.
-
-            self._ensure_connected()
-            database, owner, name = _split_identity(identity)
-            for identifier in (database, owner, name, *columns):
-                if not _IDENTIFIER.fullmatch(identifier):
-                    # 35: Unsafe column-default identifier {!r}
-                    raise InformixError(_m(35, identifier))
-            rows = self.transport.execute(
-                "SELECT c.colname, d.type FROM systables t "
-                "JOIN syscolumns c ON t.tabid = c.tabid "
-                "JOIN sysdefaults d ON d.tabid = c.tabid AND d.colno = c.colno "
-                "WHERE t.tabtype = 'T' AND t.owner = ? AND t.tabname = ?",
-                (owner, name),
-                max_result_bytes=self._metadata_max_bytes(),
-            )
-            wanted = set(columns)
-            return sorted(
-                {
-                    str(_field(row, "colname", 0)).rstrip(" ")
-                    for row in rows
-                    if str(_field(row, "colname", 0)).rstrip(" ") in wanted
-                    and str(_field(row, "type", 1)).strip().upper() != "N"
-                }
-            )
 
 
     ########################################################
@@ -21749,6 +21794,1123 @@ def register_lakeflow_source(spark):
 
 
     ########################################################
+    # src/databricks/labs/community_connector/sources/informix/informix_scan.py
+    ########################################################
+
+    _NOT_STAGED = object()
+
+
+    def _key_directions(value) -> tuple[bool, ...]:
+        # Docstring: A key's column directions, () where every column is ascending.
+
+        directions = tuple(bool(v) for v in value or ())
+        return directions if any(directions) else ()
+
+
+    class _ScanMixin:
+        # Docstring: Incremental chunks, snapshots, and the index-ordered scan's progress files.
+
+        def _read_incremental_step(
+            self, table: Table, checkpoint: dict, options: dict[str, str]
+        ) -> tuple[Iterator[dict], dict]:
+            incremental = dict(checkpoint["incremental"])
+            exact = incremental.get("exact")
+            replaying = self._replay_stop_lsn(options) is not None
+            if exact and not replaying:
+                # The pages of chunks whose windows are closed: the batches that read them, and
+                # those that closed them, are committed, so no replay serves or judges by them.
+                self._cleanup_consumed_snapshot_stage_pages(
+                    table,
+                    *exact,
+                    int(incremental["boundary_lsn"]),
+                    min([window[0] for window in incremental["windows"]] + [incremental["chunks"]]),
+                )
+            # Stream a bounded batch of committed changes from the current cursor.
+            cdc_rows, end = self._read_stream(table, checkpoint, options, deletes=False)
+            if exact:
+                # Less the windows the stream has read through (see _drop_copied_changes).
+                incremental["windows"] = end["incremental"]["windows"]
+            if isinstance(cdc_rows, _SpilledRows):
+                # A transaction that spilled is a batch of its own, served from its pages: listed
+                # here with a chunk, its rows were read back onto the driver whole. The next
+                # batch reads the chunk.
+                return cdc_rows, {**end, "incremental": incremental}
+            output = list(cdc_rows)
+            # The stream reader may return a freshly built offset that drops the
+            # incremental block; the schema it used is authoritative for chunking.
+            live = self._refresh_table_schema(table, None)
+            if (
+                end.get("schema_fingerprint") != _schema_fingerprint(live)
+                and self._replay_stop_lsn(options) is None
+            ):
+                # A step to a generation the live layout has moved past reads nothing under it
+                # (see _read_stream), so the copy keeps its cursor until a read reaches the live
+                # schema: a chunk read now would land rows under columns that are not current.
+                # A replay reads the chunk its batch read, under the live layout, to the cursor
+                # Spark logged (none past a metadata-only step, whose cursor did not move).
+                return iter(output), _with_backlog_streak(
+                    {**end, "incremental": incremental}, checkpoint, True
+                )
+            table = live
+            # A replay repeats a batch an earlier update logged, its change-log range and copy
+            # chunk alike, so it reads with the bound that batch had: the change log it repeats
+            # began before that bound was captured, and carries every row inserted above it.
+            # Captured again, a bound lowered by rows deleted at the table's top since ended the
+            # copy short of the cursor Spark logged, and the replay failed on every restart.
+            # Not a copy that follows the stream: its bound rides in one offset with the stream's
+            # position, and a bound moved would leave rows the stream dropped to the copy uncopied,
+            # or those it kept copied again.
+            logged_max = options.get(_REPLAY_MAX_PK_OPTION) if replaying and not exact else None
+            if logged_max is not None:
+                # The bound the batch had, which it may have captured again (below): with its
+                # start's, a replay of a batch that read past it ended short of its cursor (7).
+                incremental["max_pk"] = json.loads(logged_max)
+            elif (
+                not exact
+                and (
+                    not replaying
+                    or self._replay_stop_pk(options, table.primary_keys) is _REPLAY_DRAIN_TO_MAX_PK
+                )
+                and self._incremental_bound_is_foreign(incremental)
+            ):
+                # A replay of a batch that finished the copy has no bound in the end it logged: it
+                # captures the bound again as the batch did, or it stopped at the start's old one
+                # and the keys above it were never copied.
+                # A bound from an earlier update was captured before this update's CDC
+                # start, which would orphan rows inserted in between. Recapture it --
+                # and only it, since the cursor still names rows this table holds. After the
+                # stream read, so a schema change the copy can't take is refused first (a key
+                # widened to FLOAT, 468, recorded for the delete reader): read before it, the
+                # bound's query met the changed table and failed on the float, or worse.
+                # 232: Informix incremental snapshot bound for '{}' was captured by scope={} but this
+                # update is scope={}; recapturing the snapshot bound so rows above a stale bound are not
+                # orphaned between the snapshot and the change stream
+                logging.getLogger(__name__).warning(
+                    _m(232, table.exposed_name, incremental.get("scope"), self._registration_scope),
+                )
+                # In the expressions the copy pages by, the checkpoint's own (see
+                # _next_incremental_chunk), not those today's options would give: with
+                # snapshot.incremental.datetime.as.string turned off mid-copy the bound was
+                # left stale, and turned on, recaptured in another space than the cursor.
+                incremental = self._rebound_incremental_block(
+                    table, incremental, dict(incremental.get("chunk_exprs") or {})
+                )
+            if not incremental["done"]:
+                chunk_rows, read = (
+                    self._copy_chunk(table, incremental, options, int(end["commit_lsn"]))
+                    if exact
+                    else self._next_incremental_chunk(table, incremental, options)
+                )
+                if self._replay_stop_lsn(options) is None and _schema_fingerprint(
+                    self._refresh_table_schema(table, None)
+                ) != _schema_fingerprint(table):
+                    # The layout changed while the chunk was read (checked above only before it):
+                    # a column added meanwhile, and a row written to it, landed the chunk without
+                    # the column and stamped after the write, so a merge kept the chunk's row and
+                    # lost the new value. The chunk goes back, its cursor where it was, and the
+                    # next batch takes the step and reads it under the new layout. A chunk an
+                    # exact copy staged is staged again then (_copy_chunk).
+                    return iter(output), _with_backlog_streak(
+                        {**end, "incremental": incremental}, checkpoint, True
+                    )
+                incremental = read
+                output.extend(chunk_rows)
+            # A copy that follows the stream keeps its block until its last window is closed in
+            # a batch that is committed: a replay of the batch that closed it judges by its page.
+            # A replay, which can read in several polls, drops it as the batch it repeats did.
+            keep = exact and (
+                self._replay_stop_pk(options, table.primary_keys) is not _REPLAY_DRAIN_TO_MAX_PK
+                if replaying
+                else incremental["windows"] or checkpoint["incremental"]["windows"]
+            )
+            if incremental["done"] and not keep:
+                if exact and not replaying:
+                    self._snapshot_cleanup_executor().submit(
+                        self._delete_snapshot_page,
+                        os.path.join(
+                            self._snapshot_stage_namespace(table, *exact),
+                            "runs",
+                            str(incremental["boundary_lsn"]),
+                        ),
+                    )
+                end.pop("incremental", None)
+            else:
+                end = dict(end)
+                end["incremental"] = incremental
+                # An unfinished incremental copy is *exact* proof of outstanding work,
+                # stronger than the CDC row-budget signal _read_stream just applied:
+                # the chunk cursor has not yet reached the snapshot's upper bound, so
+                # rows demonstrably remain. Without this the backlog signal is blind
+                # for the whole bulk-copy phase -- which is precisely when a flow has
+                # the most to catch up (observed after a full refresh: every reader
+                # was in the incremental phase and none recorded a streak).
+                #
+                # Idempotent with the call inside _read_stream: both derive the new
+                # value from ``checkpoint``, not from ``end``. A copy that has read its last
+                # chunk and waits for the stream to pass its windows has no rows left: what
+                # the stream found stands.
+                if not incremental["done"]:
+                    end = _with_backlog_streak(end, checkpoint, True)
+            return iter(output), end
+
+        # pylint: disable-next=too-many-locals,too-many-statements
+        def _next_incremental_chunk(
+            self, table: Table, incremental: dict, options: dict[str, str]
+        ) -> tuple[list[dict[str, Any]], dict]:
+            # The cursor and bound were paged in the key ordering recorded at seed
+            # time. If the table's key index direction now differs -- e.g. an
+            # all-ascending checkpoint resumed under mixed-direction paging, or vice
+            # versa -- the persisted cursor is not comparable in the new order, and
+            # resuming would silently skip rows. Fail closed: the copy must restart.
+            # A key all ascending compares alike however it was written: as no directions where
+            # it is normalized, one False per column where it is carried (_carry_table_options).
+            seeded_descending = _key_directions(incremental.get("key_descending"))
+            if seeded_descending != _key_directions(table.key_descending):
+                # 237: Incremental snapshot for '{}' was seeded with a different key ordering than the
+                # table's current key index; the paged cursor cannot be compared across the change. Run
+                # a full refresh.
+                raise InformixError(_m(237, table.exposed_name))
+            page_size = self._table_int_option(
+                options, "snapshot.page.size", _DEFAULT_SNAPSHOT_PAGE_SIZE, minimum=1
+            )
+            chunk_exprs = dict(incremental.get("chunk_exprs") or {})
+            # Columns chunked by an order-preserving expression are compared and
+            # cursored on the rendered "__chunk_<key>" string, not the raw value.
+            cursor_names = [
+                f"__chunk_{key}" if key in chunk_exprs else key for key in table.primary_keys
+            ]
+            # The cursor/bound comparisons below must run in the key index's own scan
+            # order. For a mixed-direction key that is not Python's all-ascending tuple
+            # order, so wrap the DESC columns to flip just those positions. A chunked
+            # key compares on the always-ascending "__chunk_" strings, and an
+            # all-ascending key is left exactly as before.
+            order_desc = () if chunk_exprs else tuple(table.key_descending)
+
+            def order_key(values: Sequence[Any]) -> tuple:
+                return _order_key(values, order_desc)
+
+            last_pk = (
+                None
+                if incremental.get("last_pk") is None
+                else _decode_snapshot_stage_value(incremental["last_pk"])
+            )
+            max_pk = tuple(_decode_snapshot_stage_value(incremental["max_pk"]))
+            # The cursor and the bound are compared against keys read from the
+            # refreshed table, which _read_incremental_step may have re-read between
+            # the CDC read and this chunk. A cursor of the wrong arity would compare
+            # mismatched tuples: every value still exists, so rows would be skipped
+            # with no error. The blocking path validates this in snapshot_page; do the
+            # same here rather than rely on the schema guards upstream.
+            if last_pk is not None:
+                validate_snapshot_arity(last_pk, table.primary_keys)
+            validate_snapshot_arity(max_pk, table.primary_keys)
+            # A replay must reproduce the whole committed key range, so it stops at
+            # the cursor ``end`` recorded rather than after one page. ``null`` means
+            # the copy finished inside that range, which leaves max_pk as the bound.
+            replay_stop_pk = self._replay_stop_pk(options, table.primary_keys)
+            if replay_stop_pk is _REPLAY_BEFORE_FIRST_CHUNK:
+                return [], dict(incremental)
+            replaying_chunk = replay_stop_pk is not None
+            bound = max_pk
+            if replay_stop_pk is not None and replay_stop_pk is not _REPLAY_DRAIN_TO_MAX_PK:
+                # min() in the key's own paging order, not Python's default.
+                bound = replay_stop_pk if order_key(replay_stop_pk) < order_key(max_pk) else max_pk
+
+            if (
+                replaying_chunk
+                and last_pk is not None
+                and replay_stop_pk is not _REPLAY_DRAIN_TO_MAX_PK
+                and order_key(tuple(last_pk)) >= order_key(bound)
+            ):
+                # A replay already at its committed cursor, as a second poll of a range is,
+                # has no chunk rows left to read.
+                return [], dict(incremental)
+
+            def cursor_key(row: dict[str, Any]) -> tuple:
+                return tuple(row[name] for name in cursor_names)
+
+            chunk_lsn: int | None = None
+            bounded: list[dict[str, Any]] = []
+            passed_upper_bound = False
+            has_more = False
+            cursor = last_pk
+            # One fetch for an ordinary read. A replay keeps paging until it reaches
+            # the committed cursor, because rows inserted into that range since the
+            # original read can push it beyond a single page -- and stopping short is
+            # the truncation this bound exists to prevent.
+            for _ in range(_REPLAY_MAX_CHUNK_FETCHES):
+                # Ask for one row more than the page keeps, so "the page filled" and
+                # "rows remain" are distinguishable rather than inferred: the same
+                # probe the blocking consistent_snapshot loop uses.
+                fetch_lsn, raw = self._snapshot_read_with_reconnect(
+                    lambda cursor=cursor: self._bridge.snapshot_chunk(
+                        table.identity,
+                        [column.name for column in table.columns],
+                        list(table.primary_keys),
+                        cursor,
+                        page_size + 1,
+                        # The table's limit: left out, the bridge took the connection's.
+                        max_bytes=self._table_int_option(options, "snapshot.max.bytes", 0, minimum=0),
+                        chunk_exprs=chunk_exprs or None,
+                        snapshot_filter=_snapshot_predicate(incremental.get("snapshot_filter"), table),
+                        key_descending=list(table.key_descending),
+                    ),
+                    table=table,
+                    operation="chunk read",
+                )
+                try:
+                    fetch_lsn = _strict_lsn(fetch_lsn, "chunk_lsn")
+                except ValueError as error:
+                    # 238: Incremental snapshot chunk for '{}' returned an invalid LSN
+                    raise InformixError(_m(238, table.exposed_name)) from error
+                # Every row in this batch is stamped with the LSN of the fetch that
+                # read it, so a multi-fetch replay keeps each row's own read point.
+                if chunk_lsn is None:
+                    chunk_lsn = fetch_lsn
+                has_more = len(raw) > page_size
+                # Rows beyond the snapshot's captured upper bound are left to the
+                # change stream (maximum-key semantics). A replay's own bound
+                # is tracked separately: stopping there says nothing about whether the
+                # snapshot is finished.
+                page: list[dict[str, Any]] = []
+                stopped_at_bound = False
+                for row in raw[:page_size]:
+                    key = cursor_key(row)
+                    if order_key(key) > order_key(max_pk):
+                        passed_upper_bound = True
+                        break
+                    if order_key(key) > order_key(bound):
+                        stopped_at_bound = True
+                        break
+                    page.append(row)
+                bounded.extend(page)
+                if page:
+                    cursor = cursor_key(page[-1])
+                reached_bound = cursor is not None and order_key(cursor) >= order_key(bound)
+                if not replaying_chunk or passed_upper_bound or stopped_at_bound:
+                    break
+                if reached_bound or not page or not has_more:
+                    break
+            else:
+                # 239: Replayed incremental snapshot range for '{}' did not reach its committed cursor
+                # within {} chunk reads
+                raise InformixError(_m(239, table.exposed_name, _REPLAY_MAX_CHUNK_FETCHES))
+            last_cursor = cursor_key(bounded[-1]) if bounded else None
+            to_cursor = replaying_chunk and replay_stop_pk is not _REPLAY_DRAIN_TO_MAX_PK
+            if to_cursor:
+                # The key-ordered scan went past the replay's bound, reached it, or reached the
+                # end of the table: every row of the range that still exists was read. A chunk
+                # holds no lock across batches, so the rows at its end may have been deleted
+                # since its batch, and the replay stands at the cursor Spark logged regardless.
+                last_cursor = bound
+            # Strip the "__chunk_<key>" helper aliases before shaping so they never
+            # reach the emitted row or the destination schema.
+            chunk_aliases = [f"__chunk_{key}" for key in chunk_exprs]
+            cleaned = [
+                {key: value for key, value in row.items() if key not in chunk_aliases}
+                for row in bounded
+            ]
+            stamp = chunk_lsn if chunk_lsn is not None else 0
+            commit_time = self._source_utc_time()
+            shaped = [
+                _shape_snapshot(row, stamp, table, options, commit_time=commit_time)
+                for row in self._landed_rows(table, cleaned)
+            ]
+            result = dict(incremental)
+            result["chunk_lsn"] = str(stamp)
+            if last_cursor is not None:
+                result["last_pk"] = _encode_snapshot_stage_value(list(last_cursor))
+            # Only the snapshot's own bound ends the copy. A replay stops at the
+            # committed cursor, which normally sits well below max_pk, so treating
+            # that stop as completion would abandon the rest of the copy: the flow
+            # would leave the incremental phase with most of the table uncopied. A row
+            # past max_pk, or the end of the table, says the same only for a replay of
+            # the batch that finished the copy, which drains to max_pk as that batch did.
+            reached_max_key = last_cursor is not None and order_key(last_cursor) >= order_key(max_pk)
+            if to_cursor:
+                done = reached_max_key
+            else:
+                done = passed_upper_bound or not has_more or reached_max_key
+            result["done"] = done
+            return shaped, result
+
+        def _copy_chunk(
+            self, table: Table, incremental: dict, options: dict[str, str], streamed: int
+        ) -> tuple[list[dict[str, Any]], dict]:
+            # Docstring: The next chunk of a copy that follows the stream, read once the stream
+            # is at ``streamed`` and staged as one immutable page; a replay's served from it.
+            #
+            # The page records the chunk's window: its keys, and the log positions it was read
+            # between, from the later of its read's start and ``streamed`` (the stream dropped
+            # the changes to its keys up to there, which the chunk holds) to the log's end after
+            # the read. The stream judges each change to those keys by it (_drop_copied_changes).
+            # Read again, a chunk holds other rows than the page the stream judges by.
+
+            scope, schema_id = incremental["exact"]
+            lsn, number = int(incremental["boundary_lsn"]), incremental["chunks"]
+            stop = self._replay_stop_pk(options, table.primary_keys)
+            if stop is None:
+                rows, result = self._next_incremental_chunk(table, incremental, options)
+                after = self._snapshot_read_with_reconnect(
+                    self._bridge.current_lsn, table=table, operation="chunk end"
+                )
+                meta = {
+                    "window": [
+                        number,
+                        incremental["last_pk"],
+                        result["max_pk"] if result["done"] else result["last_pk"],
+                        str(max(int(result["chunk_lsn"]), streamed)),
+                        str(after),
+                    ],
+                    "last_pk": result["last_pk"],
+                    "done": result["done"],
+                }
+                # In place of a page a read of this chunk staged for a batch never logged. Over
+                # REST the page is overwritten in place, and the mount need not answer at all;
+                # on the mount, after a REST refusal too, the page there is removed first.
+                self._publish_snapshot_stage_page(
+                    table, scope, schema_id, lsn, number, rows, json.dumps(meta), overwrite=True
+                )
+            elif stop is _REPLAY_BEFORE_FIRST_CHUNK or (
+                stop is not _REPLAY_DRAIN_TO_MAX_PK
+                and incremental["last_pk"] is not None
+                and tuple(_decode_snapshot_stage_value(incremental["last_pk"])) == stop
+            ):
+                # The batch replayed read no chunk: its cursor stayed.
+                return [], incremental
+            else:
+                record = self._read_snapshot_stage_page_record(table, scope, schema_id, lsn, number)
+                meta = json.loads(record["lower_pk"])
+                rows = _decode_snapshot_stage_value(record["rows"])
+            return rows, {
+                **incremental,
+                "last_pk": meta["last_pk"],
+                "done": meta["done"],
+                "chunks": number + 1,
+                "windows": [*incremental["windows"], meta["window"]],
+            }
+
+        @staticmethod
+        def _replay_stop_pk(
+            options: dict[str, str], primary_keys: tuple[str, ...]
+        ) -> object | tuple | None:
+            # Docstring: The chunk cursor a replayed read must stop at, or None if unbounded.
+            #
+            # JSON ``null`` returns a sentinel rather than None: both use max_pk as the
+            # numerical bound, but the replay must keep fetching pages until it reaches
+            # that bound while an ordinary read intentionally fetches only one page.
+            #
+            # Validated rather than trusted, for the same reason as the LSN bound: a
+            # malformed value would silently widen the replay back to the behaviour
+            # being fixed.
+
+            raw = options.get(_REPLAY_STOP_PK_OPTION)
+            if raw is None:
+                return None
+            try:
+                decoded = json.loads(raw)
+            except ValueError as error:
+                # 240: Informix replay stop cursor is not valid JSON
+                raise InformixError(_m(240)) from error
+            if decoded is None:
+                return _REPLAY_DRAIN_TO_MAX_PK
+            if decoded == {"before_first_chunk": True}:
+                return _REPLAY_BEFORE_FIRST_CHUNK
+            if not isinstance(decoded, list):
+                # 241: Informix replay stop cursor must be a list or null
+                raise InformixError(_m(241))
+            cursor = _decode_snapshot_stage_value(decoded)
+            validate_snapshot_arity(cursor, primary_keys)
+            return tuple(cursor)
+
+        def _served_snapshot_table(
+            self, table: Table, effective_start: dict, end_offset: dict | None
+        ) -> Table:
+            # Docstring: ``table`` for a served snapshot batch, failing 243 on drift: checked by
+            # its start's fingerprint, or a first batch's by the one its end pinned.
+            if effective_start and effective_start.get("phase") not in (None, "snapshot"):
+                return table
+            expected = (effective_start or end_offset or {}).get("schema_fingerprint")
+            if not expected or not self._snapshot_schema_due(table):
+                return self._snapshot_schema_held(table, expected) if expected else table
+            # A catalog lookup, as get_partitions' own: outside one it waited for a slot, then kept
+            # the slot and its session for the stage, and after a last batch for good.
+            with self._metadata_access():
+                return self._snapshot_schema_held(table, expected)
+
+        def _snapshot_schema_due(self, table: Table) -> bool:
+            # Docstring: Whether _snapshot_schema_held reads the live schema now, not its cache.
+
+            last = self._snapshot_schema_refreshed_at.get(table.identity)
+            return last is None or time.monotonic() - last >= self._snapshot_schema_refresh_interval
+
+        def _snapshot_schema_held(self, table: Table, expected: str | None) -> Table:
+            # Docstring: ``table`` for a snapshot read on from its checkpoint, failing 243 where the
+            # schema or a fingerprinted option no longer gives the snapshot's ``expected``.
+            #
+            # Staged serve reads immutable, self-describing pages from the Volume, so it needs
+            # no live Informix schema. Re-query it only every _snapshot_schema_refresh_interval
+            # seconds to catch mid-snapshot drift; between refreshes, validate the pinned
+            # fingerprint against the cached table (no connection, no catalog query). The first
+            # resume microbatch always refreshes (no timestamp yet). Both readers check here:
+            # the partitioned one's continuations carried the fingerprint on unchecked, and
+            # served the rest of a snapshot under changed options (initial_only, whose stream
+            # never reads, to its end).
+
+            if self._snapshot_schema_due(table):
+                table = self._refresh_table_schema(table, expected)
+                self._snapshot_schema_refreshed_at[table.identity] = time.monotonic()
+            elif expected != _schema_fingerprint(table):
+                # 243: Informix schema changed for '{}' during ingestion; run a full refresh before
+                # reading additional snapshot or CDC records
+                raise InformixError(_m(243, table.exposed_name))
+            return table
+
+        # pylint: disable-next=too-many-branches,too-many-locals,too-many-statements
+        def _read_snapshot(
+            self,
+            table: Table,
+            start: dict | None,
+            options: dict[str, str],
+            *,
+            pipeline_scope_override: str | None = None,
+            allow_keyless: bool = False,
+        ):
+            checkpoint = _validated_offset(start) if start else None
+            pipeline_scope = pipeline_scope_override or self._pipeline_scope()
+            # Hand the bridge the same progress callback the drain worker installed, so a worker
+            # blocked acquiring its slot (before any page is staged) can keep the consumer's
+            # liveness watchdog alive while the pool is turning over. None for non-drain reads,
+            # where slot-wait liveness is off anyway. Constructs the bridge without connecting.
+            self._bridge._slot_wait_liveness = self._drain_progress
+            if checkpoint and checkpoint.get("schema_fingerprint") is None:
+                # 242: Informix snapshot checkpoint for '{}' predates schema-safe offsets; run a full
+                # refresh
+                raise InformixError(_m(242, table.exposed_name))
+            expected_fingerprint = checkpoint.get("schema_fingerprint") if checkpoint else None
+            if checkpoint:
+                table = self._snapshot_schema_held(table, expected_fingerprint)
+            else:
+                table = self._refresh_table_schema(table, expected_fingerprint)
+            if not _cdc_capable(table) and not (
+                allow_keyless and all(column.cdc_supported for column in table.columns)
+            ):
+                # 244: Table '{}' is no longer CDC-capable after metadata refresh; run a full refresh
+                # after restoring its primary key and supported schema
+                raise InformixError(_m(244, table.exposed_name))
+            # The key columns the drain pages by: none for a keyless table or a cursor scan,
+            # which then reads through one unordered forward-only cursor.
+            scan_keys = () if self._snapshot_cursor_scan(options) else table.primary_keys
+            if scan_keys:
+                page_size = self._table_int_option(
+                    options, "snapshot.page.size", _DEFAULT_SNAPSHOT_PAGE_SIZE, minimum=1
+                )
+            else:
+                # A keyless initial snapshot pages positionally and stages larger pages by
+                # default; its own knob so it never changes keyed keyset chunk sizing. A
+                # cursor scan of a keyed table pages the same way, so it shares the knob.
+                page_size = self._table_int_option(
+                    options,
+                    "keyless.snapshot.page.size",
+                    _DEFAULT_KEYLESS_SNAPSHOT_PAGE_SIZE,
+                    minimum=1,
+                )
+            if checkpoint:
+                # Resolve the staging scope from the *checkpoint*, not this update's
+                # registration scope. The staged pages and manifest were written under the
+                # update scope that created them (``{pipeline_id}_@_{update_id}``), which the
+                # checkpoint records; the current registration scope carries a fresh update_id
+                # after a stop/start. Locating the pages by their creating scope -- together
+                # with the schema_id and snapshot_lsn the checkpoint also pins -- lets a
+                # resumed read find them instead of missing the manifest and forcing a full
+                # refresh mid-load. Full-refresh semantics are untouched: a full refresh clears
+                # the Spark checkpoint, so it arrives with no offset and takes the else branch,
+                # where the update-scoped initialization record establishes a fresh boundary
+                # and re-snapshots. A legacy offset without a stored scope falls back to the
+                # registration scope (the prior behaviour).
+                # For a handoff relocation the pages live under the *capturing* flow's scope,
+                # carried on stage_scope; the offset's own pipeline_scope is already the new
+                # flow's. stage_scope drives the manifest and page reads; pipeline_scope drives
+                # the emitted offsets. Absent stage_scope, the two coincide (unchanged).
+                pipeline_scope, stage_scope = self._offset_scopes(checkpoint)
+                high_water = int(checkpoint["snapshot_lsn"])
+                schema_id = str(checkpoint["schema_id"])
+                manifest = self._read_snapshot_stage_manifest(table, stage_scope, schema_id)
+                if manifest is None:
+                    if self._table_snapshot_source(options) is not None:
+                        # A .unl serve stages no pages: its checkpoint is a split position the
+                        # partitioned reader's windows advance, and the simple reader can only
+                        # serve an extract whole.
+                        # 423: Informix file snapshot of '{}' is part-way through a serve in split
+                        # windows, which only stream.partitioned=true can continue; set it back to true
+                        # until the snapshot has finished, and no full refresh is needed
+                        raise InformixError(_m(423, table.exposed_name))
+                    # 245: Incremental snapshot state for '{}' is missing; run a full refresh
+                    raise InformixError(_m(245, table.exposed_name))
+                if int(manifest["snapshot_lsn"]) != high_water:
+                    # 246: Incremental snapshot boundary mismatch for '{}'
+                    raise InformixError(_m(246, table.exposed_name))
+                page_index = int(checkpoint["snapshot"].get("page_index", -1))
+                if page_index == 0 and int(manifest["page_count"]) == 0:
+                    # The replay of an empty table's first batch (_staged_first_batch_start):
+                    # it served nothing and went on to the stream, as it does here.
+                    return iter(()), self._naming_scan(
+                        _offset(
+                            high_water,
+                            high_water,
+                            high_water,
+                            None,
+                            "stream",
+                            table,
+                            schema_id,
+                            pipeline_scope,
+                        ),
+                        table,
+                        stage_scope,
+                        schema_id,
+                        manifest,
+                    )
+                return self._staged_snapshot_result(
+                    table,
+                    pipeline_scope,
+                    schema_id,
+                    manifest,
+                    page_index,
+                    checkpoint,
+                    stage_scope=stage_scope,
+                    replaying=self._replay_stop_lsn(options) is not None,
+                )
+            elif self._table_snapshot_source(options) and (
+                # The extract is the initial snapshot of the modes that take one from it. Under
+                # another (a connection-scope snapshot.source), a blocking snapshot that
+                # incremental or auto_snapshot falls back to served the extract on the driver,
+                # an auto_snapshot resnapshot an old one, while a chunked copy read the table.
+                self._table_snapshot_mode(table, options) in _UNL_SNAPSHOT_MODES
+                or self._replayed_unl_boundary(table, options) is not None
+            ):
+                # File source: serve the initial snapshot from Informix UNLOAD (`.unl`) files
+                # on a Volume instead of a live scan. Serial driver fallback used when the
+                # partitioned reader is off; the partitioned path fans the same splits across
+                # executors (see get_partitions/read_partition). Both pin the boundary via
+                # _pin_unl_boundary and hand back the shaped rows with a stream-phase offset --
+                # the same transition a completed live snapshot makes, so the CDC stream
+                # resumes at the boundary and _recover discards anything at/below it. The whole
+                # extract serves in one microbatch (rows stream lazily, so driver memory stays
+                # bounded); a restart before the offset commits simply replays it (idempotent).
+                replayed = self._replayed_unl_boundary(table, options)
+                if replayed is not None:
+                    table, schema_id, snapshot_lsn, pipeline_scope = replayed
+                else:
+                    table, schema_id, snapshot_lsn = self._pin_unl_boundary(
+                        table, options, pipeline_scope
+                    )
+                rows = self._serve_unl_snapshot(table, options, snapshot_lsn)
+                return rows, _offset(
+                    snapshot_lsn,
+                    snapshot_lsn,
+                    snapshot_lsn,
+                    None,
+                    "stream",
+                    table,
+                    schema_id,
+                    pipeline_scope,
+                )
+            else:
+                consistent_snapshot = getattr(self._bridge, "consistent_snapshot", None)
+                if not callable(consistent_snapshot):
+                    # 247: Configured Informix bridge does not implement consistent_snapshot()
+                    raise InformixError(_m(247))
+                if pipeline_scope_override is None:
+                    # An index-ordered scan an earlier update began is carried on under that
+                    # update's scope, unless this update is a full refresh (see above). The
+                    # reader decides; the drain worker it hands the scan to is given the scope.
+                    pipeline_scope = self._adopted_scan_scope(table, pipeline_scope, options)
+                # Validate the complete snapshot contract before _initial_lsn()
+                # enables full-row logging or publishes durable initialization.
+                high_water = self._initial_lsn(table, scope=pipeline_scope)
+                schema_id = self._snapshot_schema_ids[(pipeline_scope, table.identity)]
+                manifest = self._read_snapshot_stage_manifest(table, pipeline_scope, schema_id)
+                if manifest is not None:
+                    page_count = int(manifest["page_count"])
+                    if page_count == 0:
+                        snapshot_lsn = int(manifest["snapshot_lsn"])
+                        return iter(()), self._naming_scan(
+                            _offset(
+                                snapshot_lsn,
+                                snapshot_lsn,
+                                snapshot_lsn,
+                                None,
+                                "stream",
+                                table,
+                                schema_id,
+                                pipeline_scope,
+                            ),
+                            table,
+                            pipeline_scope,
+                            schema_id,
+                            manifest,
+                        )
+                    return self._staged_snapshot_result(table, pipeline_scope, schema_id, manifest, 0)
+                if not self._is_snapshot_drain_worker():
+                    # Hand the long drain to the bounded daemon pool. Free this reader's
+                    # connection slot first so the wait holds none, then serve the pages the
+                    # daemon stages -- exactly as a resumed snapshot does. At most
+                    # ``snapshot.reader.threads`` drains run at once in a process, so streaming
+                    # readers keep the remaining slots. ``_initial_lsn`` above already established
+                    # the durable boundary; the daemon reads it rather than redoing it.
+                    self._release_worker_connection(sys.exc_info()[1])
+                    manifest = self._drain_via_snapshot_daemon(
+                        table, options, pipeline_scope, schema_id, allow_keyless
+                    )
+                    page_count = int(manifest["page_count"])
+                    if page_count == 0:
+                        snapshot_lsn = int(manifest["snapshot_lsn"])
+                        return iter(()), self._naming_scan(
+                            _offset(
+                                snapshot_lsn,
+                                snapshot_lsn,
+                                snapshot_lsn,
+                                None,
+                                "stream",
+                                table,
+                                schema_id,
+                                pipeline_scope,
+                            ),
+                            table,
+                            pipeline_scope,
+                            schema_id,
+                            manifest,
+                        )
+                    return self._staged_snapshot_result(table, pipeline_scope, schema_id, manifest, 0)
+                # A drain worker drains inline below, on the slot floor of its band.
+                max_rows = self._table_int_option(options, "snapshot.max.rows", 0, minimum=0)
+                expected_columns = {column.name for column in table.columns}
+                page_count = 0
+                row_count = 0
+                shaped_bytes = 0
+                previous_upper_pk: list[Any] | None = None
+                first_upper_pk: str | None = None
+                max_bytes = self._table_int_option(options, "snapshot.max.bytes", 0, minimum=0)
+                # Capture the source's UTC time once, at drain start, and bake it into every
+                # staged page's `r` rows as their commit time -- so the whole snapshot shares one
+                # as-of instant and the served (immutable) pages carry it without re-deriving.
+                commit_time = self._source_utc_time()
+                # Whether an index-ordered scan took up what an earlier attempt recorded, its
+                # commit time with it (resume below).
+                resumed = False
+
+                def stage_page(
+                    snapshot_lsn: int,
+                    page_index: int,
+                    page_rows: list[dict[str, Any]],
+                ) -> None:
+                    nonlocal page_count, row_count, shaped_bytes, previous_upper_pk, first_upper_pk
+                    nonlocal commit_time
+                    if not page_rows:
+                        return
+                    if page_index == 0 and not resumed and self._staging_transport() is None:
+                        # An earlier attempt of this update failed after staging at this snapshot
+                        # (a quiet log gives a retry the same LSN): its rows' commit time, so the
+                        # pages are equal. On FUSE a page found unequal fails (218), retry after
+                        # retry, until the log moves on. Over REST a page is written over. An
+                        # index-ordered scan that did not resume (a byte limit, a scan that gave
+                        # way to the cursor) too: one that did has its commit time already.
+                        earlier = self._staged_page_commit_time(
+                            table, pipeline_scope, schema_id, snapshot_lsn
+                        )
+                        if earlier is not _NOT_STAGED:
+                            commit_time = earlier
+                    for index, row in enumerate(page_rows):
+                        if not isinstance(row, dict) or set(row) != expected_columns:
+                            # 248: Consistent snapshot row {} does not exactly match table columns for
+                            # '{}'
+                            raise InformixError(_m(248, row_count + index, table.exposed_name))
+                    try:
+                        shaped = [
+                            _shape_snapshot(row, snapshot_lsn, table, options, commit_time=commit_time)
+                            for row in page_rows
+                        ]
+                    except Exception as error:
+                        if isinstance(error, InformixError):
+                            raise
+                        # 249: Cannot materialize consistent snapshot rows for '{}'
+                        raise InformixError(_m(249, table.exposed_name)) from error
+                    # Not the page of rows an index-ordered scan read again: the pages they
+                    # are left out of counted them already.
+                    if max_bytes and not scanned.get("moved_rows_page"):
+                        shaped_bytes += _deep_size(shaped)
+                        if shaped_bytes > max_bytes:
+                            # 250: Initial shaped snapshot exceeds snapshot.max.bytes={}
+                            raise InformixError(_m(250, max_bytes))
+                    upper_pk = self._publish_snapshot_stage_page(
+                        table,
+                        pipeline_scope,
+                        schema_id,
+                        snapshot_lsn,
+                        page_index,
+                        shaped,
+                        previous_upper_pk,
+                    )
+                    if page_index == 0:
+                        first_upper_pk = json.dumps(upper_pk, allow_nan=False, sort_keys=True)
+                    previous_upper_pk = [page_rows[-1][key] for key in table.primary_keys]
+                    page_count = max(page_count, page_index + 1)
+                    row_count += len(page_rows)
+                    # A staged page is forward progress: reset the drain pool's liveness
+                    # watchdog so a large-but-progressing drain is never mistaken for a stall.
+                    # No-op when no pool set the callback.
+                    if self._drain_progress is not None:
+                        self._drain_progress()
+
+                # A positional REST drain (keyless, or keyed under snapshot.scan=cursor)
+                # overlaps the next page fetch with the previous page's shape+upload through
+                # a bounded background uploader; the counters stage_page owns are then read
+                # only after the pipeline is joined below.
+                scanned: dict[str, Any] = {}
+                scan_index = self._scan_index(table, options)
+                snapshot_lsn = None
+                if scan_index is not None:
+                    # The scan records its progress and goes on from it after a failure. Not
+                    # with a byte limit on the snapshot, whose count is not kept.
+                    resume = progress = None
+                    if not max_bytes:
+                        resume = self._scan_resume_state(
+                            table, pipeline_scope, schema_id, high_water, scan_index
+                        )
+                        if resume:
+                            resumed = True
+                            commit_time = resume["commit_time"]
+                            page_count, row_count = resume["staged"], resume["rows"]
+                            if page_count:
+                                # What staging the next page needs of those staged: the first
+                                # page's upper key for the manifest, the last one's as the next
+                                # page's lower key. A table with no key has empty ones.
+                                # Their headers alone: a whole page parsed is its every row,
+                                # past serverless's worker memory for a wide table.
+                                first_upper_pk, previous_upper_pk = (
+                                    self._stream_staged_page(
+                                        table, pipeline_scope, schema_id, resume["boundary"], at
+                                    )[0]["upper_pk"]
+                                    if table.primary_keys
+                                    else []
+                                    for at in (0, page_count - 1)
+                                )
+                                previous_upper_pk = _decode_snapshot_stage_value(previous_upper_pk)
+                                first_upper_pk = json.dumps(
+                                    first_upper_pk, allow_nan=False, sort_keys=True
+                                )
+                        progress = self._scan_progress_writer(
+                            table, pipeline_scope, schema_id, scan_index, commit_time, high_water
+                        )
+                    snapshot_lsn = self._index_scan_snapshot(
+                        table,
+                        options,
+                        scan_index,
+                        page_size,
+                        max_rows,
+                        stage_page,
+                        lambda lsn, index: self._stream_staged_page(
+                            table, pipeline_scope, schema_id, lsn, index
+                        )[1],
+                        scanned,
+                        resume,
+                        progress,
+                    )
+                # None when there is no index to page by, or the scan gave way to this read.
+                index_scan = snapshot_lsn is not None
+                pipeline = (
+                    _AsyncStagePipeline(stage_page)
+                    if not index_scan and self._should_pipeline_staging(scan_keys)
+                    else None
+                )
+                page_consumer = pipeline.submit if pipeline is not None else stage_page
+                landed = self._landed_predicate(table)
+                if landed is not None:
+                    # The limit counts the rows that land, so the bridge reads with none.
+                    page_consumer = _filtered_pages(page_consumer, landed, max_rows)
+                try:
+                    snapshot_lsn, rows = (
+                        (snapshot_lsn, [])
+                        if index_scan
+                        else consistent_snapshot(  # pylint: disable=not-callable
+                            table.identity,
+                            [c.name for c in table.columns],
+                            scan_keys,
+                            page_size,
+                            0 if landed is not None else max_rows,
+                            self._table_int_option(options, "snapshot.max.bytes", 0, minimum=0),
+                            datetime_primary_key=any(
+                                column.name in scan_keys
+                                and column.type_name in _LITERAL_UNSAFE_KEY_TYPES
+                                for column in table.columns
+                            ),
+                            page_consumer=page_consumer,
+                            snapshot_filter=_snapshot_predicate(_snapshot_filter(options), table),
+                            isolation=self._snapshot_isolation(options),
+                            # A key index with a descending column: each page in its order.
+                            **(
+                                {"key_descending": list(table.key_descending)}
+                                if any(table.key_descending)
+                                and list(scan_keys) == list(table.primary_keys)
+                                else {}
+                            ),
+                        )
+                    )
+                    if pipeline is not None:
+                        # Finish and join every queued upload so page_count/row_count are
+                        # complete before the manifest is published, re-raising any error.
+                        pipeline.close()
+                except BaseException:
+                    if pipeline is not None:
+                        pipeline.shutdown()
+                    raise
+                try:
+                    snapshot_lsn = _strict_lsn(snapshot_lsn, "snapshot_lsn")
+                except ValueError as error:
+                    # 251: Consistent snapshot bridge returned an invalid snapshot LSN
+                    raise InformixError(_m(251)) from error
+                if snapshot_lsn < high_water:
+                    # 252: Consistent snapshot LSN {} precedes prepared LSN {} for '{}'
+                    raise InformixError(_m(252, snapshot_lsn, high_water, table.exposed_name))
+                try:
+                    # Retried on a drop: the bridge's own session sat idle while another read the
+                    # pages, and a reset lost the whole staged snapshot.
+                    current_lsn = _strict_lsn(
+                        self._snapshot_read_with_reconnect(
+                            self._bridge.current_lsn, table=table, operation="end"
+                        ),
+                        "current_lsn",
+                    )
+                except ValueError as error:
+                    # 253: Informix bridge returned an invalid current source LSN
+                    raise InformixError(_m(253)) from error
+                if snapshot_lsn > current_lsn:
+                    # 254: Consistent snapshot LSN {} exceeds current source LSN {} for '{}'
+                    raise InformixError(_m(254, snapshot_lsn, current_lsn, table.exposed_name))
+                if not isinstance(rows, list):
+                    # 255: Consistent snapshot bridge must return rows as a list
+                    raise InformixError(_m(255))
+                if max_rows and len(rows) > max_rows and landed is None:
+                    # 52: Initial snapshot exceeds snapshot.max.rows={}
+                    raise InformixError(_m(52, max_rows))
+                if rows:
+                    if page_count:
+                        # 256: Consistent snapshot bridge returned rows after consuming pages
+                        raise InformixError(_m(256))
+                    if landed is not None:
+                        _filtered_pages(stage_page, landed, max_rows)(snapshot_lsn, 0, rows)
+                    else:
+                        stage_page(snapshot_lsn, 0, rows)
+                retained_bytes = _deep_size(rows) if max_bytes else 0
+                if max_bytes and retained_bytes > max_bytes:
+                    # 53: Initial snapshot exceeds snapshot.max.bytes={}
+                    raise InformixError(_m(53, max_bytes))
+                table = self._refresh_table_schema(table, _schema_fingerprint(table))
+                self._publish_snapshot_boundary(
+                    table,
+                    schema_id,
+                    high_water,
+                    snapshot_lsn,
+                    pipeline_scope,
+                    floor=not _replay_keeps_floor(options),
+                    resnapshot=_RESNAPSHOT_OPTION in options,
+                )
+                # The rows a scan read again are in the count twice, once for each page that
+                # holds them: the manifest counts the rows the pages serve.
+                scanned.pop("moved_rows_page", None)
+                row_count -= scanned.pop("left_out_rows", 0)
+                manifest = self._publish_snapshot_stage_manifest(
+                    table,
+                    pipeline_scope,
+                    schema_id,
+                    snapshot_lsn,
+                    page_count,
+                    row_count,
+                    first_upper_pk,
+                    scanned,
+                )
+                if page_count == 0:
+                    return iter(()), self._naming_scan(
+                        _offset(
+                            snapshot_lsn,
+                            snapshot_lsn,
+                            snapshot_lsn,
+                            None,
+                            "stream",
+                            table,
+                            schema_id,
+                            pipeline_scope,
+                        ),
+                        table,
+                        pipeline_scope,
+                        schema_id,
+                        manifest,
+                    )
+                return self._staged_snapshot_result(table, pipeline_scope, schema_id, manifest, 0)
+
+        def _with_connection_scan(self, table_options: dict[str, str]) -> dict[str, str]:
+            # Docstring: ``table_options`` with the connection's snapshot.scan where they set
+            # none, as the snapshot reads it (_scan_index): checked on the table options alone,
+            # keyset(...) set on the connection passed the check that refuses it on a keyed
+            # table.
+
+            scan = self.options.get(_SNAPSHOT_SCAN_OPTION)
+            if scan is None or _SNAPSHOT_SCAN_OPTION in table_options:
+                return table_options
+            return {**table_options, _SNAPSHOT_SCAN_OPTION: scan}
+
+        def _scan_index(self, table, options) -> tuple[list[str], list[bool]] | None:
+            # Docstring: The index a keyless table's snapshot pages by, as its columns and their
+            # directions, or None when it reads through the one cursor instead. A table with a
+            # key of its own pages by that key on the append path, and follows its changes as a
+            # keyless one does; merged by its key, it returns None and pages by the key as before.
+            #
+            # ``snapshot.scan=cursor`` asks for the cursor. ``snapshot.scan=keyset(a, b desc)``
+            # names the columns to page by, and may give their directions. Otherwise the table is
+            # paged by the index with the most distinct keys among those on ingested columns of
+            # a type whose values Python orders as Informix does (rows with a NULL in one of
+            # them are read first, as one group). It cannot be when
+            # there is none, with a filter (the scan and the stream would have to agree on it row
+            # by row), or on a
+            # database that logs buffered (a commit is visible there before CDC can hand it
+            # over). With named columns the snapshot then fails; otherwise the table falls back
+            # to the cursor, with a warning that its change log can hold the overlap.
+
+            raw = options.get(
+                _SNAPSHOT_SCAN_OPTION, self.options.get(_SNAPSHOT_SCAN_OPTION, _SNAPSHOT_SCAN_KEYSET)
+            )
+            requested = _snapshot_scan_value(raw)
+            named = _snapshot_scan_columns(raw)
+            own_key = bool(table.primary_keys) and not table.key_only_from_option
+            if own_key and not self._append_only_table(table, options):
+                # Merged by its key, which takes out what the snapshot and the stream both hold.
+                return None
+            bridge = self._bridge
+            indexes = getattr(bridge, "table_indexes", None)
+            if requested == _SNAPSHOT_SCAN_CURSOR or not (named or callable(indexes)):
+                return None
+            # Whether the scan will follow the table's changes (see _index_scan_snapshot): only
+            # then does buffered logging matter, or a fallback leave an overlap to warn of.
+            follows = not table.primary_keys or self._append_only_table(table, options)
+            listed = (
+                indexes(table.identity)  # pylint: disable=not-callable
+                if callable(indexes)
+                else []
+            )
+            # Not a DECIMAL(p) with no scale: it is staged as decimal.variable.type shapes it
+            # (a string, a double), and the scan compares staged rows with rows as read.
+            usable = {
+                column.name.lower(): column.name
+                for column in table.columns
+                if column.type_name in _INDEX_SCAN_KEY_TYPES and not _is_variable_scale_decimal(column)
+            }
+            chosen = None
+            if named:
+                # The columns the option names, in the directions it gives; one it leaves unsaid
+                # takes the direction of an index that starts with these columns, else ascending.
+                for name, _direction in named:
+                    if name.lower() not in usable:
+                        # 433: The index-ordered snapshot does not support {} on '{}'; set
+                        # snapshot.scan=cursor to read the table without index order
+                        raise InformixError(
+                            _m(
+                                433,
+                                f"column {name}, which is not an ingested column of integer, "
+                                "decimal, date or character type,",
+                                table.exposed_name,
+                            )
+                        )
+                names = [usable[name.lower()] for name, _direction in named]
+                found = next(
+                    (
+                        directions
+                        for columns, directions, *_counts in listed
+                        if columns[: len(names)] == names
+                    ),
+                    [False] * len(names),
+                )
+                chosen = (
+                    None,
+                    names,
+                    [found[at] if down is None else down for at, (_name, down) in enumerate(named)],
+                )
+            if own_key and not named and all(name.lower() in usable for name in table.primary_keys):
+                # A key of its own on the append path: one row to a value, so each change is
+                # judged by its own key's page. A key of a type the scan does not compare (a
+                # DATETIME, say) leaves the table's other indexes, as for primary.keys.
+                chosen = (
+                    None,
+                    list(table.primary_keys),
+                    list(table.key_descending)
+                    if len(table.key_descending) == len(table.primary_keys)
+                    else [False] * len(table.primary_keys),
+                )
+            for columns, directions, nunique, *rows in () if named or chosen else listed:
+                # The catalog's count of distinct keys, which is 0 until statistics are run:
+                # among equals, more columns make smaller groups.
+                rank = (nunique, len(columns))
+                # A table merged by its key can page by that key instead, so an index is chosen
+                # for it only on statistics that show few rows to a value: all rows of one are
+                # read together, and too many fail the snapshot.
+                count = rows[0] if rows else 0
+                few = follows or (nunique and count and count / nunique <= _INDEX_SCAN_AUTO_GROUP_ROWS)
+                if (
+                    few
+                    and all(column.lower() in usable for column in columns)
+                    and (chosen is None or rank > chosen[0])
+                ):
+                    chosen = (rank, columns, directions)
+            if table.row_filter is not None or _snapshot_filter(options):
+                reason = "a row or snapshot filter"
+            elif chosen is None:
+                reason = None
+            elif follows and bridge.buffered_logging():
+                reason = "a database with buffered logging"
+            else:
+                return list(chosen[1]), list(chosen[2])
+            if named:
+                # 433: The index-ordered snapshot does not support {} on '{}'; set snapshot.scan=cursor
+                # to read the table without index order
+                raise InformixError(_m(433, reason, table.exposed_name))
+            if not follows:
+                # A merged target takes the overlap out by its key: it pages by the key as before.
+                return None
+            if own_key:
+                # 492: Informix snapshot of '{}', which lands as a change log, pages by its key
+                # without following its changes because it has {}; a row that changes during
+                # the snapshot can then be in its change log twice
+                logging.getLogger(__name__).warning(
+                    _m(492, table.exposed_name, reason or "no key or index of a type it can page by")
+                )
+                return None
+            # 437: Informix snapshot of '{}', which has no key of its own, reads without index
+            # order because it has {}; a row that changes during the snapshot can then be in
+            # its change log twice, or not at all
+            logging.getLogger(__name__).warning(
+                _m(437, table.exposed_name, reason or "no index the snapshot can page by")
+            )
+            return None
+
+        # ---- progress of an index-ordered snapshot ------------------------------------------
+        #
+        # The scan stages a page at a time and publishes its manifest only at the end, so a
+        # failure before that left nothing to carry on from: the next attempt read the table
+        # from its first row. The scan now writes, beside the staged pages:
+        #
+        #   snapshot-scan/<pipeline>.json                         which update's scan is under way
+        #   snapshot-scan/<scope>/<schema>/<snapshot LSN>/head.json   the index and the rows' time
+        #   .../<position>.json                                    one per page read, in order
+        #
+        # A restart under the same update, or a later update that was not started as a full
+        # refresh, takes the scan up after the last page recorded: it runs under the first
+        # update's scope, as a snapshot that is already being served in a later update does,
+        # reads the table's changes again from the snapshot LSN and goes on from the last index
+        # value. A full refresh, an update the pipelines API says nothing about, a record that
+        # is too old or one whose log is gone discards the record instead, so that no later
+        # update takes those pages up.
+
+
+    ########################################################
     # src/databricks/labs/community_connector/sources/informix/informix_schema.py
     ########################################################
 
@@ -22402,21 +23564,26 @@ def register_lakeflow_source(spark):
                 if shared is None:
                     return None
                 value, schema_id = shared
-                minimum = self._bridge.minimum_lsn()
-                if value < minimum:
-                    # 310: Configured initial LSN {} is older than minimum retained LSN {}; choose a
-                    # retained boundary after enabling full-row logging
-                    raise LogRetentionError(_m(310, value, minimum))
-                current = self._bridge.current_lsn()
-                if value > current:
-                    # 311: Configured initial LSN {} is newer than current Informix LSN {}; choose a
-                    # position captured after enabling full-row logging
-                    raise InformixError(_m(311, value, current))
+                self._check_boundary_kept(value)
                 self._snapshot_schema_ids[cache_key] = schema_id
                 if not owner:
                     return value
                 self._snapshot_high_water[cache_key] = value
             return self._snapshot_high_water[cache_key]
+
+        def _check_boundary_kept(self, value: int) -> None:
+            # Docstring: Refuse a boundary outside the log Informix keeps.
+
+            minimum = self._bridge.minimum_lsn()
+            if value < minimum:
+                # 310: Configured initial LSN {} is older than minimum retained LSN {}; choose a
+                # retained boundary after enabling full-row logging
+                raise LogRetentionError(_m(310, value, minimum))
+            current = self._bridge.current_lsn()
+            if value > current:
+                # 311: Configured initial LSN {} is newer than current Informix LSN {}; choose a
+                # position captured after enabling full-row logging
+                raise InformixError(_m(311, value, current))
 
         def _publish_upsert_channel_start(
             self,
@@ -22962,6 +24129,9 @@ def register_lakeflow_source(spark):
                                 raise InformixError(_m(317, table.exposed_name))
                             value = self._immutable_lsn(snapshot, "snapshot_lsn", table.exposed_name)
                     if record is not None:
+                        # The log's range first: one recycled past the boundary opened a CDC
+                        # session to fail with a raw Informix error instead (310).
+                        self._check_boundary_kept(value)
                         self._bridge.validate_initial_lsn(
                             _capture_descriptor(table, _database_encoding(self.options)), value
                         )
@@ -24402,6 +25572,10 @@ def register_lakeflow_source(spark):
                 # 275: Could not establish an append-only start boundary for '{}'
                 raise InformixError(_m(275, table.exposed_name))
             schema_id = self._snapshot_schema_ids[(pipeline_scope, table.identity)]
+            # As every other start clears them (_publish_snapshot_boundary): the stream reads
+            # again what committed from here, and a spilled run a previous update had finished,
+            # on the page a full refresh started on, was read with no pages written (221).
+            self._reset_spilled_runs(table, ["upsert"], boundary)
 
             rows: Iterator[dict] = iter(())
 
@@ -24633,6 +25807,10 @@ def register_lakeflow_source(spark):
             except BaseException:
                 self.failed = True
                 raise
+
+
+    # Query-reply messages read past by their fixed size: 55 carries 8 bytes, 99 carries 6.
+    _SKIPPED_QUERY_MESSAGES = {55: 8, 99: 6}
 
 
     @dataclass(eq=False, repr=False)
@@ -25380,10 +26558,8 @@ def register_lakeflow_source(spark):
                         exhausted = True
                     else:
                         raise _sql_error(error)
-                elif code == 55:
-                    read_exact(self._input, 8)
-                elif code == 99:
-                    read_exact(self._input, 6)
+                elif code in _SKIPPED_QUERY_MESSAGES:
+                    read_exact(self._input, _SKIPPED_QUERY_MESSAGES[code])
                 elif code == SQ_INSERTDONE:
                     if description is None or description.statement_type != 6:
                         raise SqliProtocolError("SQ_INSERTDONE arrived outside an INSERT")
@@ -25756,6 +26932,7 @@ def register_lakeflow_source(spark):
 
     class PurePythonInformixBridge(
         _BridgeSessionMixin,
+        _BridgeCatalogMixin,
         _BridgeReadMixin,
     ):
         # Docstring: Pure-Python SQLI/CDC bridge validated against disposable Informix 15.
@@ -30311,9 +31488,11 @@ def register_lakeflow_source(spark):
             # served past the state retention, or after an idle spell, a table had its state taken
             # by a sibling's sweep mid-serve, and the staging-token chain went unkept.
 
+            # The credential first: its calls to the workspace held the Informix slot the lookup
+            # can take, a file snapshot's first window's, meanwhile.
+            self._keep_staging_credential()
             table = self._table(table_name, table_options)
             self._touch_table_state(table)
-            self._keep_staging_credential()
             return table
 
         @staticmethod
@@ -30455,1120 +31634,12 @@ def register_lakeflow_source(spark):
 
 
     ########################################################
-    # src/databricks/labs/community_connector/sources/informix/informix_scan.py
+    # src/databricks/labs/community_connector/sources/informix/informix_scan_progress.py
     ########################################################
 
-    _NOT_STAGED = object()
-
-
-    def _key_directions(value) -> tuple[bool, ...]:
-        # Docstring: A key's column directions, () where every column is ascending.
-
-        directions = tuple(bool(v) for v in value or ())
-        return directions if any(directions) else ()
-
-
-    class _ScanMixin:
-        # Docstring: Incremental chunks, snapshots, and the index-ordered scan's progress files.
-
-        def _read_incremental_step(
-            self, table: Table, checkpoint: dict, options: dict[str, str]
-        ) -> tuple[Iterator[dict], dict]:
-            incremental = dict(checkpoint["incremental"])
-            exact = incremental.get("exact")
-            replaying = self._replay_stop_lsn(options) is not None
-            if exact and not replaying:
-                # The pages of chunks whose windows are closed: the batches that read them, and
-                # those that closed them, are committed, so no replay serves or judges by them.
-                self._cleanup_consumed_snapshot_stage_pages(
-                    table,
-                    *exact,
-                    int(incremental["boundary_lsn"]),
-                    min([window[0] for window in incremental["windows"]] + [incremental["chunks"]]),
-                )
-            # Stream a bounded batch of committed changes from the current cursor.
-            cdc_rows, end = self._read_stream(table, checkpoint, options, deletes=False)
-            if exact:
-                # Less the windows the stream has read through (see _drop_copied_changes).
-                incremental["windows"] = end["incremental"]["windows"]
-            if isinstance(cdc_rows, _SpilledRows):
-                # A transaction that spilled is a batch of its own, served from its pages: listed
-                # here with a chunk, its rows were read back onto the driver whole. The next
-                # batch reads the chunk.
-                return cdc_rows, {**end, "incremental": incremental}
-            output = list(cdc_rows)
-            # The stream reader may return a freshly built offset that drops the
-            # incremental block; the schema it used is authoritative for chunking.
-            live = self._refresh_table_schema(table, None)
-            if (
-                end.get("schema_fingerprint") != _schema_fingerprint(live)
-                and self._replay_stop_lsn(options) is None
-            ):
-                # A step to a generation the live layout has moved past reads nothing under it
-                # (see _read_stream), so the copy keeps its cursor until a read reaches the live
-                # schema: a chunk read now would land rows under columns that are not current.
-                # A replay reads the chunk its batch read, under the live layout, to the cursor
-                # Spark logged (none past a metadata-only step, whose cursor did not move).
-                return iter(output), _with_backlog_streak(
-                    {**end, "incremental": incremental}, checkpoint, True
-                )
-            table = live
-            # A replay repeats a batch an earlier update logged, its change-log range and copy
-            # chunk alike, so it reads with the bound that batch had: the change log it repeats
-            # began before that bound was captured, and carries every row inserted above it.
-            # Captured again, a bound lowered by rows deleted at the table's top since ended the
-            # copy short of the cursor Spark logged, and the replay failed on every restart.
-            # Not a copy that follows the stream: its bound rides in one offset with the stream's
-            # position, and a bound moved would leave rows the stream dropped to the copy uncopied,
-            # or those it kept copied again.
-            logged_max = options.get(_REPLAY_MAX_PK_OPTION) if replaying and not exact else None
-            if logged_max is not None:
-                # The bound the batch had, which it may have captured again (below): with its
-                # start's, a replay of a batch that read past it ended short of its cursor (7).
-                incremental["max_pk"] = json.loads(logged_max)
-            elif (
-                not exact
-                and (
-                    not replaying
-                    or self._replay_stop_pk(options, table.primary_keys) is _REPLAY_DRAIN_TO_MAX_PK
-                )
-                and self._incremental_bound_is_foreign(incremental)
-            ):
-                # A replay of a batch that finished the copy has no bound in the end it logged: it
-                # captures the bound again as the batch did, or it stopped at the start's old one
-                # and the keys above it were never copied.
-                # A bound from an earlier update was captured before this update's CDC
-                # start, which would orphan rows inserted in between. Recapture it --
-                # and only it, since the cursor still names rows this table holds. After the
-                # stream read, so a schema change the copy can't take is refused first (a key
-                # widened to FLOAT, 468, recorded for the delete reader): read before it, the
-                # bound's query met the changed table and failed on the float, or worse.
-                # 232: Informix incremental snapshot bound for '{}' was captured by scope={} but this
-                # update is scope={}; recapturing the snapshot bound so rows above a stale bound are not
-                # orphaned between the snapshot and the change stream
-                logging.getLogger(__name__).warning(
-                    _m(232, table.exposed_name, incremental.get("scope"), self._registration_scope),
-                )
-                # In the expressions the copy pages by, the checkpoint's own (see
-                # _next_incremental_chunk), not those today's options would give: with
-                # snapshot.incremental.datetime.as.string turned off mid-copy the bound was
-                # left stale, and turned on, recaptured in another space than the cursor.
-                incremental = self._rebound_incremental_block(
-                    table, incremental, dict(incremental.get("chunk_exprs") or {})
-                )
-            if not incremental["done"]:
-                chunk_rows, read = (
-                    self._copy_chunk(table, incremental, options, int(end["commit_lsn"]))
-                    if exact
-                    else self._next_incremental_chunk(table, incremental, options)
-                )
-                if self._replay_stop_lsn(options) is None and _schema_fingerprint(
-                    self._refresh_table_schema(table, None)
-                ) != _schema_fingerprint(table):
-                    # The layout changed while the chunk was read (checked above only before it):
-                    # a column added meanwhile, and a row written to it, landed the chunk without
-                    # the column and stamped after the write, so a merge kept the chunk's row and
-                    # lost the new value. The chunk goes back, its cursor where it was, and the
-                    # next batch takes the step and reads it under the new layout. A chunk an
-                    # exact copy staged is staged again then (_copy_chunk).
-                    return iter(output), _with_backlog_streak(
-                        {**end, "incremental": incremental}, checkpoint, True
-                    )
-                incremental = read
-                output.extend(chunk_rows)
-            # A copy that follows the stream keeps its block until its last window is closed in
-            # a batch that is committed: a replay of the batch that closed it judges by its page.
-            # A replay, which can read in several polls, drops it as the batch it repeats did.
-            keep = exact and (
-                self._replay_stop_pk(options, table.primary_keys) is not _REPLAY_DRAIN_TO_MAX_PK
-                if replaying
-                else incremental["windows"] or checkpoint["incremental"]["windows"]
-            )
-            if incremental["done"] and not keep:
-                if exact and not replaying:
-                    self._snapshot_cleanup_executor().submit(
-                        self._delete_snapshot_page,
-                        os.path.join(
-                            self._snapshot_stage_namespace(table, *exact),
-                            "runs",
-                            str(incremental["boundary_lsn"]),
-                        ),
-                    )
-                end.pop("incremental", None)
-            else:
-                end = dict(end)
-                end["incremental"] = incremental
-                # An unfinished incremental copy is *exact* proof of outstanding work,
-                # stronger than the CDC row-budget signal _read_stream just applied:
-                # the chunk cursor has not yet reached the snapshot's upper bound, so
-                # rows demonstrably remain. Without this the backlog signal is blind
-                # for the whole bulk-copy phase -- which is precisely when a flow has
-                # the most to catch up (observed after a full refresh: every reader
-                # was in the incremental phase and none recorded a streak).
-                #
-                # Idempotent with the call inside _read_stream: both derive the new
-                # value from ``checkpoint``, not from ``end``. A copy that has read its last
-                # chunk and waits for the stream to pass its windows has no rows left: what
-                # the stream found stands.
-                if not incremental["done"]:
-                    end = _with_backlog_streak(end, checkpoint, True)
-            return iter(output), end
-
-        # pylint: disable-next=too-many-locals,too-many-statements
-        def _next_incremental_chunk(
-            self, table: Table, incremental: dict, options: dict[str, str]
-        ) -> tuple[list[dict[str, Any]], dict]:
-            # The cursor and bound were paged in the key ordering recorded at seed
-            # time. If the table's key index direction now differs -- e.g. an
-            # all-ascending checkpoint resumed under mixed-direction paging, or vice
-            # versa -- the persisted cursor is not comparable in the new order, and
-            # resuming would silently skip rows. Fail closed: the copy must restart.
-            # A key all ascending compares alike however it was written: as no directions where
-            # it is normalized, one False per column where it is carried (_carry_table_options).
-            seeded_descending = _key_directions(incremental.get("key_descending"))
-            if seeded_descending != _key_directions(table.key_descending):
-                # 237: Incremental snapshot for '{}' was seeded with a different key ordering than the
-                # table's current key index; the paged cursor cannot be compared across the change. Run
-                # a full refresh.
-                raise InformixError(_m(237, table.exposed_name))
-            page_size = self._table_int_option(
-                options, "snapshot.page.size", _DEFAULT_SNAPSHOT_PAGE_SIZE, minimum=1
-            )
-            chunk_exprs = dict(incremental.get("chunk_exprs") or {})
-            # Columns chunked by an order-preserving expression are compared and
-            # cursored on the rendered "__chunk_<key>" string, not the raw value.
-            cursor_names = [
-                f"__chunk_{key}" if key in chunk_exprs else key for key in table.primary_keys
-            ]
-            # The cursor/bound comparisons below must run in the key index's own scan
-            # order. For a mixed-direction key that is not Python's all-ascending tuple
-            # order, so wrap the DESC columns to flip just those positions. A chunked
-            # key compares on the always-ascending "__chunk_" strings, and an
-            # all-ascending key is left exactly as before.
-            order_desc = () if chunk_exprs else tuple(table.key_descending)
-
-            def order_key(values: Sequence[Any]) -> tuple:
-                return _order_key(values, order_desc)
-
-            last_pk = (
-                None
-                if incremental.get("last_pk") is None
-                else _decode_snapshot_stage_value(incremental["last_pk"])
-            )
-            max_pk = tuple(_decode_snapshot_stage_value(incremental["max_pk"]))
-            # The cursor and the bound are compared against keys read from the
-            # refreshed table, which _read_incremental_step may have re-read between
-            # the CDC read and this chunk. A cursor of the wrong arity would compare
-            # mismatched tuples: every value still exists, so rows would be skipped
-            # with no error. The blocking path validates this in snapshot_page; do the
-            # same here rather than rely on the schema guards upstream.
-            if last_pk is not None:
-                validate_snapshot_arity(last_pk, table.primary_keys)
-            validate_snapshot_arity(max_pk, table.primary_keys)
-            # A replay must reproduce the whole committed key range, so it stops at
-            # the cursor ``end`` recorded rather than after one page. ``null`` means
-            # the copy finished inside that range, which leaves max_pk as the bound.
-            replay_stop_pk = self._replay_stop_pk(options, table.primary_keys)
-            if replay_stop_pk is _REPLAY_BEFORE_FIRST_CHUNK:
-                return [], dict(incremental)
-            replaying_chunk = replay_stop_pk is not None
-            bound = max_pk
-            if replay_stop_pk is not None and replay_stop_pk is not _REPLAY_DRAIN_TO_MAX_PK:
-                # min() in the key's own paging order, not Python's default.
-                bound = replay_stop_pk if order_key(replay_stop_pk) < order_key(max_pk) else max_pk
-
-            if (
-                replaying_chunk
-                and last_pk is not None
-                and replay_stop_pk is not _REPLAY_DRAIN_TO_MAX_PK
-                and order_key(tuple(last_pk)) >= order_key(bound)
-            ):
-                # A replay already at its committed cursor, as a second poll of a range is,
-                # has no chunk rows left to read.
-                return [], dict(incremental)
-
-            def cursor_key(row: dict[str, Any]) -> tuple:
-                return tuple(row[name] for name in cursor_names)
-
-            chunk_lsn: int | None = None
-            bounded: list[dict[str, Any]] = []
-            passed_upper_bound = False
-            has_more = False
-            cursor = last_pk
-            # One fetch for an ordinary read. A replay keeps paging until it reaches
-            # the committed cursor, because rows inserted into that range since the
-            # original read can push it beyond a single page -- and stopping short is
-            # the truncation this bound exists to prevent.
-            for _ in range(_REPLAY_MAX_CHUNK_FETCHES):
-                # Ask for one row more than the page keeps, so "the page filled" and
-                # "rows remain" are distinguishable rather than inferred: the same
-                # probe the blocking consistent_snapshot loop uses.
-                fetch_lsn, raw = self._snapshot_read_with_reconnect(
-                    lambda cursor=cursor: self._bridge.snapshot_chunk(
-                        table.identity,
-                        [column.name for column in table.columns],
-                        list(table.primary_keys),
-                        cursor,
-                        page_size + 1,
-                        # The table's limit: left out, the bridge took the connection's.
-                        max_bytes=self._table_int_option(options, "snapshot.max.bytes", 0, minimum=0),
-                        chunk_exprs=chunk_exprs or None,
-                        snapshot_filter=_snapshot_predicate(incremental.get("snapshot_filter"), table),
-                        key_descending=list(table.key_descending),
-                    ),
-                    table=table,
-                    operation="chunk read",
-                )
-                try:
-                    fetch_lsn = _strict_lsn(fetch_lsn, "chunk_lsn")
-                except ValueError as error:
-                    # 238: Incremental snapshot chunk for '{}' returned an invalid LSN
-                    raise InformixError(_m(238, table.exposed_name)) from error
-                # Every row in this batch is stamped with the LSN of the fetch that
-                # read it, so a multi-fetch replay keeps each row's own read point.
-                if chunk_lsn is None:
-                    chunk_lsn = fetch_lsn
-                has_more = len(raw) > page_size
-                # Rows beyond the snapshot's captured upper bound are left to the
-                # change stream (maximum-key semantics). A replay's own bound
-                # is tracked separately: stopping there says nothing about whether the
-                # snapshot is finished.
-                page: list[dict[str, Any]] = []
-                stopped_at_bound = False
-                for row in raw[:page_size]:
-                    key = cursor_key(row)
-                    if order_key(key) > order_key(max_pk):
-                        passed_upper_bound = True
-                        break
-                    if order_key(key) > order_key(bound):
-                        stopped_at_bound = True
-                        break
-                    page.append(row)
-                bounded.extend(page)
-                if page:
-                    cursor = cursor_key(page[-1])
-                reached_bound = cursor is not None and order_key(cursor) >= order_key(bound)
-                if not replaying_chunk or passed_upper_bound or stopped_at_bound:
-                    break
-                if reached_bound or not page or not has_more:
-                    break
-            else:
-                # 239: Replayed incremental snapshot range for '{}' did not reach its committed cursor
-                # within {} chunk reads
-                raise InformixError(_m(239, table.exposed_name, _REPLAY_MAX_CHUNK_FETCHES))
-            last_cursor = cursor_key(bounded[-1]) if bounded else None
-            to_cursor = replaying_chunk and replay_stop_pk is not _REPLAY_DRAIN_TO_MAX_PK
-            if to_cursor:
-                # The key-ordered scan went past the replay's bound, reached it, or reached the
-                # end of the table: every row of the range that still exists was read. A chunk
-                # holds no lock across batches, so the rows at its end may have been deleted
-                # since its batch, and the replay stands at the cursor Spark logged regardless.
-                last_cursor = bound
-            # Strip the "__chunk_<key>" helper aliases before shaping so they never
-            # reach the emitted row or the destination schema.
-            chunk_aliases = [f"__chunk_{key}" for key in chunk_exprs]
-            cleaned = [
-                {key: value for key, value in row.items() if key not in chunk_aliases}
-                for row in bounded
-            ]
-            stamp = chunk_lsn if chunk_lsn is not None else 0
-            commit_time = self._source_utc_time()
-            shaped = [
-                _shape_snapshot(row, stamp, table, options, commit_time=commit_time)
-                for row in self._landed_rows(table, cleaned)
-            ]
-            result = dict(incremental)
-            result["chunk_lsn"] = str(stamp)
-            if last_cursor is not None:
-                result["last_pk"] = _encode_snapshot_stage_value(list(last_cursor))
-            # Only the snapshot's own bound ends the copy. A replay stops at the
-            # committed cursor, which normally sits well below max_pk, so treating
-            # that stop as completion would abandon the rest of the copy: the flow
-            # would leave the incremental phase with most of the table uncopied. A row
-            # past max_pk, or the end of the table, says the same only for a replay of
-            # the batch that finished the copy, which drains to max_pk as that batch did.
-            reached_max_key = last_cursor is not None and order_key(last_cursor) >= order_key(max_pk)
-            if to_cursor:
-                done = reached_max_key
-            else:
-                done = passed_upper_bound or not has_more or reached_max_key
-            result["done"] = done
-            return shaped, result
-
-        def _copy_chunk(
-            self, table: Table, incremental: dict, options: dict[str, str], streamed: int
-        ) -> tuple[list[dict[str, Any]], dict]:
-            # Docstring: The next chunk of a copy that follows the stream, read once the stream
-            # is at ``streamed`` and staged as one immutable page; a replay's served from it.
-            #
-            # The page records the chunk's window: its keys, and the log positions it was read
-            # between, from the later of its read's start and ``streamed`` (the stream dropped
-            # the changes to its keys up to there, which the chunk holds) to the log's end after
-            # the read. The stream judges each change to those keys by it (_drop_copied_changes).
-            # Read again, a chunk holds other rows than the page the stream judges by.
-
-            scope, schema_id = incremental["exact"]
-            lsn, number = int(incremental["boundary_lsn"]), incremental["chunks"]
-            stop = self._replay_stop_pk(options, table.primary_keys)
-            if stop is None:
-                rows, result = self._next_incremental_chunk(table, incremental, options)
-                after = self._snapshot_read_with_reconnect(
-                    self._bridge.current_lsn, table=table, operation="chunk end"
-                )
-                meta = {
-                    "window": [
-                        number,
-                        incremental["last_pk"],
-                        result["max_pk"] if result["done"] else result["last_pk"],
-                        str(max(int(result["chunk_lsn"]), streamed)),
-                        str(after),
-                    ],
-                    "last_pk": result["last_pk"],
-                    "done": result["done"],
-                }
-                # In place of a page a read of this chunk staged for a batch never logged. Over
-                # REST the page is overwritten in place, and the mount need not answer at all;
-                # on the mount, after a REST refusal too, the page there is removed first.
-                self._publish_snapshot_stage_page(
-                    table, scope, schema_id, lsn, number, rows, json.dumps(meta), overwrite=True
-                )
-            elif stop is _REPLAY_BEFORE_FIRST_CHUNK or (
-                stop is not _REPLAY_DRAIN_TO_MAX_PK
-                and incremental["last_pk"] is not None
-                and tuple(_decode_snapshot_stage_value(incremental["last_pk"])) == stop
-            ):
-                # The batch replayed read no chunk: its cursor stayed.
-                return [], incremental
-            else:
-                record = self._read_snapshot_stage_page_record(table, scope, schema_id, lsn, number)
-                meta = json.loads(record["lower_pk"])
-                rows = _decode_snapshot_stage_value(record["rows"])
-            return rows, {
-                **incremental,
-                "last_pk": meta["last_pk"],
-                "done": meta["done"],
-                "chunks": number + 1,
-                "windows": [*incremental["windows"], meta["window"]],
-            }
-
-        @staticmethod
-        def _replay_stop_pk(
-            options: dict[str, str], primary_keys: tuple[str, ...]
-        ) -> object | tuple | None:
-            # Docstring: The chunk cursor a replayed read must stop at, or None if unbounded.
-            #
-            # JSON ``null`` returns a sentinel rather than None: both use max_pk as the
-            # numerical bound, but the replay must keep fetching pages until it reaches
-            # that bound while an ordinary read intentionally fetches only one page.
-            #
-            # Validated rather than trusted, for the same reason as the LSN bound: a
-            # malformed value would silently widen the replay back to the behaviour
-            # being fixed.
-
-            raw = options.get(_REPLAY_STOP_PK_OPTION)
-            if raw is None:
-                return None
-            try:
-                decoded = json.loads(raw)
-            except ValueError as error:
-                # 240: Informix replay stop cursor is not valid JSON
-                raise InformixError(_m(240)) from error
-            if decoded is None:
-                return _REPLAY_DRAIN_TO_MAX_PK
-            if decoded == {"before_first_chunk": True}:
-                return _REPLAY_BEFORE_FIRST_CHUNK
-            if not isinstance(decoded, list):
-                # 241: Informix replay stop cursor must be a list or null
-                raise InformixError(_m(241))
-            cursor = _decode_snapshot_stage_value(decoded)
-            validate_snapshot_arity(cursor, primary_keys)
-            return tuple(cursor)
-
-        def _served_snapshot_table(
-            self, table: Table, effective_start: dict, end_offset: dict | None
-        ) -> Table:
-            # Docstring: ``table`` for a served snapshot batch, failing 243 on drift: checked by
-            # its start's fingerprint, or a first batch's by the one its end pinned.
-            if effective_start and effective_start.get("phase") not in (None, "snapshot"):
-                return table
-            expected = (effective_start or end_offset or {}).get("schema_fingerprint")
-            if not expected or not self._snapshot_schema_due(table):
-                return self._snapshot_schema_held(table, expected) if expected else table
-            # A catalog lookup, as get_partitions' own: outside one it waited for a slot, then kept
-            # the slot and its session for the stage, and after a last batch for good.
-            with self._metadata_access():
-                return self._snapshot_schema_held(table, expected)
-
-        def _snapshot_schema_due(self, table: Table) -> bool:
-            # Docstring: Whether _snapshot_schema_held reads the live schema now, not its cache.
-
-            last = self._snapshot_schema_refreshed_at.get(table.identity)
-            return last is None or time.monotonic() - last >= self._snapshot_schema_refresh_interval
-
-        def _snapshot_schema_held(self, table: Table, expected: str | None) -> Table:
-            # Docstring: ``table`` for a snapshot read on from its checkpoint, failing 243 where the
-            # schema or a fingerprinted option no longer gives the snapshot's ``expected``.
-            #
-            # Staged serve reads immutable, self-describing pages from the Volume, so it needs
-            # no live Informix schema. Re-query it only every _snapshot_schema_refresh_interval
-            # seconds to catch mid-snapshot drift; between refreshes, validate the pinned
-            # fingerprint against the cached table (no connection, no catalog query). The first
-            # resume microbatch always refreshes (no timestamp yet). Both readers check here:
-            # the partitioned one's continuations carried the fingerprint on unchecked, and
-            # served the rest of a snapshot under changed options (initial_only, whose stream
-            # never reads, to its end).
-
-            if self._snapshot_schema_due(table):
-                table = self._refresh_table_schema(table, expected)
-                self._snapshot_schema_refreshed_at[table.identity] = time.monotonic()
-            elif expected != _schema_fingerprint(table):
-                # 243: Informix schema changed for '{}' during ingestion; run a full refresh before
-                # reading additional snapshot or CDC records
-                raise InformixError(_m(243, table.exposed_name))
-            return table
-
-        # pylint: disable-next=too-many-branches,too-many-locals,too-many-statements
-        def _read_snapshot(
-            self,
-            table: Table,
-            start: dict | None,
-            options: dict[str, str],
-            *,
-            pipeline_scope_override: str | None = None,
-            allow_keyless: bool = False,
-        ):
-            checkpoint = _validated_offset(start) if start else None
-            pipeline_scope = pipeline_scope_override or self._pipeline_scope()
-            # Hand the bridge the same progress callback the drain worker installed, so a worker
-            # blocked acquiring its slot (before any page is staged) can keep the consumer's
-            # liveness watchdog alive while the pool is turning over. None for non-drain reads,
-            # where slot-wait liveness is off anyway. Constructs the bridge without connecting.
-            self._bridge._slot_wait_liveness = self._drain_progress
-            if checkpoint and checkpoint.get("schema_fingerprint") is None:
-                # 242: Informix snapshot checkpoint for '{}' predates schema-safe offsets; run a full
-                # refresh
-                raise InformixError(_m(242, table.exposed_name))
-            expected_fingerprint = checkpoint.get("schema_fingerprint") if checkpoint else None
-            if checkpoint:
-                table = self._snapshot_schema_held(table, expected_fingerprint)
-            else:
-                table = self._refresh_table_schema(table, expected_fingerprint)
-            if not _cdc_capable(table) and not (
-                allow_keyless and all(column.cdc_supported for column in table.columns)
-            ):
-                # 244: Table '{}' is no longer CDC-capable after metadata refresh; run a full refresh
-                # after restoring its primary key and supported schema
-                raise InformixError(_m(244, table.exposed_name))
-            # The key columns the drain pages by: none for a keyless table or a cursor scan,
-            # which then reads through one unordered forward-only cursor.
-            scan_keys = () if self._snapshot_cursor_scan(options) else table.primary_keys
-            if scan_keys:
-                page_size = self._table_int_option(
-                    options, "snapshot.page.size", _DEFAULT_SNAPSHOT_PAGE_SIZE, minimum=1
-                )
-            else:
-                # A keyless initial snapshot pages positionally and stages larger pages by
-                # default; its own knob so it never changes keyed keyset chunk sizing. A
-                # cursor scan of a keyed table pages the same way, so it shares the knob.
-                page_size = self._table_int_option(
-                    options,
-                    "keyless.snapshot.page.size",
-                    _DEFAULT_KEYLESS_SNAPSHOT_PAGE_SIZE,
-                    minimum=1,
-                )
-            if checkpoint:
-                # Resolve the staging scope from the *checkpoint*, not this update's
-                # registration scope. The staged pages and manifest were written under the
-                # update scope that created them (``{pipeline_id}_@_{update_id}``), which the
-                # checkpoint records; the current registration scope carries a fresh update_id
-                # after a stop/start. Locating the pages by their creating scope -- together
-                # with the schema_id and snapshot_lsn the checkpoint also pins -- lets a
-                # resumed read find them instead of missing the manifest and forcing a full
-                # refresh mid-load. Full-refresh semantics are untouched: a full refresh clears
-                # the Spark checkpoint, so it arrives with no offset and takes the else branch,
-                # where the update-scoped initialization record establishes a fresh boundary
-                # and re-snapshots. A legacy offset without a stored scope falls back to the
-                # registration scope (the prior behaviour).
-                # For a handoff relocation the pages live under the *capturing* flow's scope,
-                # carried on stage_scope; the offset's own pipeline_scope is already the new
-                # flow's. stage_scope drives the manifest and page reads; pipeline_scope drives
-                # the emitted offsets. Absent stage_scope, the two coincide (unchanged).
-                pipeline_scope, stage_scope = self._offset_scopes(checkpoint)
-                high_water = int(checkpoint["snapshot_lsn"])
-                schema_id = str(checkpoint["schema_id"])
-                manifest = self._read_snapshot_stage_manifest(table, stage_scope, schema_id)
-                if manifest is None:
-                    if self._table_snapshot_source(options) is not None:
-                        # A .unl serve stages no pages: its checkpoint is a split position the
-                        # partitioned reader's windows advance, and the simple reader can only
-                        # serve an extract whole.
-                        # 423: Informix file snapshot of '{}' is part-way through a serve in split
-                        # windows, which only stream.partitioned=true can continue; set it back to true
-                        # until the snapshot has finished, and no full refresh is needed
-                        raise InformixError(_m(423, table.exposed_name))
-                    # 245: Incremental snapshot state for '{}' is missing; run a full refresh
-                    raise InformixError(_m(245, table.exposed_name))
-                if int(manifest["snapshot_lsn"]) != high_water:
-                    # 246: Incremental snapshot boundary mismatch for '{}'
-                    raise InformixError(_m(246, table.exposed_name))
-                page_index = int(checkpoint["snapshot"].get("page_index", -1))
-                if page_index == 0 and int(manifest["page_count"]) == 0:
-                    # The replay of an empty table's first batch (_staged_first_batch_start):
-                    # it served nothing and went on to the stream, as it does here.
-                    return iter(()), self._naming_scan(
-                        _offset(
-                            high_water,
-                            high_water,
-                            high_water,
-                            None,
-                            "stream",
-                            table,
-                            schema_id,
-                            pipeline_scope,
-                        ),
-                        table,
-                        stage_scope,
-                        schema_id,
-                        manifest,
-                    )
-                return self._staged_snapshot_result(
-                    table,
-                    pipeline_scope,
-                    schema_id,
-                    manifest,
-                    page_index,
-                    checkpoint,
-                    stage_scope=stage_scope,
-                    replaying=self._replay_stop_lsn(options) is not None,
-                )
-            elif self._table_snapshot_source(options) and (
-                # The extract is the initial snapshot of the modes that take one from it. Under
-                # another (a connection-scope snapshot.source), a blocking snapshot that
-                # incremental or auto_snapshot falls back to served the extract on the driver,
-                # an auto_snapshot resnapshot an old one, while a chunked copy read the table.
-                self._table_snapshot_mode(table, options) in _UNL_SNAPSHOT_MODES
-                or self._replayed_unl_boundary(table, options) is not None
-            ):
-                # File source: serve the initial snapshot from Informix UNLOAD (`.unl`) files
-                # on a Volume instead of a live scan. Serial driver fallback used when the
-                # partitioned reader is off; the partitioned path fans the same splits across
-                # executors (see get_partitions/read_partition). Both pin the boundary via
-                # _pin_unl_boundary and hand back the shaped rows with a stream-phase offset --
-                # the same transition a completed live snapshot makes, so the CDC stream
-                # resumes at the boundary and _recover discards anything at/below it. The whole
-                # extract serves in one microbatch (rows stream lazily, so driver memory stays
-                # bounded); a restart before the offset commits simply replays it (idempotent).
-                replayed = self._replayed_unl_boundary(table, options)
-                if replayed is not None:
-                    table, schema_id, snapshot_lsn, pipeline_scope = replayed
-                else:
-                    table, schema_id, snapshot_lsn = self._pin_unl_boundary(
-                        table, options, pipeline_scope
-                    )
-                rows = self._serve_unl_snapshot(table, options, snapshot_lsn)
-                return rows, _offset(
-                    snapshot_lsn,
-                    snapshot_lsn,
-                    snapshot_lsn,
-                    None,
-                    "stream",
-                    table,
-                    schema_id,
-                    pipeline_scope,
-                )
-            else:
-                consistent_snapshot = getattr(self._bridge, "consistent_snapshot", None)
-                if not callable(consistent_snapshot):
-                    # 247: Configured Informix bridge does not implement consistent_snapshot()
-                    raise InformixError(_m(247))
-                if pipeline_scope_override is None:
-                    # An index-ordered scan an earlier update began is carried on under that
-                    # update's scope, unless this update is a full refresh (see above). The
-                    # reader decides; the drain worker it hands the scan to is given the scope.
-                    pipeline_scope = self._adopted_scan_scope(table, pipeline_scope, options)
-                # Validate the complete snapshot contract before _initial_lsn()
-                # enables full-row logging or publishes durable initialization.
-                high_water = self._initial_lsn(table, scope=pipeline_scope)
-                schema_id = self._snapshot_schema_ids[(pipeline_scope, table.identity)]
-                manifest = self._read_snapshot_stage_manifest(table, pipeline_scope, schema_id)
-                if manifest is not None:
-                    page_count = int(manifest["page_count"])
-                    if page_count == 0:
-                        snapshot_lsn = int(manifest["snapshot_lsn"])
-                        return iter(()), self._naming_scan(
-                            _offset(
-                                snapshot_lsn,
-                                snapshot_lsn,
-                                snapshot_lsn,
-                                None,
-                                "stream",
-                                table,
-                                schema_id,
-                                pipeline_scope,
-                            ),
-                            table,
-                            pipeline_scope,
-                            schema_id,
-                            manifest,
-                        )
-                    return self._staged_snapshot_result(table, pipeline_scope, schema_id, manifest, 0)
-                if not self._is_snapshot_drain_worker():
-                    # Hand the long drain to the bounded daemon pool. Free this reader's
-                    # connection slot first so the wait holds none, then serve the pages the
-                    # daemon stages -- exactly as a resumed snapshot does. At most
-                    # ``snapshot.reader.threads`` drains run at once in a process, so streaming
-                    # readers keep the remaining slots. ``_initial_lsn`` above already established
-                    # the durable boundary; the daemon reads it rather than redoing it.
-                    self._release_worker_connection(sys.exc_info()[1])
-                    manifest = self._drain_via_snapshot_daemon(
-                        table, options, pipeline_scope, schema_id, allow_keyless
-                    )
-                    page_count = int(manifest["page_count"])
-                    if page_count == 0:
-                        snapshot_lsn = int(manifest["snapshot_lsn"])
-                        return iter(()), self._naming_scan(
-                            _offset(
-                                snapshot_lsn,
-                                snapshot_lsn,
-                                snapshot_lsn,
-                                None,
-                                "stream",
-                                table,
-                                schema_id,
-                                pipeline_scope,
-                            ),
-                            table,
-                            pipeline_scope,
-                            schema_id,
-                            manifest,
-                        )
-                    return self._staged_snapshot_result(table, pipeline_scope, schema_id, manifest, 0)
-                # A drain worker drains inline below, on the slot floor of its band.
-                max_rows = self._table_int_option(options, "snapshot.max.rows", 0, minimum=0)
-                expected_columns = {column.name for column in table.columns}
-                page_count = 0
-                row_count = 0
-                shaped_bytes = 0
-                previous_upper_pk: list[Any] | None = None
-                first_upper_pk: str | None = None
-                max_bytes = self._table_int_option(options, "snapshot.max.bytes", 0, minimum=0)
-                # Capture the source's UTC time once, at drain start, and bake it into every
-                # staged page's `r` rows as their commit time -- so the whole snapshot shares one
-                # as-of instant and the served (immutable) pages carry it without re-deriving.
-                commit_time = self._source_utc_time()
-                # Whether an index-ordered scan took up what an earlier attempt recorded, its
-                # commit time with it (resume below).
-                resumed = False
-
-                def stage_page(
-                    snapshot_lsn: int,
-                    page_index: int,
-                    page_rows: list[dict[str, Any]],
-                ) -> None:
-                    nonlocal page_count, row_count, shaped_bytes, previous_upper_pk, first_upper_pk
-                    nonlocal commit_time
-                    if not page_rows:
-                        return
-                    if page_index == 0 and not resumed and self._staging_transport() is None:
-                        # An earlier attempt of this update failed after staging at this snapshot
-                        # (a quiet log gives a retry the same LSN): its rows' commit time, so the
-                        # pages are equal. On FUSE a page found unequal fails (218), retry after
-                        # retry, until the log moves on. Over REST a page is written over. An
-                        # index-ordered scan that did not resume (a byte limit, a scan that gave
-                        # way to the cursor) too: one that did has its commit time already.
-                        earlier = self._staged_page_commit_time(
-                            table, pipeline_scope, schema_id, snapshot_lsn
-                        )
-                        if earlier is not _NOT_STAGED:
-                            commit_time = earlier
-                    for index, row in enumerate(page_rows):
-                        if not isinstance(row, dict) or set(row) != expected_columns:
-                            # 248: Consistent snapshot row {} does not exactly match table columns for
-                            # '{}'
-                            raise InformixError(_m(248, row_count + index, table.exposed_name))
-                    try:
-                        shaped = [
-                            _shape_snapshot(row, snapshot_lsn, table, options, commit_time=commit_time)
-                            for row in page_rows
-                        ]
-                    except Exception as error:
-                        if isinstance(error, InformixError):
-                            raise
-                        # 249: Cannot materialize consistent snapshot rows for '{}'
-                        raise InformixError(_m(249, table.exposed_name)) from error
-                    # Not the page of rows an index-ordered scan read again: the pages they
-                    # are left out of counted them already.
-                    if max_bytes and not scanned.get("moved_rows_page"):
-                        shaped_bytes += _deep_size(shaped)
-                        if shaped_bytes > max_bytes:
-                            # 250: Initial shaped snapshot exceeds snapshot.max.bytes={}
-                            raise InformixError(_m(250, max_bytes))
-                    upper_pk = self._publish_snapshot_stage_page(
-                        table,
-                        pipeline_scope,
-                        schema_id,
-                        snapshot_lsn,
-                        page_index,
-                        shaped,
-                        previous_upper_pk,
-                    )
-                    if page_index == 0:
-                        first_upper_pk = json.dumps(upper_pk, allow_nan=False, sort_keys=True)
-                    previous_upper_pk = [page_rows[-1][key] for key in table.primary_keys]
-                    page_count = max(page_count, page_index + 1)
-                    row_count += len(page_rows)
-                    # A staged page is forward progress: reset the drain pool's liveness
-                    # watchdog so a large-but-progressing drain is never mistaken for a stall.
-                    # No-op when no pool set the callback.
-                    if self._drain_progress is not None:
-                        self._drain_progress()
-
-                # A positional REST drain (keyless, or keyed under snapshot.scan=cursor)
-                # overlaps the next page fetch with the previous page's shape+upload through
-                # a bounded background uploader; the counters stage_page owns are then read
-                # only after the pipeline is joined below.
-                scanned: dict[str, Any] = {}
-                scan_index = self._scan_index(table, options)
-                snapshot_lsn = None
-                if scan_index is not None:
-                    # The scan records its progress and goes on from it after a failure. Not
-                    # with a byte limit on the snapshot, whose count is not kept.
-                    resume = progress = None
-                    if not max_bytes:
-                        resume = self._scan_resume_state(
-                            table, pipeline_scope, schema_id, high_water, scan_index
-                        )
-                        if resume:
-                            resumed = True
-                            commit_time = resume["commit_time"]
-                            page_count, row_count = resume["staged"], resume["rows"]
-                            if page_count:
-                                # What staging the next page needs of those staged: the first
-                                # page's upper key for the manifest, the last one's as the next
-                                # page's lower key. A table with no key has empty ones.
-                                # Their headers alone: a whole page parsed is its every row,
-                                # past serverless's worker memory for a wide table.
-                                first_upper_pk, previous_upper_pk = (
-                                    self._stream_staged_page(
-                                        table, pipeline_scope, schema_id, resume["boundary"], at
-                                    )[0]["upper_pk"]
-                                    if table.primary_keys
-                                    else []
-                                    for at in (0, page_count - 1)
-                                )
-                                previous_upper_pk = _decode_snapshot_stage_value(previous_upper_pk)
-                                first_upper_pk = json.dumps(
-                                    first_upper_pk, allow_nan=False, sort_keys=True
-                                )
-                        progress = self._scan_progress_writer(
-                            table, pipeline_scope, schema_id, scan_index, commit_time, high_water
-                        )
-                    snapshot_lsn = self._index_scan_snapshot(
-                        table,
-                        options,
-                        scan_index,
-                        page_size,
-                        max_rows,
-                        stage_page,
-                        lambda lsn, index: self._stream_staged_page(
-                            table, pipeline_scope, schema_id, lsn, index
-                        )[1],
-                        scanned,
-                        resume,
-                        progress,
-                    )
-                # None when there is no index to page by, or the scan gave way to this read.
-                index_scan = snapshot_lsn is not None
-                pipeline = (
-                    _AsyncStagePipeline(stage_page)
-                    if not index_scan and self._should_pipeline_staging(scan_keys)
-                    else None
-                )
-                page_consumer = pipeline.submit if pipeline is not None else stage_page
-                landed = self._landed_predicate(table)
-                if landed is not None:
-                    # The limit counts the rows that land, so the bridge reads with none.
-                    page_consumer = _filtered_pages(page_consumer, landed, max_rows)
-                try:
-                    snapshot_lsn, rows = (
-                        (snapshot_lsn, [])
-                        if index_scan
-                        else consistent_snapshot(  # pylint: disable=not-callable
-                            table.identity,
-                            [c.name for c in table.columns],
-                            scan_keys,
-                            page_size,
-                            0 if landed is not None else max_rows,
-                            self._table_int_option(options, "snapshot.max.bytes", 0, minimum=0),
-                            datetime_primary_key=any(
-                                column.name in scan_keys
-                                and column.type_name in _LITERAL_UNSAFE_KEY_TYPES
-                                for column in table.columns
-                            ),
-                            page_consumer=page_consumer,
-                            snapshot_filter=_snapshot_predicate(_snapshot_filter(options), table),
-                            isolation=self._snapshot_isolation(options),
-                            # A key index with a descending column: each page in its order.
-                            **(
-                                {"key_descending": list(table.key_descending)}
-                                if any(table.key_descending)
-                                and list(scan_keys) == list(table.primary_keys)
-                                else {}
-                            ),
-                        )
-                    )
-                    if pipeline is not None:
-                        # Finish and join every queued upload so page_count/row_count are
-                        # complete before the manifest is published, re-raising any error.
-                        pipeline.close()
-                except BaseException:
-                    if pipeline is not None:
-                        pipeline.shutdown()
-                    raise
-                try:
-                    snapshot_lsn = _strict_lsn(snapshot_lsn, "snapshot_lsn")
-                except ValueError as error:
-                    # 251: Consistent snapshot bridge returned an invalid snapshot LSN
-                    raise InformixError(_m(251)) from error
-                if snapshot_lsn < high_water:
-                    # 252: Consistent snapshot LSN {} precedes prepared LSN {} for '{}'
-                    raise InformixError(_m(252, snapshot_lsn, high_water, table.exposed_name))
-                try:
-                    # Retried on a drop: the bridge's own session sat idle while another read the
-                    # pages, and a reset lost the whole staged snapshot.
-                    current_lsn = _strict_lsn(
-                        self._snapshot_read_with_reconnect(
-                            self._bridge.current_lsn, table=table, operation="end"
-                        ),
-                        "current_lsn",
-                    )
-                except ValueError as error:
-                    # 253: Informix bridge returned an invalid current source LSN
-                    raise InformixError(_m(253)) from error
-                if snapshot_lsn > current_lsn:
-                    # 254: Consistent snapshot LSN {} exceeds current source LSN {} for '{}'
-                    raise InformixError(_m(254, snapshot_lsn, current_lsn, table.exposed_name))
-                if not isinstance(rows, list):
-                    # 255: Consistent snapshot bridge must return rows as a list
-                    raise InformixError(_m(255))
-                if max_rows and len(rows) > max_rows and landed is None:
-                    # 52: Initial snapshot exceeds snapshot.max.rows={}
-                    raise InformixError(_m(52, max_rows))
-                if rows:
-                    if page_count:
-                        # 256: Consistent snapshot bridge returned rows after consuming pages
-                        raise InformixError(_m(256))
-                    if landed is not None:
-                        _filtered_pages(stage_page, landed, max_rows)(snapshot_lsn, 0, rows)
-                    else:
-                        stage_page(snapshot_lsn, 0, rows)
-                retained_bytes = _deep_size(rows) if max_bytes else 0
-                if max_bytes and retained_bytes > max_bytes:
-                    # 53: Initial snapshot exceeds snapshot.max.bytes={}
-                    raise InformixError(_m(53, max_bytes))
-                table = self._refresh_table_schema(table, _schema_fingerprint(table))
-                self._publish_snapshot_boundary(
-                    table,
-                    schema_id,
-                    high_water,
-                    snapshot_lsn,
-                    pipeline_scope,
-                    floor=not _replay_keeps_floor(options),
-                    resnapshot=_RESNAPSHOT_OPTION in options,
-                )
-                # The rows a scan read again are in the count twice, once for each page that
-                # holds them: the manifest counts the rows the pages serve.
-                scanned.pop("moved_rows_page", None)
-                row_count -= scanned.pop("left_out_rows", 0)
-                manifest = self._publish_snapshot_stage_manifest(
-                    table,
-                    pipeline_scope,
-                    schema_id,
-                    snapshot_lsn,
-                    page_count,
-                    row_count,
-                    first_upper_pk,
-                    scanned,
-                )
-                if page_count == 0:
-                    return iter(()), self._naming_scan(
-                        _offset(
-                            snapshot_lsn,
-                            snapshot_lsn,
-                            snapshot_lsn,
-                            None,
-                            "stream",
-                            table,
-                            schema_id,
-                            pipeline_scope,
-                        ),
-                        table,
-                        pipeline_scope,
-                        schema_id,
-                        manifest,
-                    )
-                return self._staged_snapshot_result(table, pipeline_scope, schema_id, manifest, 0)
-
-        def _with_connection_scan(self, table_options: dict[str, str]) -> dict[str, str]:
-            # Docstring: ``table_options`` with the connection's snapshot.scan where they set
-            # none, as the snapshot reads it (_scan_index): checked on the table options alone,
-            # keyset(...) set on the connection passed the check that refuses it on a keyed
-            # table.
-
-            scan = self.options.get(_SNAPSHOT_SCAN_OPTION)
-            if scan is None or _SNAPSHOT_SCAN_OPTION in table_options:
-                return table_options
-            return {**table_options, _SNAPSHOT_SCAN_OPTION: scan}
-
-        def _scan_index(self, table, options) -> tuple[list[str], list[bool]] | None:
-            # Docstring: The index a keyless table's snapshot pages by, as its columns and their
-            # directions, or None when it reads through the one cursor instead. A table with a
-            # key of its own pages by that key on the append path, and follows its changes as a
-            # keyless one does; merged by its key, it returns None and pages by the key as before.
-            #
-            # ``snapshot.scan=cursor`` asks for the cursor. ``snapshot.scan=keyset(a, b desc)``
-            # names the columns to page by, and may give their directions. Otherwise the table is
-            # paged by the index with the most distinct keys among those on ingested columns of
-            # a type whose values Python orders as Informix does (rows with a NULL in one of
-            # them are read first, as one group). It cannot be when
-            # there is none, with a filter (the scan and the stream would have to agree on it row
-            # by row), or on a
-            # database that logs buffered (a commit is visible there before CDC can hand it
-            # over). With named columns the snapshot then fails; otherwise the table falls back
-            # to the cursor, with a warning that its change log can hold the overlap.
-
-            raw = options.get(
-                _SNAPSHOT_SCAN_OPTION, self.options.get(_SNAPSHOT_SCAN_OPTION, _SNAPSHOT_SCAN_KEYSET)
-            )
-            requested = _snapshot_scan_value(raw)
-            named = _snapshot_scan_columns(raw)
-            own_key = bool(table.primary_keys) and not table.key_only_from_option
-            if own_key and not self._append_only_table(table, options):
-                # Merged by its key, which takes out what the snapshot and the stream both hold.
-                return None
-            bridge = self._bridge
-            indexes = getattr(bridge, "table_indexes", None)
-            if requested == _SNAPSHOT_SCAN_CURSOR or not (named or callable(indexes)):
-                return None
-            # Whether the scan will follow the table's changes (see _index_scan_snapshot): only
-            # then does buffered logging matter, or a fallback leave an overlap to warn of.
-            follows = not table.primary_keys or self._append_only_table(table, options)
-            listed = (
-                indexes(table.identity)  # pylint: disable=not-callable
-                if callable(indexes)
-                else []
-            )
-            # Not a DECIMAL(p) with no scale: it is staged as decimal.variable.type shapes it
-            # (a string, a double), and the scan compares staged rows with rows as read.
-            usable = {
-                column.name.lower(): column.name
-                for column in table.columns
-                if column.type_name in _INDEX_SCAN_KEY_TYPES and not _is_variable_scale_decimal(column)
-            }
-            chosen = None
-            if named:
-                # The columns the option names, in the directions it gives; one it leaves unsaid
-                # takes the direction of an index that starts with these columns, else ascending.
-                for name, _direction in named:
-                    if name.lower() not in usable:
-                        # 433: The index-ordered snapshot does not support {} on '{}'; set
-                        # snapshot.scan=cursor to read the table without index order
-                        raise InformixError(
-                            _m(
-                                433,
-                                f"column {name}, which is not an ingested column of integer, "
-                                "decimal, date or character type,",
-                                table.exposed_name,
-                            )
-                        )
-                names = [usable[name.lower()] for name, _direction in named]
-                found = next(
-                    (
-                        directions
-                        for columns, directions, *_counts in listed
-                        if columns[: len(names)] == names
-                    ),
-                    [False] * len(names),
-                )
-                chosen = (
-                    None,
-                    names,
-                    [found[at] if down is None else down for at, (_name, down) in enumerate(named)],
-                )
-            if own_key and not named and all(name.lower() in usable for name in table.primary_keys):
-                # A key of its own on the append path: one row to a value, so each change is
-                # judged by its own key's page. A key of a type the scan does not compare (a
-                # DATETIME, say) leaves the table's other indexes, as for primary.keys.
-                chosen = (
-                    None,
-                    list(table.primary_keys),
-                    list(table.key_descending)
-                    if len(table.key_descending) == len(table.primary_keys)
-                    else [False] * len(table.primary_keys),
-                )
-            for columns, directions, nunique, *rows in () if named or chosen else listed:
-                # The catalog's count of distinct keys, which is 0 until statistics are run:
-                # among equals, more columns make smaller groups.
-                rank = (nunique, len(columns))
-                # A table merged by its key can page by that key instead, so an index is chosen
-                # for it only on statistics that show few rows to a value: all rows of one are
-                # read together, and too many fail the snapshot.
-                count = rows[0] if rows else 0
-                few = follows or (nunique and count and count / nunique <= _INDEX_SCAN_AUTO_GROUP_ROWS)
-                if (
-                    few
-                    and all(column.lower() in usable for column in columns)
-                    and (chosen is None or rank > chosen[0])
-                ):
-                    chosen = (rank, columns, directions)
-            if table.row_filter is not None or _snapshot_filter(options):
-                reason = "a row or snapshot filter"
-            elif chosen is None:
-                reason = None
-            elif follows and bridge.buffered_logging():
-                reason = "a database with buffered logging"
-            else:
-                return list(chosen[1]), list(chosen[2])
-            if named:
-                # 433: The index-ordered snapshot does not support {} on '{}'; set snapshot.scan=cursor
-                # to read the table without index order
-                raise InformixError(_m(433, reason, table.exposed_name))
-            if not follows:
-                # A merged target takes the overlap out by its key: it pages by the key as before.
-                return None
-            if own_key:
-                # 492: Informix snapshot of '{}', which lands as a change log, pages by its key
-                # without following its changes because it has {}; a row that changes during
-                # the snapshot can then be in its change log twice
-                logging.getLogger(__name__).warning(
-                    _m(492, table.exposed_name, reason or "no key or index of a type it can page by")
-                )
-                return None
-            # 437: Informix snapshot of '{}', which has no key of its own, reads without index
-            # order because it has {}; a row that changes during the snapshot can then be in
-            # its change log twice, or not at all
-            logging.getLogger(__name__).warning(
-                _m(437, table.exposed_name, reason or "no index the snapshot can page by")
-            )
-            return None
-
-        # ---- progress of an index-ordered snapshot ------------------------------------------
-        #
-        # The scan stages a page at a time and publishes its manifest only at the end, so a
-        # failure before that left nothing to carry on from: the next attempt read the table
-        # from its first row. The scan now writes, beside the staged pages:
-        #
-        #   snapshot-scan/<pipeline>.json                         which update's scan is under way
-        #   snapshot-scan/<scope>/<schema>/<snapshot LSN>/head.json   the index and the rows' time
-        #   .../<position>.json                                    one per page read, in order
-        #
-        # A restart under the same update, or a later update that was not started as a full
-        # refresh, takes the scan up after the last page recorded: it runs under the first
-        # update's scope, as a snapshot that is already being served in a later update does,
-        # reads the table's changes again from the snapshot LSN and goes on from the last index
-        # value. A full refresh, an update the pipelines API says nothing about, a record that
-        # is too old or one whose log is gone discards the record instead, so that no later
-        # update takes those pages up.
+    class _ScanProgressMixin:
+        # Docstring: What an index-ordered snapshot records as it pages (snapshot-scan/), and how a
+        # later attempt or update of the pipeline goes on from it.
 
         def _scan_progress_root(self, table) -> str:
             connection_key, table_key = self._table_state_keys(table)
@@ -31724,6 +31795,13 @@ def register_lakeflow_source(spark):
                     elif self._bridge.minimum_lsn() > int(pointer["initial"]):
                         # That update's capture began there, and its changes are read again.
                         why = "the log it began in is no longer kept"
+                    elif self._scan_pages_missing(
+                        table, recorded, str(pointer["schema_id"]), int(pointer["boundary"]), directory
+                    ):
+                        # Taken up, the resume refused it, and the scan began again under that
+                        # scope beside the pages left there, which a quiet log's same boundary
+                        # met (218).
+                        why = "pages it staged are gone"
                 except (KeyError, OSError, TypeError, ValueError) as error:
                     # A record gone or malformed. Not another OSError: the check also asks the
                     # source (its log minimum, the index) and stats the Volume, and a reset
@@ -31766,20 +31844,10 @@ def register_lakeflow_source(spark):
                     or self._bridge.minimum_lsn() > boundary
                 ):
                     return None
-                pages = []
-                staged = rows = 0
-                while True:
-                    entry = self._read_progress_file(os.path.join(directory, f"{len(pages):08d}.json"))
-                    if entry is None:
-                        break
-                    if entry["index"] is not None:
-                        if int(entry["index"]) != staged:
-                            return None
-                        staged += 1
-                    rows += int(entry["rows"])
-                    pages.append(entry)
-                    if entry["bound"] is None:
-                        break
+                recorded = self._recorded_scan_pages(directory)
+                if recorded is None:
+                    return None
+                pages, staged, rows = recorded
             except (KeyError, TypeError, ValueError):
                 return None
             # A page staged after the last one recorded is read again: its file gives way, and
@@ -31793,17 +31861,20 @@ def register_lakeflow_source(spark):
                 names = []
             # And every page the records name is there: a keyless table's serve never opens its
             # first and last pages, so it published a manifest of pages that were gone (221).
-            if any(
-                not _is_path(os.path.join(runs, f"page-{index:08d}", "data.json.gz"))
-                for index in range(staged)
-            ):
-                return None
+            # Else the scan begins again, and the pages left give way as well.
+            missing = self._scan_pages_missing(table, scope, schema_id, boundary, staged=staged)
             for name in names:
-                if name.startswith("page-") and name[5:].isdigit() and int(name[5:]) >= staged:
+                if (
+                    name.startswith("page-")
+                    and name[5:].isdigit()
+                    and (missing or int(name[5:]) >= staged)
+                ):
                     # Not shutil.rmtree ignoring errors, which left the page on a dropped mount,
                     # and staging it again then conflicted (218): the mount retry takes it.
                     with contextlib.suppress(FileNotFoundError):
                         PurePythonInformixBridge._remove_connection_slot_tree(os.path.join(runs, name))
+            if missing:
+                return None
             # 439: Informix snapshot of '{}' continues the index-ordered scan an earlier
             # update of this pipeline began: {} staged pages with {} rows are kept
             logging.getLogger(__name__).info(_m(439, table.exposed_name, staged, rows))
@@ -31814,6 +31885,42 @@ def register_lakeflow_source(spark):
                 "staged": staged,
                 "rows": rows,
             }
+
+        def _recorded_scan_pages(self, directory: str) -> tuple[list, int, int] | None:
+            # Docstring: The page notes a scan's progress ``directory`` holds, how many name a
+            # staged page, and their rows; None when the notes skip a page.
+
+            pages: list = []
+            staged = rows = 0
+            while True:
+                entry = self._read_progress_file(os.path.join(directory, f"{len(pages):08d}.json"))
+                if entry is None:
+                    return pages, staged, rows
+                if entry["index"] is not None:
+                    if int(entry["index"]) != staged:
+                        return None
+                    staged += 1
+                rows += int(entry["rows"])
+                pages.append(entry)
+                if entry["bound"] is None:
+                    return pages, staged, rows
+
+        def _scan_pages_missing(self, table, scope, schema_id, boundary, directory=None, staged=None):
+            # Docstring: Whether a page a scan's notes (in ``directory``, or ``staged`` of them)
+            # say it staged at ``boundary`` is gone.
+
+            if staged is None:
+                recorded = self._recorded_scan_pages(directory)
+                if recorded is None:
+                    return True
+                staged = recorded[1]
+            runs = os.path.join(
+                self._snapshot_stage_namespace(table, scope, schema_id), "runs", str(boundary)
+            )
+            return any(
+                not _is_path(os.path.join(runs, f"page-{index:08d}", "data.json.gz"))
+                for index in range(staged)
+            )
 
         def _staged_page_commit_time(
             self, table: Table, pipeline_scope: str, schema_id: str, snapshot_lsn: int
@@ -34638,6 +34745,7 @@ def register_lakeflow_source(spark):
         _DeleteChannelMixin,
         _StagingMixin,
         _ScanMixin,
+        _ScanProgressMixin,
         _IndexScanMixin,
         _UnlMixin,
         _StreamMixin,

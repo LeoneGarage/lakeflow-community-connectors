@@ -365,15 +365,29 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
         connector = self.connector(
             FakeBridge(), **{"stream.partitioned.snapshot.pages.per.batch": "1"}
         )
+        order = []
+        lookup = connector._table
+
+        def table(*args, **kwargs):
+            order.append("table")
+            return lookup(*args, **kwargs)
+
         with (
             mock.patch.object(connector, "_touch_table_state") as touched,
-            mock.patch.object(connector, "_keep_staging_credential") as kept,
+            mock.patch.object(
+                connector, "_keep_staging_credential", side_effect=lambda: order.append("kept")
+            ) as kept,
+            mock.patch.object(connector, "_table", side_effect=table),
         ):
             first = connector.latest_offset("app.orders", options, {})
             connector.latest_offset("app.orders", options, first)
 
         self.assertEqual(touched.call_count, 2)
         self.assertEqual(kept.call_count, 2)
+        # Before the lookup, which can hold an Informix slot: the credential's calls to the
+        # workspace held it meanwhile.
+        self.assertEqual(order[0], "kept")
+        self.assertLess(order.index("kept", 1), order.index("table", order.index("kept", 1)))
 
     def test_unl_source_reads_files_in_name_order(self):
         source = self._source("1|alpha|\n", "2|beta|\n")
@@ -1722,6 +1736,29 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
         self.assertFalse(keyed._unl_snapshot_serve(dict(options), {}, "app.orders"))
         cdc_only = self.connector(bridge, **{"snapshot.mode": "cdc_only"})
         self.assertFalse(cdc_only._unl_snapshot_serve(dict(options), {}, "app.orders"))
+
+    def test_an_append_only_cdc_only_start_reads_its_spilled_runs_again(self):
+        # Every other start publishes its boundary and clears the marks of the spilled
+        # runs at or past it; an append-only table's cdc_only start did not. A full refresh
+        # on the page an earlier update's spilled transaction committed on read it again,
+        # found it marked done, wrote no pages, and failed to read them (221) on every retry.
+        bridge = FakeBridge()
+        bridge.tables = [_table(primary_keys=())]
+        connector = self.connector(
+            bridge, registration_scope="append-cdc-only", **{"snapshot.mode": "cdc_only"}
+        )
+        calls = []
+        with mock.patch.object(
+            connector,
+            "_reset_spilled_runs",
+            side_effect=lambda _table, channels, lsn: calls.append((channels, lsn)),
+        ):
+            _rows, offset = connector.read_table(
+                "app.orders", {}, {"append.only.ingestion": "true"}
+            )
+
+        self.assertEqual(offset["phase"], "stream")
+        self.assertEqual(calls, [(["upsert"], int(offset["commit_lsn"]))])
 
     def test_a_staged_snapshot_beside_a_connection_extract_serves_its_own_pages(self):
         # incremental's blocking fallback (a cursor scan here) stages several pages of the

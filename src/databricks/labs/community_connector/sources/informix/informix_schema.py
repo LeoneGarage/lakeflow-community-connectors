@@ -48,9 +48,11 @@ from databricks.labs.community_connector.sources.informix.informix_registration 
     _sleep_with_backoff,
 )
 from databricks.labs.community_connector.sources.informix.informix_shards import (
+    _schema_fingerprint,
+)
+from databricks.labs.community_connector.sources.informix.informix_table_rows import (
     _carry_table_options,
     _ensure_excepted_columns_exist,
-    _schema_fingerprint,
     _wildcard_key,
 )
 from databricks.labs.community_connector.sources.informix.informix_unload import (
@@ -718,21 +720,26 @@ class _SchemaMixin:
             if shared is None:
                 return None
             value, schema_id = shared
-            minimum = self._bridge.minimum_lsn()
-            if value < minimum:
-                # 310: Configured initial LSN {} is older than minimum retained LSN {}; choose a
-                # retained boundary after enabling full-row logging
-                raise LogRetentionError(_m(310, value, minimum))
-            current = self._bridge.current_lsn()
-            if value > current:
-                # 311: Configured initial LSN {} is newer than current Informix LSN {}; choose a
-                # position captured after enabling full-row logging
-                raise InformixError(_m(311, value, current))
+            self._check_boundary_kept(value)
             self._snapshot_schema_ids[cache_key] = schema_id
             if not owner:
                 return value
             self._snapshot_high_water[cache_key] = value
         return self._snapshot_high_water[cache_key]
+
+    def _check_boundary_kept(self, value: int) -> None:
+        # Docstring: Refuse a boundary outside the log Informix keeps.
+
+        minimum = self._bridge.minimum_lsn()
+        if value < minimum:
+            # 310: Configured initial LSN {} is older than minimum retained LSN {}; choose a
+            # retained boundary after enabling full-row logging
+            raise LogRetentionError(_m(310, value, minimum))
+        current = self._bridge.current_lsn()
+        if value > current:
+            # 311: Configured initial LSN {} is newer than current Informix LSN {}; choose a
+            # position captured after enabling full-row logging
+            raise InformixError(_m(311, value, current))
 
     def _publish_upsert_channel_start(
         self,
@@ -1278,6 +1285,9 @@ class _SchemaMixin:
                             raise InformixError(_m(317, table.exposed_name))
                         value = self._immutable_lsn(snapshot, "snapshot_lsn", table.exposed_name)
                 if record is not None:
+                    # The log's range first: one recycled past the boundary opened a CDC
+                    # session to fail with a raw Informix error instead (310).
+                    self._check_boundary_kept(value)
                     self._bridge.validate_initial_lsn(
                         _capture_descriptor(table, _database_encoding(self.options)), value
                     )

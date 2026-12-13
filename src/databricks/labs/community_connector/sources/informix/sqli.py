@@ -191,6 +191,10 @@ class _PageDelivery:
             raise
 
 
+# Query-reply messages read past by their fixed size: 55 carries 8 bytes, 99 carries 6.
+_SKIPPED_QUERY_MESSAGES = {55: 8, 99: 6}
+
+
 @dataclass(eq=False, repr=False)
 class InformixSqliClient:
     hostname: str
@@ -936,10 +940,8 @@ class InformixSqliClient:
                     exhausted = True
                 else:
                     raise _sql_error(error)
-            elif code == 55:
-                read_exact(self._input, 8)
-            elif code == 99:
-                read_exact(self._input, 6)
+            elif code in _SKIPPED_QUERY_MESSAGES:
+                read_exact(self._input, _SKIPPED_QUERY_MESSAGES[code])
             elif code == SQ_INSERTDONE:
                 if description is None or description.statement_type != 6:
                     raise SqliProtocolError("SQ_INSERTDONE arrived outside an INSERT")

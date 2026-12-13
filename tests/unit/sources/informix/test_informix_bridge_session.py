@@ -2581,6 +2581,34 @@ class FairSlotQueueWiringTests(unittest.TestCase):
 
         self.assertEqual(self._lakebase.database.waiters, {})
 
+    def test_a_wait_whose_state_connection_dropped_is_claimed_again(self):
+        # Its ticket was given back on a connection reopened as the bridge's own: the claim
+        # then saw an open connection, took the drop for an error on a live one, and failed
+        # the read instead of reopening and claiming again.
+        bridge = self._bridge()
+        bridge.transport = mock.Mock()
+        lost = type("ConnectionLost", (Exception,), {})
+        real_heartbeat = informix_module.heartbeat_waiter
+        tickets = []
+
+        def heartbeat(connection, namespace, ticket_id, **kwargs):
+            tickets.append(ticket_id)
+            if len(tickets) == 1:
+                connection.close()
+                raise lost("SSL SYSCALL error: EOF detected")
+            return real_heartbeat(connection, namespace, ticket_id, **kwargs)
+
+        with (
+            mock.patch.object(informix_module, "heartbeat_waiter", side_effect=heartbeat),
+            mock.patch.object(informix_module, "connection_lost_error_types", return_value=(lost,)),
+        ):
+            bridge._ensure_connected()
+        self.addCleanup(self._stop_heartbeat, bridge)
+
+        self.assertIsNotNone(bridge._lakebase_slot)
+        self.assertEqual(len(set(tickets)), 2)
+        self.assertEqual(self._lakebase.database.waiters, {})
+
     def test_a_reaped_state_connection_is_reopened_for_the_next_claim(self):
         # Lakebase reaps an idle connection, and psycopg says so only when a query fails.
         # A bridge idle between reads reopens it and claims again rather than failing the

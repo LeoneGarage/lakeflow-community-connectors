@@ -38,12 +38,14 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _m,
     _sql_identifier,
 )
-from databricks.labs.community_connector.sources.informix.lakebase_workspace import (
-    _CAPTURED_WORKSPACE,
-    capture_workspace_credentials,
+from databricks.labs.community_connector.sources.informix.lakebase_pipelines import (
     pipeline_events,
     pipeline_update,
     pipeline_updates,
+)
+from databricks.labs.community_connector.sources.informix.lakebase_workspace import (
+    _CAPTURED_WORKSPACE,
+    capture_workspace_credentials,
 )
 
 _CAPACITY_ATTEMPT_MAX_SECONDS = 60.0

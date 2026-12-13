@@ -36,7 +36,7 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _sql_name,
 )
 from databricks.labs.community_connector.sources.informix.informix_registration import Table
-from databricks.labs.community_connector.sources.informix.informix_shards import (
+from databricks.labs.community_connector.sources.informix.informix_table_rows import (
     _recorded_transforms,
     _wildcard_key,
 )

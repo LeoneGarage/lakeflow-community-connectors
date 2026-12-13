@@ -33,8 +33,6 @@ from databricks.labs.community_connector.sources.informix.informix_host_sharing 
     _database_encoding,
     _patterns,
     _refuse_code_loading_options,
-    _unl_char,
-    _validate_unl_field_format,
 )
 from databricks.labs.community_connector.sources.informix.informix_index_scan import _IndexScanMixin
 from databricks.labs.community_connector.sources.informix.informix_keys import (
@@ -113,6 +111,9 @@ from databricks.labs.community_connector.sources.informix.informix_registration 
     UnsupportedChangeError,
 )
 from databricks.labs.community_connector.sources.informix.informix_scan import _ScanMixin
+from databricks.labs.community_connector.sources.informix.informix_scan_progress import (
+    _ScanProgressMixin,
+)
 from databricks.labs.community_connector.sources.informix.informix_schema import _SchemaMixin
 from databricks.labs.community_connector.sources.informix.informix_shards import _shared_cdc_mode
 from databricks.labs.community_connector.sources.informix.informix_staging import _StagingMixin
@@ -124,6 +125,10 @@ from databricks.labs.community_connector.sources.informix.informix_transactions 
     _validated_volume_location,
 )
 from databricks.labs.community_connector.sources.informix.informix_unl import _UnlMixin
+from databricks.labs.community_connector.sources.informix.informix_unl_format import (
+    _unl_char,
+    _validate_unl_field_format,
+)
 from databricks.labs.community_connector.sources.informix.informix_unload import (
     _table_from_schema_state,
     _unl_escape_byte,
@@ -151,6 +156,7 @@ class InformixLakeflowConnect(  # pylint: disable=too-many-ancestors
     _DeleteChannelMixin,
     _StagingMixin,
     _ScanMixin,
+    _ScanProgressMixin,
     _IndexScanMixin,
     _UnlMixin,
     _StreamMixin,

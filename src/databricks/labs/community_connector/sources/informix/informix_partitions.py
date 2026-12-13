@@ -87,10 +87,12 @@ from databricks.labs.community_connector.sources.informix.informix_registration 
     _replay_between_offsets,
 )
 from databricks.labs.community_connector.sources.informix.informix_shards import (
-    _ensure_excepted_columns_exist,
-    _spilled_page_rows,
     _SpilledRows,
     _unwire_json_table,
+)
+from databricks.labs.community_connector.sources.informix.informix_table_rows import (
+    _ensure_excepted_columns_exist,
+    _spilled_page_rows,
     _wildcard_key,
 )
 from databricks.labs.community_connector.sources.informix.informix_transactions import (

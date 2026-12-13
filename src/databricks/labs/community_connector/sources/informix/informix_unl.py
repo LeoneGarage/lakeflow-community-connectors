@@ -1324,6 +1324,10 @@ class _UnlMixin:
             # 275: Could not establish an append-only start boundary for '{}'
             raise InformixError(_m(275, table.exposed_name))
         schema_id = self._snapshot_schema_ids[(pipeline_scope, table.identity)]
+        # As every other start clears them (_publish_snapshot_boundary): the stream reads
+        # again what committed from here, and a spilled run a previous update had finished,
+        # on the page a full refresh started on, was read with no pages written (221).
+        self._reset_spilled_runs(table, ["upsert"], boundary)
 
         rows: Iterator[dict] = iter(())
 

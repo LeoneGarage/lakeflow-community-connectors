@@ -1475,6 +1475,36 @@ class SharedCdcShardTests(unittest.TestCase):
         self.assertIsNotNone(shard.snapshot(self.id_a, 17000))
         self.assertIsNone(shard.snapshot(self.id_a, 18000))
 
+    def test_a_consumer_past_the_shards_latest_read_reads_directly(self):
+        # How far an earlier read examined a table is not the latest read's reach: a table
+        # joining below pulled the shard's read back, that read went nowhere, and its view,
+        # empty and caught up, was served to a consumer past it, which took it for the end
+        # of the log and ended an AvailableNow update short of its commits.
+        shard = self._shard_with_two_tables()
+        row = {"id": 1, "value": "a"}
+        shard.ingest(
+            [
+                {"op": "BEGIN", "tx_id": 1, "lsn": 140},
+                {
+                    "op": "INSERT",
+                    "tx_id": 1,
+                    "lsn": 145,
+                    "table": self.table_a.identity,
+                    "row": row,
+                },
+                {"op": "COMMIT", "tx_id": 1, "lsn": 150},
+                {"op": "TIMEOUT", "lsn": 160},
+            ],
+            self._schema_map(),
+            1,
+            200,
+            0,
+        )
+        self.assertIsNotNone(shard.snapshot(self.id_a, 150))
+        shard.ingest([{"op": "TIMEOUT", "lsn": 50}], self._schema_map(), 1, 300, 50)
+
+        self.assertIsNone(shard.snapshot(self.id_a, 150))
+
     def _shard_with_two_tables(self):
         shard = _SharedCdcShard()
         shard.subscribe(self.id_a, self.table_a, _capture_descriptor(self.table_a), 0, 0)

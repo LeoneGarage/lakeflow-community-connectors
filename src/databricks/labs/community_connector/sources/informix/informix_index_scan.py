@@ -16,7 +16,6 @@ from databricks.labs.community_connector.sources.informix.informix_host_sharing 
     _capture_descriptor,
     _database_encoding,
     _transaction_batch,
-    _unl_char,
 )
 from databricks.labs.community_connector.sources.informix.informix_keys import (
     _NULL_BYTE_OPTION,
@@ -81,6 +80,9 @@ from databricks.labs.community_connector.sources.informix.informix_transactions 
     _record_matches,
     _refuse_altered_changes,
     _validated_volume_location,
+)
+from databricks.labs.community_connector.sources.informix.informix_unl_format import (
+    _unl_char,
 )
 from databricks.labs.community_connector.sources.informix.informix_unload import (
     _decode_snapshot_stage_value,

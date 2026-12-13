@@ -67,6 +67,9 @@ class UnloadContractTests(LakeflowContractCase):
             ("0.125", "MONEY", 16, 2),
             ("123456.00", "DECIMAL", 5, 2),
             ("1000", "DECIMAL", 3, 0),
+            # Too long to quantize at all: InvalidOperation, which named nothing.
+            ("1e1000", "DECIMAL", 5, 2),
+            ("1e1000", "MONEY", None, 2),
         ):
             with self.subTest(text=text, precision=precision, scale=scale):
                 with self.assertRaisesRegex(InformixError, "does not fit its"):

@@ -744,15 +744,17 @@ class IndexScanContractTests(LakeflowContractCase):
         runs = os.path.join(
             connector._snapshot_stage_namespace(table, scope, schema_id), "runs", "100"
         )
-        for staged in (0, 1, 2):
+        for staged in ((), (1,), (0, 1)):
             with self.subTest(pages_there=staged):
-                if staged:
-                    os.makedirs(os.path.join(runs, f"page-{staged - 1:08d}"))
-                    with open(os.path.join(runs, f"page-{staged - 1:08d}", "data.json.gz"), "wb"):
+                for number in staged:
+                    os.makedirs(os.path.join(runs, f"page-{number:08d}"))
+                    with open(os.path.join(runs, f"page-{number:08d}", "data.json.gz"), "wb"):
                         pass
                 resume = connector._scan_resume_state(table, scope, schema_id, 90, index)
-                if staged < 2:
+                if len(staged) < 2:
                     self.assertIsNone(resume)
+                    # The scan begins again, and the pages left give way as well.
+                    self.assertEqual(os.listdir(runs) if os.path.isdir(runs) else [], [])
                 else:
                     self.assertEqual(resume["staged"], 2)
 

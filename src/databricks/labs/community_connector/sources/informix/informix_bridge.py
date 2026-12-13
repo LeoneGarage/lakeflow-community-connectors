@@ -17,6 +17,9 @@ from databricks.labs.community_connector.sources.informix.cdc_protocol import (
     decode_frame,
     metadata_column_names,
 )
+from databricks.labs.community_connector.sources.informix.informix_bridge_catalog import (
+    _BridgeCatalogMixin,
+)
 from databricks.labs.community_connector.sources.informix.informix_bridge_reads import (
     _BridgeReadMixin,
 )
@@ -114,6 +117,7 @@ def _pam_provider(name: str, options: dict[str, str], config: dict[str, Any]) ->
 
 class PurePythonInformixBridge(
     _BridgeSessionMixin,
+    _BridgeCatalogMixin,
     _BridgeReadMixin,
 ):
     # Docstring: Pure-Python SQLI/CDC bridge validated against disposable Informix 15.

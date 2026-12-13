@@ -96,9 +96,11 @@ from databricks.labs.community_connector.sources.informix.informix_registration 
     _resnapshot_range,
 )
 from databricks.labs.community_connector.sources.informix.informix_shards import (
-    _recorded_transforms,
     _schema_fingerprint,
     _SpilledRows,
+)
+from databricks.labs.community_connector.sources.informix.informix_table_rows import (
+    _recorded_transforms,
 )
 from databricks.labs.community_connector.sources.informix.informix_transactions import (
     _dropped_mount_error,
@@ -1338,9 +1340,11 @@ class _ReaderMixin:
         # served past the state retention, or after an idle spell, a table had its state taken
         # by a sibling's sweep mid-serve, and the staging-token chain went unkept.
 
+        # The credential first: its calls to the workspace held the Informix slot the lookup
+        # can take, a file snapshot's first window's, meanwhile.
+        self._keep_staging_credential()
         table = self._table(table_name, table_options)
         self._touch_table_state(table)
-        self._keep_staging_credential()
         return table
 
     @staticmethod

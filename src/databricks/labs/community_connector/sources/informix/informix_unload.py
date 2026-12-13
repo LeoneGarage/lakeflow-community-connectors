@@ -11,7 +11,7 @@ import os
 import sys
 import zlib
 from datetime import date, datetime
-from decimal import Decimal, localcontext
+from decimal import Decimal, InvalidOperation, localcontext
 from typing import Any, Callable, Iterator
 
 from pyspark.sql.types import DecimalType, DoubleType, FloatType, IntegerType, LongType
@@ -30,9 +30,6 @@ from databricks.labs.community_connector.sources.informix.informix_filters impor
 from databricks.labs.community_connector.sources.informix.informix_host_sharing import (
     _FLOAT_KEY_TYPES,
     _VARIABLE_DECIMAL_DEFAULT_TARGET,
-    _parse_unload_fields,
-    _unload_float,
-    _UnloadEmpty,
     _variable_decimal_text,
 )
 from databricks.labs.community_connector.sources.informix.informix_keys import (
@@ -68,6 +65,11 @@ from databricks.labs.community_connector.sources.informix.informix_transactions 
     _row_filter_matches,
     _sortable_lsn,
     _strict_lsn,
+)
+from databricks.labs.community_connector.sources.informix.informix_unl_format import (
+    _parse_unload_fields,
+    _unload_float,
+    _UnloadEmpty,
 )
 from databricks.labs.community_connector.sources.informix.lakebase_workspace import (
     WorkspaceFilesApi,
@@ -120,9 +122,14 @@ def _unload_value(
         with localcontext() as decimal_context:
             # Not the default context's 28 digits, which a DECIMAL(32) passes.
             decimal_context.prec = 80
-            quantized = value.quantize(Decimal(1).scaleb(-scale))
-        if quantized != value or (
-            precision is not None and quantized and quantized.adjusted() >= precision - scale
+            try:
+                quantized = value.quantize(Decimal(1).scaleb(-scale))
+            except InvalidOperation:
+                quantized = None  # more digits than 80: no DECIMAL holds it either
+        if (
+            quantized is None
+            or quantized != value
+            or (precision is not None and quantized and quantized.adjusted() >= precision - scale)
         ):
             # 514: UNLOAD value {!r} in snapshot.source does not fit its {} column (precision {},
             # scale {}), which holds no such value: the extract does not match the column.

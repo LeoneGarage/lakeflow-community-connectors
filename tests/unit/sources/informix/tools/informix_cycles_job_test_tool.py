@@ -53,23 +53,28 @@
 # and stays stopped. The notebook still exits normally, since a failed task is retried as a
 # fresh run that restarts the container. stop_on_mismatch=false runs every cycle regardless.
 #
-# Counts that differ are checked for a CDC stall. The demo server's shared CDC log reader
-# can stop, and then no session gets anything, however many updates run, until the engine
-# restarts. Each bronze update that counts as after the workload (above), the extra run's
-# too, samples the server's CDC sessions while it runs, twice CDC_SAMPLE_SECONDS apart. It
-# is a stall when that update wrote no rows although the counts differ, and in both samples
+# Targets that differ are checked for a CDC stall: the counts, or where they match the data
+# (compare_targets), since a stall that held back only updates leaves the counts equal. Seen
+# 2026-12-14: counts exact, four rows of two tables without their last update, the reader
+# frozen through the cycle's last two bronze updates until a checkpoint at the second's
+# start. The data is compared once in a cycle that matches, as before. The demo server's
+# shared CDC log reader can stop, and then no session gets anything, however many updates
+# run, until the engine restarts. Each bronze update that counts as after the workload
+# (above), the extra run's too, samples the server's CDC sessions while it runs, twice
+# CDC_SAMPLE_SECONDS apart. It
+# is a stall when that update wrote no rows although the targets differ, and in both samples
 # every activated session had returned nothing to its client: no session got anything from
-# the server's CDC reader. The cycle's final update is checked first, as soon as the counts
+# the server's CDC reader. The cycle's final update is checked first, as soon as the targets
 # differ: a stall there restarts the engine before the extra run, which then reads what the
 # stall held back and whose compare gives the verdict. Otherwise the extra run's update is
-# checked once its counts still differ, as below. Seen on 2026-12-11 and 12-12: the reader
+# checked once its targets still differ, as below. Seen on 2026-12-11 and 12-12: the reader
 # stopped at the workload's tail in almost every cycle, and an update started after it had
 # ended got nothing. Most stalls also show every session at the one same count of log records
 # examined, the reader having read nothing in between; on 2026-12-11 the counts differed
 # (cycle 4: 24 sessions at one activation position, three counts) and the engine restart
 # still cleared it, so the counts are recorded but not required. Either restart is of the
 # Informix engine inside the container (testdb stays and no workload starts). After one the
-# extra run finds, one more triggered update of each pipeline runs and the counts are
+# extra run finds, one more triggered update of each pipeline runs and the targets are
 # compared again. The verdict comes from the compare after the restart: still differing,
 # the cycle is a MISMATCH and cancels the cycles after it, as above, and its result says
 # the engine was restarted. A connector that lost changes can look the same, its sessions
@@ -699,7 +704,7 @@ def rows_written(update_id, p=None):
 
 def stall_check(cycle, update_id, cdc, label="the extra run"):
     # A CDC stall (see the top): a bronze update (label: the final run's or the extra run's)
-    # wrote no rows although the counts differ, and its sample of the server's CDC sessions
+    # wrote no rows although the targets differ, and its sample of the server's CDC sessions
     # found the reader stopped. What was found, for the cycle's result, or None.
     written = rows_written(update_id)
     if written:
@@ -1056,6 +1061,23 @@ def data_compare(cycle):
     return line, not bad, details
 
 
+def compare_targets(cycle, label="comparing counts"):
+    # The counts, then, where they match, the data: counts can match while rows differ, a
+    # stall that held back only updates (2026-12-14). The count line, whether the counts
+    # match, and the data compare's (line, clean, details) where it ran, else None.
+    event(cycle, "counts", label)
+    total, counts_ok, _ = count_compare(cycle)
+    if not counts_ok:
+        return total, False, None
+    event(cycle, "data", "comparing data")
+    return total, True, data_compare(cycle)
+
+
+def differ(counts_ok, compared):
+    # Whether the targets differ from the source, by compare_targets' answer.
+    return not (counts_ok and compared and compared[1])
+
+
 # COMMAND ----------
 install_built_wheels()
 if SMOKE:
@@ -1102,11 +1124,10 @@ for cycle in range(1, CYCLES + 1):
     workload_started = restart_container(cycle)
     final_id, final_cdc = pipeline_runs(cycle, workload_started)
     stop_all()
-    event(cycle, "counts", "comparing counts")
-    first, counts_ok, _ = count_compare(cycle)
+    first, counts_ok, compared = compare_targets(cycle)
     final, extra, stall, restart, stuck = first, False, None, False, None
     extra_id, stall_at = None, None
-    if not counts_ok:
+    if differ(counts_ok, compared):
         # A stall the cycle's final update already shows restarts the engine before the
         # extra run (see the top); the pipelines are stopped.
         stall = stall_check(cycle, final_id, final_cdc, "the final run")
@@ -1116,18 +1137,17 @@ for cycle in range(1, CYCLES + 1):
                 restart = True
                 restarted.append(cycle)
                 restart_engine(cycle)
+        found = f"counts differ: {first}" if compared is None else f"rows differ: {compared[0]}"
         event(
             cycle,
             "counts",
-            f"counts differ: {first}; one more triggered run"
-            + (" after the engine restart" if restart else ""),
+            found + "; one more triggered run" + (" after the engine restart" if restart else ""),
         )
         extra = True
         extra_id, cdc = extra_run(cycle)
         stop_all()
-        event(cycle, "counts", "comparing counts after the extra run")
-        final, counts_ok, _ = count_compare(cycle)
-        if not counts_ok and not stall:
+        final, counts_ok, compared = compare_targets(cycle, "comparing counts after the extra run")
+        if differ(counts_ok, compared) and not stall:
             stall = stall_check(cycle, extra_id, cdc)
             if stall:
                 stall_at = "extra run"
@@ -1137,10 +1157,14 @@ for cycle in range(1, CYCLES + 1):
                     restart_engine(cycle)
                     restart_run(cycle)
                     stop_all()
-                    event(cycle, "counts", "comparing counts after the engine restart")
-                    final, counts_ok, _ = count_compare(cycle)
-    event(cycle, "data", "comparing data")
-    line, data_ok, details = data_compare(cycle)
+                    final, counts_ok, compared = compare_targets(
+                        cycle, "comparing counts after the engine restart"
+                    )
+    if compared is None:
+        # Counts that differ: the data compare names the rows.
+        event(cycle, "data", "comparing data")
+        compared = data_compare(cycle)
+    line, data_ok, details = compared
     if stall:
         details = [
             *details,

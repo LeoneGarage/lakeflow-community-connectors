@@ -6,9 +6,12 @@ Pipeline registration: reader hooks, replay ranges and the driver's captured con
 from __future__ import annotations
 
 import errno
+import glob
 import importlib
 import json
+import os
 import pickle
+import shutil
 import tempfile
 import threading
 import types
@@ -522,6 +525,30 @@ class RegistrationContractTests(LakeflowContractCase):
             module._INFORMIX_REGISTRATION_CONTEXT, {"scope": None, "request": None}
         ):
             self.assertNotIn("_driver_registration", connector.__getstate__())
+
+    def test_an_index_scan_whose_staged_pages_are_gone_is_not_taken_up(self):
+        # Its record was taken up while a page it names was gone: the resume then refused it
+        # and the scan began again under the earlier update's scope, beside the pages left
+        # there, and on a quiet log at the same boundary staging met them (218).
+        pipeline = uuid.UUID(int=95)
+        scopes = [f"{pipeline}_@_{uuid.UUID(int=update)}" for update in (2, 3)]
+        bridge, options, _cursors = self._failed_index_scan(scopes[0])
+        pages = glob.glob(
+            os.path.join(self._shared_state.name, "**", "page-00000000"), recursive=True
+        )
+        self.assertEqual(len(pages), 1)
+        shutil.rmtree(pages[0])
+        later = self.connector(bridge)
+        later.set_registration_scope(scopes[1])
+        later.set_update_request("continue")
+        table = Table.parse(bridge.tables[0], "demo")
+
+        with self.assertLogs(informix_modules.LOGGER, "INFO") as logs:
+            self.assertEqual(later._adopted_scan_scope(table, scopes[1], options), scopes[1])
+        self.assertIn("pages it staged are gone", "\n".join(logs.output))
+        ids, offset = self._snapshot_ids(later, options)
+        self.assertEqual(sorted(ids), list(range(1, 8)))
+        self.assertEqual(offset["pipeline_scope"], scopes[1])
 
     def test_an_index_scan_is_taken_up_only_while_its_record_is_recent_and_its_log_kept(self):
         for number, (spoil, reason) in enumerate(

@@ -85,12 +85,14 @@ from databricks.labs.community_connector.sources.informix.informix_registration 
 )
 from databricks.labs.community_connector.sources.informix.informix_shards import (
     _SHARED_CDC_SESSION_HOST,
-    _landing_records,
-    _project_transaction,
     _schema_fingerprint,
     _shared_cdc_mode,
     _shared_cdc_shard,
     _SpilledRows,
+)
+from databricks.labs.community_connector.sources.informix.informix_table_rows import (
+    _landing_records,
+    _project_transaction,
 )
 from databricks.labs.community_connector.sources.informix.informix_transactions import (
     CommittedTransaction,

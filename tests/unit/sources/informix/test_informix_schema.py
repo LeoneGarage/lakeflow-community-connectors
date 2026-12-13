@@ -213,6 +213,25 @@ class SchemaContractTests(LakeflowContractCase):
         with self.assertRaisesRegex(InformixError, "Schema history.*missing"):
             connector.read_table("app.orders", changed, {})
 
+    def test_a_recorded_boundary_the_log_lost_fails_before_a_cdc_session_is_opened(self):
+        # The boundary an update recorded was checked against the CDC server before the
+        # log's range: one the log had recycled past opened a session to fail with a raw
+        # Informix error, not as one outside the kept log (310).
+        bridge = FakeBridge()
+        bridge.now, bridge.minimum = 100, 1
+        table = Table.parse(_table(), "demo")
+        first = self.connector(bridge)
+        scope = first._pipeline_scope()
+        first._initial_lsn(table, scope=scope)
+        bridge.minimum, bridge.now = 150, 200
+        later = self.connector(bridge)
+        with (
+            mock.patch.object(bridge, "validate_initial_lsn") as validated,
+            self.assertRaisesRegex(informix_module.LogRetentionError, "older than minimum"),
+        ):
+            later._initial_lsn(table, scope=scope)
+        validated.assert_not_called()
+
     def test_a_schema_step_recorded_long_ago_is_taken_by_a_later_update(self):
         # A step records where it was first seen, which is not where a reader replays from:
         # a reader still on the old layout once that position aged out of the log failed on
