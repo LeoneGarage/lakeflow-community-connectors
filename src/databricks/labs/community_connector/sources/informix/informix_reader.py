@@ -1288,7 +1288,7 @@ class _ReaderMixin:
                 handled = sys.exc_info()[1]
                 try:
                     with self._capacity_attempt(start_offset):
-                        return serve(self._table(table_name, table_options))
+                        return serve(self._served_table(table_name, table_options))
                 except ConnectionCapacityUnavailable:
                     if self._trigger_available_now:
                         raise
@@ -1296,7 +1296,7 @@ class _ReaderMixin:
                 finally:
                     self._release_worker_connection(handled)
             with self._metadata_access():
-                table = self._table(table_name, table_options)
+                table = self._served_table(table_name, table_options)
                 expected = effective_start.get("schema_fingerprint") if effective_start else None
                 if expected and effective_start.get("phase") == "snapshot":
                     table = self._snapshot_schema_held(table, expected)
@@ -1331,6 +1331,17 @@ class _ReaderMixin:
             return end
 
         return self._plan_with_mount_retry(plan)
+
+    def _served_table(self, table_name: str, table_options: dict[str, str]) -> Table:
+        # Docstring: The table a served batch plans for, marked in use as a read marks it. A
+        # file snapshot's windows and a staged snapshot's pages are served without that read:
+        # served past the state retention, or after an idle spell, a table had its state taken
+        # by a sibling's sweep mid-serve, and the staging-token chain went unkept.
+
+        table = self._table(table_name, table_options)
+        self._touch_table_state(table)
+        self._keep_staging_credential()
+        return table
 
     @staticmethod
     def _plan_with_mount_retry(  # pylint: disable=inconsistent-return-statements

@@ -1084,13 +1084,14 @@ class WorkspaceFilesApi:
         if refresh is None:
             return False
         try:
-            refresh(rejected)
+            # No token back is no replacement: another request's refresh of the same token
+            # failed and dropped it. Taken for one, the retry minted again, and failed again.
+            return bool(refresh(rejected))
         except Exception:  # noqa: BLE001 - the 401 is the error to report
             _LOGGER.warning(
                 "Snapshot-staging token was rejected and could not be replaced", exc_info=True
             )
             return False
-        return True
 
     def _request(
         self,

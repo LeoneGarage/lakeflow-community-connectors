@@ -1450,7 +1450,7 @@ _PUBLISH_MAXIMUM_LSN_RECORD = _sql(
 INSERT INTO state_records (namespace, record_key, record, record_type)
 VALUES (%(namespace)s, %(record_key)s, %(record)s::jsonb, %(record_type)s)
 ON CONFLICT (namespace, record_key) DO UPDATE
-SET record = EXCLUDED.record
+SET record = EXCLUDED.record, created_at = now()
 WHERE state_records.record_type = EXCLUDED.record_type
   AND state_records.record->>'format_version' = EXCLUDED.record->>'format_version'
   AND state_records.record->>'table' = EXCLUDED.record->>'table'
@@ -1475,7 +1475,8 @@ INSERT INTO state_records (namespace, record_key, record, record_type)
 VALUES (%(namespace)s, %(record_key)s, %(record)s::jsonb, %(record_type)s)
 ON CONFLICT (namespace, record_key) DO UPDATE
 SET record = CASE WHEN EXCLUDED.record ? 'own_start' THEN EXCLUDED.record
-  ELSE state_records.record || EXCLUDED.record END
+  ELSE state_records.record || EXCLUDED.record END,
+  created_at = now()
 WHERE state_records.record_type = EXCLUDED.record_type
   AND state_records.record->>'table' = EXCLUDED.record->>'table'
   AND CASE WHEN EXCLUDED.record ? 'own_start'

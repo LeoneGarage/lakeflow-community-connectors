@@ -237,13 +237,16 @@ class _StagingMixin:
         page_index: int,
         rows: list[dict[str, Any]],
         lower_pk: list[Any] | str | None,
+        *,
+        overwrite: bool = False,
     ) -> Any:
         # Docstring: Stage one page; returns the encoded upper_pk its header records.
         #
         # ``snapshot_lsn`` names the run the page is in: a snapshot's LSN, or a CDC spill's
         # run id (a string). ``lower_pk`` is the key the page starts after, or for a chunk
         # of an incremental copy the chunk's metadata as JSON, which _copy_chunk reads
-        # back when it replays the chunk.
+        # back when it replays the chunk. ``overwrite`` replaces a page there, as a REST
+        # write does: for a copy chunk's, in place of one staged for a batch never logged.
 
         namespace = os.path.join(
             self._snapshot_stage_namespace(table, pipeline_scope, schema_id),
@@ -296,6 +299,9 @@ class _StagingMixin:
         # creation, and a failure surfaces from the write itself.
         os.makedirs(namespace, mode=0o700, exist_ok=True)
         target = os.path.join(namespace, page_name)
+        if overwrite:
+            # After a REST refusal too: renamed onto the page there, it conflicted (218).
+            self._delete_snapshot_page(target)
         candidate = os.path.join(namespace, f"candidate-{secrets.token_hex(16)}")
         try:
             os.mkdir(candidate, mode=0o700)
@@ -750,12 +756,34 @@ class _StagingMixin:
         except OSError:
             return  # nothing recorded there, or unreadable
         for pointer in pointers:
+            if cls._scan_pointer_live(root, pointer):
+                continue
             with contextlib.suppress(FileNotFoundError):
                 try:
                     os.remove(pointer)
                 except OSError:
                     # 227: Cannot remove stale Informix snapshot run: {}
                     logging.getLogger(__name__).warning(_m(227, pointer), exc_info=True)
+
+    @staticmethod
+    def _scan_pointer_live(root: str, pointer: str) -> bool:
+        # Docstring: Whether a scan pointer names progress still kept under ``root``. A
+        # pointer is written once, as its scan begins: taken by its age, a scan still
+        # recording lost it, and its next restart began at the first row again.
+
+        if not pointer.endswith(".json"):
+            return False
+        try:
+            with open(pointer, encoding="utf-8") as handle:
+                record = json.load(handle)
+            names = (str(record["scope"]), str(record["schema_id"]), str(int(record["boundary"])))
+            return _is_path(os.path.join(root, *names), directory=True)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True  # no answer from the mount: kept for the next sweep
+        except (KeyError, TypeError, ValueError):
+            return False
 
     @staticmethod
     def _remove_stale_stage_run(run: str, cutoff: float) -> None:
@@ -1184,7 +1212,9 @@ class _StagingMixin:
                     incremental={
                         **copy,
                         "last_pk": None,
-                        "done": False,
+                        # As it was seeded: an empty table's copy is done from the start, and
+                        # set going again a spilled transaction it had not judged was refused.
+                        "done": copy.get("max_pk") is None,
                         "chunks": 0,
                         "windows": [copy["seed"]],
                     },

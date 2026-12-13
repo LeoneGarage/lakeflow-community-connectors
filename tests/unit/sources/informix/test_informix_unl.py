@@ -310,6 +310,71 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
                 )
                 self.assertFalse(connector._delete_floor_recorded("app.orders", {}))
 
+    def test_a_manifest_time_that_cannot_be_read_publishes_no_start(self):
+        # The manifest's boundary_time was first read as rows were shaped, after the boundary,
+        # the delete floor and the upsert start were published: its delete flow took the start
+        # and checkpointed past it while the read failed. With snapshot.boundary.lsn set, the
+        # manifest was not read at all before then.
+        for boundary_option in (False, True):
+            with self.subTest(boundary_option=boundary_option):
+                source = self._source("1|alpha|\n2|beta|\n")
+                with open(os.path.join(source, "_manifest.json"), "w") as handle:
+                    json.dump({"boundary_time": "2026-12-14T10:00:00Z"}, handle)
+                options = {"snapshot.source": source}
+                if boundary_option:
+                    options["snapshot.boundary.lsn"] = "90"
+                connector = self.connector(
+                    FakeBridge(), registration_scope=f"bad-time-{boundary_option}"
+                )
+                with self.assertRaisesRegex(InformixError, "boundary_time"):
+                    rows, _ = connector.read_table("app.orders", {}, options)
+                    list(rows)
+                table = connector._table("app.orders", options)
+                self.assertIsNone(
+                    connector._read_upsert_channel_start(table, connector._pipeline_scope())
+                )
+                self.assertFalse(connector._delete_floor_recorded("app.orders", options))
+
+    def test_a_manifest_time_changed_while_an_extract_is_served_fails(self):
+        # Each window read boundary_time from the manifest as it was then: edited mid-serve,
+        # the extract's rows landed under two commit times.
+        source = self._source("1|a|\n2|b|\n3|c|\n4|d|\n")
+        manifest = os.path.join(source, "_manifest.json")
+        with open(manifest, "w") as handle:
+            json.dump({"boundary_time": 1700000000}, handle)
+        options = {"snapshot.source": source, "snapshot.split.bytes": "1"}
+        connector = self.connector(
+            FakeBridge(), **{"stream.partitioned.snapshot.pages.per.batch": "1"}
+        )
+        first = connector.latest_offset("app.orders", options, {})
+        self.assertEqual(first["phase"], "snapshot")
+        with open(manifest, "w") as handle:
+            json.dump({"boundary_time": 1800000000}, handle)
+        with self.assertRaisesRegex(InformixError, "boundary_time.*1700000000"):
+            connector.latest_offset("app.orders", options, first)
+        with self.assertRaisesRegex(InformixError, "boundary_time.*1700000000"):
+            connector.get_partitions("app.orders", options, {}, first)
+
+    def test_a_served_window_marks_its_table_in_use(self):
+        # The partitioned reader serves a file snapshot's windows, and a staged snapshot's
+        # pages, without the read that marks a table in use: a table served for longer than
+        # the state retention, or after an idle spell, had its state taken by a sibling's
+        # sweep mid-serve, and the staging-token chain went unkept.
+        source = self._source("1|a|\n2|b|\n3|c|\n4|d|\n")
+        options = {"snapshot.source": source, "snapshot.split.bytes": "1"}
+        connector = self.connector(
+            FakeBridge(), **{"stream.partitioned.snapshot.pages.per.batch": "1"}
+        )
+        with (
+            mock.patch.object(connector, "_touch_table_state") as touched,
+            mock.patch.object(connector, "_keep_staging_credential") as kept,
+        ):
+            first = connector.latest_offset("app.orders", options, {})
+            connector.latest_offset("app.orders", options, first)
+
+        self.assertEqual(touched.call_count, 2)
+        self.assertEqual(kept.call_count, 2)
+
     def test_unl_source_reads_files_in_name_order(self):
         source = self._source("1|alpha|\n", "2|beta|\n")
         rows, _ = self.connector(FakeBridge()).read_table(
@@ -1085,6 +1150,20 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
     def test_unl_delimiter_option_rejects_a_multi_character_value(self):
         with self.assertRaises(ValueError):
             self.connector(FakeBridge(), **{"snapshot.unl.delimiter": "||"})
+
+    def test_a_line_break_is_neither_a_delimiter_nor_an_escape(self):
+        # Records end at a newline whatever the options say: as the escape, "\n" took a
+        # one-column NULL (an empty line) for an escaped newline and the row was lost, and
+        # "\r" merged two records; as the delimiter, "\r" was taken too.
+        for name in ("snapshot.unl.delimiter", "snapshot.unl.escape"):
+            for char in ("\n", "\r"):
+                with self.subTest(option=name, char=char):
+                    with self.assertRaisesRegex(ValueError, "line break"):
+                        self.connector(FakeBridge(), **{name: char})
+                    with self.assertRaisesRegex(ValueError, "line break"):
+                        self.connector(FakeBridge()).read_table_metadata(
+                            "app.orders", {"snapshot.source": self._source("1|a|\n"), name: char}
+                        )
 
     def test_unl_escape_equal_to_delimiter_is_rejected(self):
         with self.assertRaises(ValueError):

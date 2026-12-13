@@ -2183,6 +2183,34 @@ class IncrementalSnapshotTests(unittest.TestCase):
         keyless = Table.parse(_table(primary_keys=()), "demo")
         self.assertEqual(connector._table_snapshot_mode(keyless, {}), "initial")
 
+    def test_the_first_batch_of_an_empty_tables_copy_replays_a_finished_copy(self):
+        # An empty table's copy is finished as it is seeded (no max_pk), so a spilled
+        # transaction after the seed is not judged. Its first batch replayed set the copy
+        # going again, done False, and the same transaction was refused (494) on every replay.
+        source = _CopySource(random_module.Random(3), transactions=0)
+        source.rows = []
+        options = {"append.only.ingestion": "true", "snapshot.mode": "incremental"}
+        connector = self.connector(source, registration_scope="empty-copy")
+        rows, end = connector.read_table("app.orders", {}, options)
+        self.assertEqual(list(rows), [])
+        self.assertTrue(end["incremental"]["exact"] and end["incremental"]["done"])
+
+        later = self.connector(source, registration_scope="empty-copy")
+        judged = []
+        real = later._read_incremental_step
+
+        def step(table, checkpoint, step_options):
+            judged.append(checkpoint["incremental"]["done"])
+            return real(table, checkpoint, step_options)
+
+        with mock.patch.object(later, "_read_incremental_step", side_effect=step):
+            replayed = informix_module._replay_between_offsets(
+                {}, end, lambda at: later.read_table("app.orders", at, options), options, {}
+            )
+            self.assertEqual(list(replayed), [])
+
+        self.assertEqual(judged, [True])
+
     def test_a_keyed_change_log_accepts_incremental_and_a_keyless_one_does_not(self):
         connector = self.connector(FakeBridge())
         keyed = Table.parse(_table(), "demo")

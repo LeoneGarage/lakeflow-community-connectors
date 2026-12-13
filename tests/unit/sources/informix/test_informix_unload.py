@@ -11,6 +11,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import pathlib
 import random as random_module
 import tempfile
@@ -49,6 +50,49 @@ class UnloadContractTests(LakeflowContractCase):
                     with self.assertRaisesRegex(InformixError, "not a finite number"):
                         informix_module._unload_value(text, type_name, 0, scale)
         self.assertEqual(informix_module._unload_value("1.5", "DECIMAL", 0, 2), Decimal("1.50"))
+
+    def test_the_type_aliases_the_decoders_take_unload_as_their_types(self):
+        # The CDC decoders and the Spark types take INT2 and BOOL; an extract kept them text.
+        self.assertEqual(informix_module._unload_value("5", "INT2"), 5)
+        self.assertIs(informix_module._unload_value("t", "BOOL"), True)
+        with self.assertRaisesRegex(ValueError, "invalid BOOLEAN"):
+            informix_module._unload_value("maybe", "BOOL")
+
+    def test_an_extract_value_its_decimal_column_cannot_hold_fails(self):
+        # UNLOAD writes no more digits than the column holds, so more is an extract that
+        # does not match the column (a scale narrowed since, a field shifted by a delimiter):
+        # it was rounded to the column's scale, or kept past its precision, without a word.
+        for text, type_name, precision, scale in (
+            ("12.345", "DECIMAL", 5, 2),
+            ("0.125", "MONEY", 16, 2),
+            ("123456.00", "DECIMAL", 5, 2),
+            ("1000", "DECIMAL", 3, 0),
+        ):
+            with self.subTest(text=text, precision=precision, scale=scale):
+                with self.assertRaisesRegex(InformixError, "does not fit its"):
+                    informix_module._unload_value(text, type_name, 0, scale, precision)
+        self.assertEqual(
+            informix_module._unload_value("999.9", "DECIMAL", 0, 2, 5), Decimal("999.90")
+        )
+        self.assertEqual(
+            informix_module._unload_value("-0.00", "DECIMAL", 0, 2, 5), Decimal("-0.00")
+        )
+        # A whole extract: the column's precision comes from the catalog.
+        bridge = FakeBridge()
+        bridge.tables[0]["columns"][1] = {
+            "name": "value",
+            "type_name": "DECIMAL",
+            "precision": 5,
+            "scale": 2,
+        }
+        source = tempfile.mkdtemp(dir=self._shared_state.name)
+        with open(os.path.join(source, "part-000.unl"), "w") as handle:
+            handle.write("1|12.345|\n")
+        with self.assertRaisesRegex(InformixError, "does not fit its"):
+            rows, _ = self.connector(bridge).read_table(
+                "app.orders", {}, {"snapshot.source": source}
+            )
+            list(rows)
 
     def test_the_stream_passes_on_the_half_of_an_index_update_the_scan_lacks(self):
         # Two pages: ids up to 5, read between 100 and 110, and the rest, read between 200
@@ -667,6 +711,27 @@ class UnloadHelperTests(unittest.TestCase):
         apply('{"vcol": "NVL(ROUND(vcol, 0), 100000000000000000000)"}', {})
         # A schema refresh, with no table options to go by, leaves the type unchecked.
         apply('{"vcol": "NVL(vcol, 100000000000000000000)"}', None)
+
+    def test_a_fallback_with_many_digits_lands_on_a_null(self):
+        # ROUND's places are padded in a fixed 200-digit context: a fallback within the
+        # DECIMAL range but written with more digits passed registration and then raised
+        # InvalidOperation on the first NULL, for good.
+        columns = [
+            {"name": "id", "type_name": "INTEGER", "length": 4, "nullable": False},
+            {"name": "vcol", "type_name": "DECIMAL", "precision": 16, "scale": 255},
+        ]
+        table = Table.parse({**_table(), "columns": columns}, "demo")
+        options = {"decimal.variable.type": "string"}
+        literal = "1." + "0" * 250 + "1"
+        transforms = informix_module._column_transforms(
+            {"transform_columns": json.dumps({"vcol": f"NVL(ROUND(vcol, 2), {literal})"})}
+        )
+        shaped = informix_module._apply_column_transforms(table, transforms, None, options=options)
+        context = {"columns": {c.name: c for c in shaped.columns}, "options": options}
+        rows = informix_module._transformed_rows(
+            iter([{"id": 1, "vcol": None}]), transforms, context
+        )
+        self.assertEqual(next(rows)["vcol"], literal)
 
     def test_numbers_past_an_informix_decimal_are_refused_and_wide_ones_round(self):
         # Under decimal.variable.type string or double an NVL fallback had no bound:

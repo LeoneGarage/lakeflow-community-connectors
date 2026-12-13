@@ -9,6 +9,7 @@ from informix_test_support import (
     InformixError,
     LakeflowContractCase,
     PurePythonInformixBridge,
+    informix_module,
 )
 
 
@@ -147,6 +148,48 @@ class BridgeContractTests(LakeflowContractCase):
             bridge.transport.commands,
             ["COMMIT WORK", "SET ISOLATION TO REPEATABLE READ", "ROLLBACK WORK"],
         )
+
+
+    def test_a_snapshot_whose_session_ended_on_its_setup_reads_nothing(self):
+        # Informix can end a session on a statement it answered: the client then closes
+        # without raising. After SET ISOLATION (ANSI) or BEGIN WORK, the snapshot read on a
+        # session opened afresh, with neither: at the database's isolation, outside any
+        # transaction.
+        for ansi, ending in ((True, "SET ISOLATION TO REPEATABLE READ"), (False, "BEGIN WORK")):
+            with self.subTest(ansi=ansi):
+
+                class EndingTransport:
+                    def __init__(self):
+                        self.commands, self.queries = [], []
+                        self.state = None
+
+                    def execute(self, sql, parameters=(), max_result_bytes=None):
+                        if "sysmaster:sysdatabases" in sql:
+                            return [{"is_ansi": int(ansi)}]
+                        self.queries.append(sql)
+                        return []
+
+                    def execute_command(self, sql):
+                        self.commands.append(sql)
+                        if sql == ending:
+                            self.state = mock.Mock()
+                            self.state.name = "POISONED"
+
+                bridge = object.__new__(PurePythonInformixBridge)
+                bridge.options = {"database": "demo"}
+                bridge.config = {"database": "demo"}
+                bridge.transport = EndingTransport()
+
+                def ensure_connected(transport=bridge.transport):
+                    # The connection made before the snapshot, not one after its session ended.
+                    if transport.state is not None:
+                        raise AssertionError("reconnected")
+
+                bridge._ensure_connected = ensure_connected
+
+                with self.assertRaises(informix_module.SqliTransportError):
+                    bridge.consistent_snapshot("demo.app.orders", ["id"], ["id"], 10, 100, 0)
+                self.assertEqual(bridge.transport.queries, [])
 
 
 class _EntryPoint:

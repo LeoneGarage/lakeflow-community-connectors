@@ -486,8 +486,9 @@ connection:
         extract files, also accepted at connection scope. When set (with
         `snapshot.mode=initial`, or `initial_only`, which stops at the boundary) the table's
         initial snapshot is served from those files instead of a live repeatable-read scan
-        of the source, then transitions to the CDC stream at the boundary the connector pins
-        itself -- no operator-supplied LSN and no schema fingerprint. Set in a table's
+        of the source, then transitions to the CDC stream at its boundary: the
+        `snapshot.boundary.lsn` option, else the `boundary_lsn` of a `_manifest.json` in the
+        directory, else one the connector pins itself. No schema fingerprint. Set in a table's
         configuration with another mode (`cdc_only` on an append-only table included),
         or a table's `snapshot.boundary.lsn` without an extract, fails when the
         pipeline starts; set on the connection, it applies to the tables whose mode reads
@@ -589,7 +590,8 @@ connection:
         read, so it can move to a new Lakeflow flow -- an SCD Type 1 to append-only
         switch, or a destination relocation -- without re-snapshotting. It is
         orthogonal to `snapshot.mode`, which the table keeps unchanged, except that
-        an append-only cutover needs `initial` or `cdc_only` there. Migration
+        an append-only cutover needs `initial` or `cdc_only` there (or `incremental`
+        for a table with a key). Migration
         never streams: every read records a checkpoint, emits no rows, and stops.
         Run it once on the old flow to park the current stream (or mid-serve snapshot)
         offset in Lakebase, then once on the new flow (fresh checkpoint) to seed from

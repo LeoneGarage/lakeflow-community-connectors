@@ -330,12 +330,15 @@ def _host_shard_try_lead(
                 _m(146, os.getpid(), endpoints.unavailable),
             )
             return False
+        # Asked before the lead is recorded, under the lock that records it: asked after,
+        # a sibling's poll, seeing the key led, could make the shard in between, and a lead
+        # given back below left that shard reading with no lead.
+        made = key not in _SHARED_CDC_SHARDS
         endpoints.leading[key] = {
             "lock_fd": descriptor,
             "listener": listener,
             "reader_factory": reader_factory,
         }
-    made = key not in _SHARED_CDC_SHARDS
     try:
         _shared_cdc_shard(key, reader_factory=reader_factory, **config)
         threading.Thread(
@@ -1458,6 +1461,10 @@ def _unl_char(value: object, name: str, *, allow_empty: bool) -> str:
     if len(text) != 1:
         # 360: Option '{}' must be a single character, got {!r}
         raise ValueError(_m(360, name, text))
+    if text in ("\n", "\r"):
+        # 512: Option '{}' cannot be a line break ({!r}): records end at a newline whatever the
+        # options say, so as a delimiter or escape it splits or merges them
+        raise ValueError(_m(512, name, text))
     return text
 
 

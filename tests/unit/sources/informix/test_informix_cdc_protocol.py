@@ -740,6 +740,20 @@ class CdcProtocolContractTests(LakeflowContractCase):
 
         self.assertEqual([tx.tx_id for tx in _committed_transactions(records)], [1])
 
+    def test_a_truncated_operation_frame_names_no_log_file(self):
+        # A frame cut short after its fixed header, whose header still declares the LSN,
+        # raised struct.error where an undecodable record is attributed to its log file.
+        import struct
+
+        from databricks.labs.community_connector.sources.informix import cdc_protocol
+
+        kind = next(iter(cdc_protocol._OP_TYPES))
+        header = struct.pack(">IIII", 40, 0, 0, kind)
+        for extra in (b"", b"\x00" * 7):
+            with self.subTest(extra=len(extra)):
+                self.assertIsNone(cdc_protocol.frame_log_file(header + extra))
+        self.assertEqual(cdc_protocol.frame_log_file(header + (7 << 32).to_bytes(8, "big")), 7)
+
     def test_truncated_poll_tolerates_a_partial_trailing_frame(self):
         # Abandoning the rest of a chunk deliberately leaves the parser holding
         # a partial frame; that is expected, not the corruption the incomplete

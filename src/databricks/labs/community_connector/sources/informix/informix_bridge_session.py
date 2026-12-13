@@ -244,6 +244,11 @@ class _BridgeSessionMixin:
         # waited. A snapshot's transaction ends itself (_repeatable_read_transaction). A
         # failed operation's is rolled back.
 
+        lost = self.__dict__.get("_connection_lease_lost")
+        if lost is not None and lost.is_set():
+            # The lease's poisoning closes the session, which ends the transaction: a COMMIT
+            # sent first held the operation lock that poisoning waits for, up to 30 s more.
+            return
         if self.__dict__.get("_is_ansi_database") and getattr(self.transport, "uncommitted", False):
             try:
                 self.transport.execute_command("ROLLBACK WORK" if rollback else "COMMIT WORK")
@@ -750,7 +755,11 @@ class _BridgeSessionMixin:
             # A statement that failed left the transaction aborted, so the dequeue failed
             # too and the ticket held younger waiters back until it aged out: roll back.
             try:
-                dequeue_waiter(_open_state_connection(connection), namespace, ticket_id)
+                # On a new connection when this one dropped: given back on it, the ticket
+                # stayed live until it aged out, and the wait taken up again queued behind it,
+                # as did every waiter of its class.
+                live = _open_state_connection(connection) or self._lakebase_connection()
+                dequeue_waiter(live, namespace, ticket_id)
             except Exception:  # noqa: BLE001 - ticket ages out via the reaper anyway
                 # 21: snapshot slot waiter dequeue failed
                 logging.getLogger(__name__).debug(_m(21), exc_info=True)
@@ -792,8 +801,10 @@ class _BridgeSessionMixin:
         # timed from its return, a slow one overstated the lease left by its round trip.
         # The first from the claim's start (``claimed_at``), else from here.
         renewed = time.monotonic() if claimed_at is None else claimed_at
+        wait = _CONNECTION_SLOT_HEARTBEAT_SECONDS
         try:
-            while not stop.wait(_CONNECTION_SLOT_HEARTBEAT_SECONDS):
+            while not stop.wait(wait):
+                wait = _CONNECTION_SLOT_HEARTBEAT_SECONDS
                 try:
                     if connection is None or connection.closed:
                         # No longer than the lease has left, or a connect waiting out its
@@ -820,6 +831,10 @@ class _BridgeSessionMixin:
                         report_lease_lost()
                         return
                     renewed = attempt
+                    # The next due from when this one began, as the lease counts: a whole
+                    # heartbeat from a slow renewal's return began the next after Postgres
+                    # could free the slot.
+                    wait = max(0.0, renewed + _CONNECTION_SLOT_HEARTBEAT_SECONDS - time.monotonic())
                 except Exception:
                     now = time.monotonic()
                     try:

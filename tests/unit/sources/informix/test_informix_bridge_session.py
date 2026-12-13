@@ -1920,6 +1920,39 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
         # Before Postgres can free the slot: a lease after the successful renewal began.
         self.assertLess(reported[0], starts[0] + lease)
 
+    def test_after_a_slow_renewal_the_next_is_due_from_when_it_began(self):
+        # The lease runs from each renewal's start; the wait for the next ran a whole
+        # heartbeat from its return. A renewal slower than the lease less a heartbeat had
+        # the next one begin after Postgres could free the slot, its session still open.
+        bridge = self._bridge()
+        lease = informix_module._CONNECTION_SLOT_LEASE_SECONDS
+        starts, clock = [], [0.0]
+        stop = threading.Event()
+        state = mock.Mock()
+        state.connect.return_value = mock.Mock(closed=False)
+        bridge._lakebase = lambda: state
+
+        def wait(seconds):
+            clock[0] += seconds
+            return len(starts) >= 3
+
+        def renew(_connection, _slot, **_kwargs):
+            starts.append(clock[0])
+            clock[0] += 95.0
+            return True
+
+        stop.wait = wait
+        with (
+            mock.patch.object(informix_module.time, "monotonic", lambda: clock[0]),
+            mock.patch.object(informix_module, "heartbeat_slot", side_effect=renew),
+        ):
+            bridge._heartbeat_connection_slot(object(), stop, None)
+
+        self.assertEqual(len(starts), 3)
+        self.assertTrue(
+            all(later - earlier < lease for earlier, later in zip(starts, starts[1:])), starts
+        )
+
     def test_releasing_a_slot_stops_its_heartbeat_thread(self):
         # The regression: release freed the slot but left the heartbeat running.
         # Another reader then claimed the slot and bumped the epoch, so the stale
@@ -2529,6 +2562,24 @@ class FairSlotQueueWiringTests(unittest.TestCase):
         self.assertIsNotNone(bridge._lakebase_slot)
         dequeue.assert_called_once()
         self.assertEqual(dequeue.call_args.args[2], tickets[1])
+
+    def test_a_wait_whose_state_connection_dropped_gives_its_ticket_back(self):
+        # The ticket was given back on the connection that had dropped, which failed: it
+        # stayed live until it aged out, and the wait taken up again on a new connection
+        # queued behind it, as did every waiter of its class, on a pool with slots free.
+        bridge = self._bridge()
+
+        def heartbeat(connection, namespace, ticket_id, **kwargs):
+            connection.close()
+            raise RuntimeError("SSL SYSCALL error: EOF detected")
+
+        with (
+            mock.patch.object(informix_module, "heartbeat_waiter", side_effect=heartbeat),
+            self.assertRaisesRegex(RuntimeError, "EOF detected"),
+        ):
+            bridge._acquire_connection_slot()
+
+        self.assertEqual(self._lakebase.database.waiters, {})
 
     def test_a_reaped_state_connection_is_reopened_for_the_next_claim(self):
         # Lakebase reaps an idle connection, and psycopg says so only when a query fails.

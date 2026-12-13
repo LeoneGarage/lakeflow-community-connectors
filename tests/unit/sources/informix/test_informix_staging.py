@@ -569,6 +569,62 @@ class StagingContractTests(LakeflowContractCase):
             os.fstat(opened[0])
         self.assertEqual(closed.exception.errno, errno.EBADF)
 
+    def test_a_copy_chunk_staged_again_after_a_rest_refusal_takes_the_pages_place(self):
+        # A copy chunk's page stands in for one a read staged for a batch never logged. Over
+        # REST it is overwritten in place; refused there (401), the mount writes it, and
+        # renamed onto the old page it conflicted (218), on every retry of the chunk.
+        connector = self.connector()
+        table = connector._table("app.orders", {})
+        scope = connector._pipeline_scope()
+        old, new = [{"id": 1, "value": "a"}], [{"id": 1, "value": "a"}, {"id": 2, "value": "b"}]
+        connector._publish_snapshot_stage_page(table, scope, "schema-copy", 100, 0, old, None)
+        refused = mock.Mock()
+        refused.put.side_effect = informix_module.WorkspaceHttpError("unauthorized", 401)
+        with (
+            mock.patch.object(connector, "_staging_transport", return_value=refused),
+            mock.patch.object(connector, "_staging_fell_back", return_value=True),
+        ):
+            with self.assertRaisesRegex(InformixError, "Conflicting immutable snapshot page"):
+                connector._publish_snapshot_stage_page(
+                    table, scope, "schema-copy", 100, 0, new, None
+                )
+            connector._publish_snapshot_stage_page(
+                table, scope, "schema-copy", 100, 0, new, None, overwrite=True
+            )
+
+        record = connector._read_snapshot_stage_page_record(table, scope, "schema-copy", 100, 0)
+        self.assertEqual(record["row_count"], 2)
+
+    def test_the_sweep_keeps_the_pointer_of_a_scan_still_recording(self):
+        # A scan's pointer is written once, as it begins: past the retention, the sweep took
+        # it by its age while the scan's progress went on being recorded, and the scan's next
+        # restart began again at the first row.
+        root = tempfile.mkdtemp(dir=self._shared_state.name)
+        directory = os.path.join(root, "scope1", "schema1", "1234")
+        os.makedirs(directory)
+        pointers = {}
+        for name, record in (
+            ("live", {"scope": "scope1", "schema_id": "schema1", "boundary": 1234}),
+            ("gone", {"scope": "scope2", "schema_id": "schema1", "boundary": 1234}),
+        ):
+            pointers[name] = os.path.join(root, f"{name}.json")
+            with open(pointers[name], "w") as handle:
+                json.dump(record, handle)
+        old = time.time() - 40 * 86400
+        for path in (*pointers.values(), os.path.join(directory, "head.json")):
+            if not os.path.exists(path):
+                with open(path, "w") as handle:
+                    handle.write("{}")
+            os.utime(path, (old, old))
+        with open(os.path.join(directory, "00000007.json"), "w") as handle:
+            handle.write("{}")
+
+        informix_module.InformixLakeflowConnect._sweep_stale_scan_progress(root, 30 * 86400)
+
+        self.assertTrue(os.path.isdir(directory))
+        self.assertTrue(os.path.exists(pointers["live"]))
+        self.assertFalse(os.path.exists(pointers["gone"]))
+
     def test_a_staged_page_with_corrupt_compressed_data_names_the_page(self):
         # Deflate data that cannot be decoded raised zlib.error, which is not an OSError:
         # it left the read with no page or table named, as a bare decompression error.

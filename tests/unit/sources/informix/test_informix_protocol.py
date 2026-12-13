@@ -1221,6 +1221,22 @@ class SqliPacketTests(unittest.TestCase):
         output.flush.assert_called_once_with()
         self.assertEqual(client.state, ConnectionState.CLOSED)
 
+    def test_a_poisoned_client_shuts_its_socket_without_a_goodbye(self):
+        # A client is poisoned when a call failed or timed out: the goodbye then went to a
+        # socket that had just failed, and a full send buffer held the close for up to two
+        # socket timeouts, under the client's locks and with its connection slot.
+        client = InformixSqliClient("host", 9088, "db", "user", "password")
+        output, sock = Mock(), Mock()
+        client._input, client._output, client._socket = Mock(), output, sock
+        client.state = ConnectionState.DATABASE_OPEN
+
+        client._poison()
+
+        output.write.assert_not_called()
+        output.flush.assert_not_called()
+        sock.shutdown.assert_called_once()
+        self.assertEqual(client.state, ConnectionState.POISONED)
+
     def test_close_preserves_poisoned_state(self):
         client = InformixSqliClient("host", 9088, "db", "user", "password")
         client.state = ConnectionState.POISONED
@@ -1399,6 +1415,13 @@ class SqliPacketTests(unittest.TestCase):
         for unsafe in ("label=srv|db.example|service", "label=srv|db.example|9089|extra"):
             with self.assertRaises(SqliUnsupportedAuthentication):
                 parse_redirect_detail(unsafe, {("db.example", 9089)})
+
+    def test_a_redirect_port_is_ascii_digits(self):
+        # Unicode digits passed the check: '²' then failed int() with a ValueError that
+        # skipped the connection's poisoning, and '٩٠٨٨' was taken for port 9088.
+        for port in ("\u00b2", "\u0669\u0660\u0668\u0668"):
+            with self.subTest(port=port), self.assertRaises(SqliUnsupportedAuthentication):
+                parse_redirect_detail(f"redirect:x:srv:db.example:{port}", {("db.example", 9088)})
 
     def test_a_redirect_matches_its_allowlist_entry_in_any_case(self):
         # DNS names are case-insensitive: a Connection Manager naming IFX-HDR.CORP.INTERNAL

@@ -213,6 +213,31 @@ class SchemaContractTests(LakeflowContractCase):
         with self.assertRaisesRegex(InformixError, "Schema history.*missing"):
             connector.read_table("app.orders", changed, {})
 
+    def test_a_schema_step_recorded_long_ago_is_taken_by_a_later_update(self):
+        # A step records where it was first seen, which is not where a reader replays from:
+        # a reader still on the old layout once that position aged out of the log failed on
+        # it (301) at every update, its own checkpoint still in the log.
+        bridge = FakeBridge()
+        bridge.now, bridge.minimum = 1050, 1
+        _, checkpoint = self.connector(bridge, registration_scope="day-one").read_table(
+            "app.orders", {}, {}
+        )
+        bridge.tables[0]["columns"].append({"name": "x", "type_name": "INTEGER", "nullable": True})
+        bridge.changes = [{"op": "TIMEOUT", "lsn": 1050}]
+        _, stepped = self.connector(bridge, registration_scope="day-one").read_table(
+            "app.orders", checkpoint, {}
+        )
+        self.assertNotEqual(stepped["schema_id"], checkpoint["schema_id"])
+
+        bridge.minimum, bridge.now, bridge.changes = 4000, 6000, []
+        later = dict(checkpoint, commit_lsn="5000", begin_lsn="5000", change_lsn="5000")
+        _, adopted = self.connector(bridge, registration_scope="day-five").read_table(
+            "app.orders", later, {}
+        )
+
+        self.assertEqual(adopted["schema_id"], stepped["schema_id"])
+        self.assertEqual(adopted["commit_lsn"], "5000")
+
     def test_two_schema_steps_at_one_position_within_one_update(self):
         # Two columns added between runs of one update while no change commits: the reader
         # steps twice without moving, so both steps publish the update's channel start at

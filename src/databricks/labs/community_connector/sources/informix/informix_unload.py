@@ -76,7 +76,11 @@ from databricks.labs.community_connector.sources.informix.lakebase_workspace imp
 
 
 def _unload_value(
-    text: str, type_name: str, qualifier: int | None = None, scale: int | None = None
+    text: str,
+    type_name: str,
+    qualifier: int | None = None,
+    scale: int | None = None,
+    precision: int | None = None,
 ) -> Any:
     # Docstring: Convert one UNLOAD field to the Python value the live snapshot would yield.
     #
@@ -88,6 +92,8 @@ def _unload_value(
     # locale-sensitive date formats are best-effort and must be validated against the
     # count/data-compare tool in live mode. ``scale`` is a DECIMAL or MONEY column's: UNLOAD
     # writes a DECIMAL(12,2) 7.00 as 7.0, which is quantized back to the column's scale.
+    # It writes no more digits than the column holds (``precision``), so a value that needs
+    # rounding, or has more whole digits, is an extract that does not match the column.
 
     if text == "":
         return None
@@ -114,7 +120,15 @@ def _unload_value(
         with localcontext() as decimal_context:
             # Not the default context's 28 digits, which a DECIMAL(32) passes.
             decimal_context.prec = 80
-            return value.quantize(Decimal(1).scaleb(-scale))
+            quantized = value.quantize(Decimal(1).scaleb(-scale))
+        if quantized != value or (
+            precision is not None and quantized and quantized.adjusted() >= precision - scale
+        ):
+            # 514: UNLOAD value {!r} in snapshot.source does not fit its {} column (precision {},
+            # scale {}), which holds no such value: the extract does not match the column.
+            # Re-extract it, or check snapshot.unl.delimiter
+            raise InformixError(_m(514, text, type_name, precision, scale))
+        return quantized
     if upper in _UNLOAD_FLOAT_TYPES:
         return _unload_float(text, type_name, upper in {"SMALLFLOAT", "REAL"})
     if upper == "DATE":
@@ -130,7 +144,7 @@ def _unload_value(
             except ValueError:
                 continue
         return datetime.fromisoformat(text)
-    if upper == "BOOLEAN":
+    if upper in {"BOOLEAN", "BOOL"}:
         # Anything else is no BOOLEAN: a misaligned field must fail, not read as false.
         flag = text.strip().lower()
         if flag in {"t", "true", "1", "y"}:
@@ -573,7 +587,11 @@ def _shape_unl_record(
     row = {
         column.name: apply_null_byte(
             _unload_value(
-                fields[position[column.name]], column.type_name, column.length, column.scale
+                fields[position[column.name]],
+                column.type_name,
+                column.length,
+                column.scale,
+                column.precision,
             ),
             null_byte,
         )

@@ -815,6 +815,11 @@ class _BridgeReadMixin:
         execute_command(f"SET ISOLATION TO {isolation}")
         if not is_ansi:
             execute_command("BEGIN WORK")
+        if _transport_closed(self.transport):
+            # Informix can end a session on a statement it answered, and the client closes
+            # without raising: the snapshot then read on a session opened afresh, with
+            # neither the isolation nor the transaction. Failed, it is retried whole.
+            raise SqliTransportError("Informix ended the SQLI session as the snapshot began")
         set_socket_timeout = getattr(self.transport, "set_socket_timeout", None)
         previous_socket_timeout = getattr(self.transport, "socket_timeout", None)
         try:

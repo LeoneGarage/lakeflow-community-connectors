@@ -191,8 +191,9 @@ def _rounded_half_up(value: Decimal, places: int) -> Decimal:
     # the default half-even, NVL(ROUND(vcol, 0), 2.5) landed 2 where ROUND lands 3.
 
     with localcontext() as decimal_context:
-        # As _apply_function's: a DECIMAL(p) fallback of 1e100 at 2 places is 103 digits.
-        decimal_context.prec = 200
+        # As _apply_function's: a DECIMAL(p) fallback of 1e100 at 2 places is 103 digits. A
+        # literal written with more digits gets room for them: it raised InvalidOperation.
+        decimal_context.prec = max(200, value.adjusted() + places + 2)
         return value.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
 
 

@@ -240,7 +240,8 @@ def frame_log_file(frame: bytes) -> int | None:
     if len(frame) < FIXED_HEADER:
         return None
     header_size, _, _, kind = struct.unpack_from(">IIII", frame)
-    if kind not in _OP_TYPES or header_size < FIXED_HEADER + 16:
+    # The frame's own length too, not only what its header declares: cut short, it raised.
+    if kind not in _OP_TYPES or header_size < FIXED_HEADER + 16 or len(frame) < FIXED_HEADER + 8:
         return None
     return struct.unpack_from(">Q", frame, FIXED_HEADER)[0] >> 32
 

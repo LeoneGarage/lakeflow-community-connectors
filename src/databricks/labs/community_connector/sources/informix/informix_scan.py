@@ -451,18 +451,10 @@ class _ScanMixin:
                 "done": result["done"],
             }
             # In place of a page a read of this chunk staged for a batch never logged. Over
-            # REST the page is overwritten in place, and the mount need not answer at all.
-            if self._staging_transport() is None:
-                self._delete_snapshot_page(
-                    os.path.join(
-                        self._snapshot_stage_namespace(table, scope, schema_id),
-                        "runs",
-                        str(lsn),
-                        f"page-{number:08d}",
-                    )
-                )
+            # REST the page is overwritten in place, and the mount need not answer at all;
+            # on the mount, after a REST refusal too, the page there is removed first.
             self._publish_snapshot_stage_page(
-                table, scope, schema_id, lsn, number, rows, json.dumps(meta)
+                table, scope, schema_id, lsn, number, rows, json.dumps(meta), overwrite=True
             )
         elif stop is _REPLAY_BEFORE_FIRST_CHUNK or (
             stop is not _REPLAY_DRAIN_TO_MAX_PK
@@ -1423,6 +1415,13 @@ class _ScanMixin:
             names = os.listdir(runs)
         except FileNotFoundError:
             names = []
+        # And every page the records name is there: a keyless table's serve never opens its
+        # first and last pages, so it published a manifest of pages that were gone (221).
+        if any(
+            not _is_path(os.path.join(runs, f"page-{index:08d}", "data.json.gz"))
+            for index in range(staged)
+        ):
+            return None
         for name in names:
             if name.startswith("page-") and name[5:].isdigit() and int(name[5:]) >= staged:
                 # Not shutil.rmtree ignoring errors, which left the page on a dropped mount,

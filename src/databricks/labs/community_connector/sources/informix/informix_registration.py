@@ -621,6 +621,16 @@ class SchemaTransitionUnavailable(InformixError):
     pass
 
 
+def _copy_cursor(offset: dict | None) -> tuple | None:
+    # Docstring: Where an offset's incremental copy stands (its cursor, and whether it is
+    # done), or None outside a copy.
+
+    copy = (offset or {}).get("incremental")
+    if not isinstance(copy, dict):
+        return None
+    return (json.dumps(copy.get("last_pk")), bool(copy.get("done")))
+
+
 # pylint: disable-next=too-many-branches,too-many-locals,too-many-statements
 def _replay_between_offsets(start, end, read, options, connector_options, staged_start=None):
     # Docstring: Replay ``[start, end)`` by reading to ``end`` and stopping there.
@@ -796,6 +806,25 @@ def _replay_between_offsets(start, end, read, options, connector_options, staged
                     # range too, whose CDC a direct poll may cap short of what the shared
                     # reader delivered: its chunk reached the committed cursor in the
                     # first poll, so the next ones read none.
+                    replay_start = reached
+                    continue
+                chunk_left = (
+                    replaying_chunk
+                    and int(reached["commit_lsn"]) == int(stop)
+                    and _copy_cursor(reached) != _copy_cursor(end)
+                )
+                if (
+                    chunk_left
+                    and isinstance(replay_start, dict)
+                    and (
+                        replay_start.get("commit_lsn") is None
+                        or int(replay_start["commit_lsn"]) < int(reached["commit_lsn"])
+                    )
+                ):
+                    # A spilled transaction hands back its pages and leaves the chunk to the
+                    # next read (_read_incremental_step): at the end already, the replay
+                    # stopped there, failed (7) from a checkpoint, and from no position
+                    # dropped the chunk's rows. The next read takes no changes, only the chunk.
                     replay_start = reached
                     continue
                 break

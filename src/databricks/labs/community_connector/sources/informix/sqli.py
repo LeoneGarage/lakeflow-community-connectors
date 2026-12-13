@@ -1164,8 +1164,11 @@ class InformixSqliClient:
                 raise
 
     def _poison(self) -> None:
-        self.close()
+        # Marked first and closed abruptly: a call failed or timed out on this socket, so a
+        # goodbye would go to it, and a full send buffer held the close for a socket timeout
+        # twice (the flush, then the stream's close), under the locks and with the slot.
         self.state = ConnectionState.POISONED
+        self.close(abrupt=True)
 
     def close(self, abrupt: bool = False) -> None:
         # ``abrupt`` closes under an operation another thread still has in flight (a

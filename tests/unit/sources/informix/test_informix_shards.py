@@ -1332,6 +1332,60 @@ class SharedCdcShardTests(unittest.TestCase):
         shard.reader_factory = mock.Mock(side_effect=AssertionError("read after it was closed"))
         informix_module._run_shared_cdc_shard(shard, None)
 
+    def test_a_read_that_timed_out_short_of_a_table_keeps_what_it_saw_open(self):
+        # A read that stops before a table's cursor, a TIMEOUT mid-scan of a backlog
+        # included, has not seen the open transaction the table's state names close: it
+        # keeps that state. Taken for the table's whole view, it would say nothing is open
+        # while transaction 9, which changes the table, can still commit.
+        shard = _SharedCdcShard()
+        shard.subscribe(self.id_a, self.table_a, _capture_descriptor(self.table_a), 0, 0)
+        row = {"id": 1, "value": "a"}
+
+        def insert(tx_id, lsn):
+            return {
+                "op": "INSERT",
+                "tx_id": tx_id,
+                "lsn": lsn,
+                "table": self.table_a.identity,
+                "row": row,
+            }
+
+        shard.ingest(
+            [
+                {"op": "BEGIN", "tx_id": 9, "lsn": 120},
+                insert(9, 130),
+                {"op": "BEGIN", "tx_id": 1, "lsn": 140},
+                insert(1, 145),
+                {"op": "COMMIT", "tx_id": 1, "lsn": 150},
+                {"op": "TIMEOUT", "lsn": 160},
+            ],
+            {self.id_a: self.table_a},
+            1,
+            200,
+            0,
+        )
+        shard.subscribe(self.id_b, self.table_b, _capture_descriptor(self.table_b), 50, 50)
+        shard.ingest(
+            [
+                {"op": "BEGIN", "tx_id": 3, "lsn": 55},
+                {
+                    "op": "INSERT",
+                    "tx_id": 3,
+                    "lsn": 56,
+                    "table": self.table_b.identity,
+                    "row": {"id": 2, "value": "b"},
+                },
+                {"op": "COMMIT", "tx_id": 3, "lsn": 57},
+                {"op": "TIMEOUT", "lsn": 58},
+            ],
+            {self.id_a: self.table_a, self.id_b: self.table_b},
+            1,
+            200,
+            50,
+        )
+
+        self.assertEqual(shard.snapshot(self.id_a, 100).open_begin, 120)
+
     def test_a_catch_up_read_leaves_a_tables_open_floor_with_the_commits_it_holds(self):
         # A table joining below the shard's position sends it back over the backlog. Each
         # such read stopped short of the commits a covered table already held, yet replaced
@@ -1407,6 +1461,19 @@ class SharedCdcShardTests(unittest.TestCase):
                     shard.subscribe(self.id_a, self.table_a, {**capture, "columns": ["id"]}, 0, 0)
                 self.assertNotIn(self.id_a, shard.open_begins)
                 self.assertNotIn(self.id_a, shard.open_floors)
+
+    def test_a_consumer_past_the_shards_reach_reads_directly(self):
+        # A consumer that a direct read took past the shard's last read, on the page the
+        # shard was idle on, got that read's view: empty and caught up, and an AvailableNow
+        # update took it for the end of the log and stopped short of the commits between.
+        shard = _SharedCdcShard()
+        shard.subscribe(self.id_a, self.table_a, _capture_descriptor(self.table_a), 0, 0)
+        shard.ingest([{"op": "TIMEOUT", "lsn": 17000}], {self.id_a: self.table_a}, 1, 20480, 0)
+        self.assertTrue(shard.caught_up)
+
+        self.assertIsNotNone(shard.snapshot(self.id_a, 16000))
+        self.assertIsNotNone(shard.snapshot(self.id_a, 17000))
+        self.assertIsNone(shard.snapshot(self.id_a, 18000))
 
     def _shard_with_two_tables(self):
         shard = _SharedCdcShard()

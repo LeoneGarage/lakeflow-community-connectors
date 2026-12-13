@@ -802,6 +802,14 @@ class _SharedCdcShard:
             # poll that consumes only part of its budget re-serves the remainder.
             while buf and buf[0].commit_lsn <= checkpoint_commit_lsn:
                 buf.popleft()
+            reach = (self.read_position, self.reached_lsn, self.read_start_lsn)
+            if not buf and max(
+                [self.examined.get(identity, 0), *(lsn for lsn in reach if lsn is not None)]
+            ) < int(checkpoint_commit_lsn):
+                # A direct read took the consumer past the shard's last read, on the page the
+                # shard was idle on: that read's view, empty and caught up, ended an
+                # AvailableNow update short of the commits between. It reads directly.
+                return None
             if not buf and self.throttled_locked():
                 # Another table's buffer at the cap stopped the shard reading: an empty view,
                 # taken as authoritative, held this one where it was for as long as that

@@ -420,6 +420,58 @@ class DeletesContractTests(LakeflowContractCase):
         self.assertEqual(list(delete_rows), [])
         self.assertEqual(delete_checkpoint["commit_lsn"], "125")
 
+    def test_a_resnapshot_seed_reads_the_floor_past_this_updates_boundary(self):
+        # The boundary this update's full refresh started at was kept for the reader, and a
+        # delete reader that resnapshotted in the same process took it back from there: below
+        # the log, it ended there again and again, and a floor published past it since was
+        # dropped for being newer. A reader started afresh read the floor.
+        seeds = []
+        for afresh in (False, True):
+            bridge = FakeBridge()
+            bridge.now, bridge.minimum = 100, 1
+            connector = self.connector(bridge)
+            connector.set_update_request("full_refresh")
+            table = Table.parse(_table(), "demo")
+            scope = connector._pipeline_scope()
+            connector._initial_lsn(table, scope=scope)
+            schema_id = connector._snapshot_schema_ids[(scope, table.identity)]
+            bridge.minimum, bridge.now = 150, 250
+            connector._publish_delete_snapshot_floor(table, schema_id, 200, scope, resnapshot=True)
+            if afresh:
+                connector = self.connector(bridge)
+                connector.set_update_request("full_refresh")
+                table = connector._table("app.orders", {})
+            seeds.append(connector._resnapshot_delete_seed(table, scope)["commit_lsn"])
+
+        self.assertEqual(seeds, ["200", "200"])
+
+    def test_a_floor_written_before_the_latest_reset_seeds_no_bootstrap(self):
+        # The floor a bootstrapping delete flow anchors at was taken whenever it was written:
+        # one written before the pipeline's latest full refresh, refused by the other floor
+        # reads, started it at deletes of rows no target held.
+        import time
+
+        bridge = FakeBridge()
+        bridge.now, bridge.minimum = 120, 1
+        scope = f"{uuid.UUID(int=21)}_@_{uuid.UUID(int=2)}"
+        publisher = self.connector(bridge)
+        publisher.set_registration_scope(scope)
+        publisher.set_update_request("continue")
+        table = Table.parse(_table(), "demo")
+        publisher._initial_lsn(table, scope=scope)
+        schema_id = publisher._snapshot_schema_ids[(scope, table.identity)]
+        publisher._publish_delete_snapshot_floor(table, schema_id, 110, scope)
+        fingerprint = informix_module._schema_fingerprint(table)
+        reader = self.connector(bridge)
+        reader.set_registration_scope(scope)
+        reader.set_update_request("continue")
+        self.assertEqual(reader._read_delete_snapshot_floor(table, schema_id, fingerprint)[0], 110)
+
+        reader.set_update_request("continue", reset_at=time.time() + 60)
+
+        self.assertIsNone(reader._delete_floor_seed(table))
+        self.assertIsNone(reader._read_delete_snapshot_floor(table, schema_id, fingerprint))
+
     def test_a_delete_reader_started_again_below_its_checkpoint_reads_its_spilled_runs_again(self):
         # auto_snapshot started an expired delete checkpoint again at the floor or the upsert
         # reader's start, below its own commit; only a full refresh's own start (477) reset

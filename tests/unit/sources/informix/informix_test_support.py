@@ -1354,6 +1354,17 @@ class LakeflowContractCase(unittest.TestCase):
 
         def stage_page(lsn, index, rows):
             self.assertEqual(index, len(pages))
+            if resumable:
+                # Where the connector stages it: a scan goes on only from pages still there.
+                staged_at = os.path.join(
+                    connector._snapshot_stage_namespace(table, scope, schema),
+                    "runs",
+                    str(lsn),
+                    f"page-{index:08d}",
+                )
+                os.makedirs(staged_at, exist_ok=True)
+                with open(os.path.join(staged_at, "data.json.gz"), "wb"):
+                    pass
             pages[index] = [
                 informix_module._decode_snapshot_stage_value(
                     informix_module._encode_snapshot_stage_value(

@@ -1017,6 +1017,53 @@ class RegistrationContractTests(LakeflowContractCase):
 
                 self.assertEqual([p["page_index"] for p in partitions], list(logged))
 
+    def test_a_copy_replay_whose_last_transaction_spills_reads_its_chunk_after(self):
+        # A batch of a copy read its changes to the end and then its chunk. Replayed by the
+        # shared reader, the transaction at the end spilled, which hands back its pages and
+        # leaves the chunk to the next read: at the end already, the replay stopped there,
+        # failed (7) from a checkpoint, and from no position dropped the chunk's rows.
+        stop = 500
+
+        def offset(commit, last_pk):
+            return {
+                "commit_lsn": str(commit),
+                "change_lsn": str(commit),
+                "begin_lsn": "480",
+                "tx_id": "7",
+                "phase": "stream",
+                "schema_id": "s" * 32,
+                "schema_fingerprint": "f",
+                "pipeline_scope": "p" * 32,
+                "incremental": {
+                    "last_pk": last_pk,
+                    "max_pk": [900],
+                    "done": False,
+                    "chunks": 2,
+                    "boundary_lsn": "100",
+                    "windows": [],
+                    "exact": None,
+                    "scope": "p" * 32,
+                    "chunk_exprs": {},
+                },
+            }
+
+        for start in ({}, offset(100, [500])):
+            with self.subTest(start=bool(start)):
+                reads = []
+
+                def read(at, reads=reads):
+                    reads.append(at)
+                    if len(reads) == 1:
+                        return iter([{"id": 1}]), offset(stop, [500])
+                    return iter([{"id": 2}]), offset(stop, [600])
+
+                replayed = informix_module._replay_between_offsets(
+                    start, offset(stop, [600]), read, {}, {}
+                )
+
+                self.assertEqual([row["id"] for row in replayed], [1, 2])
+                self.assertEqual(len(reads), 2)
+
     def test_an_initial_snapshot_replay_serves_the_logged_snapshot(self):
         # The first batch of a staged snapshot, replayed in a later update by the simple
         # reader, serves page 0 of the snapshot Spark logged rather than draining a newer

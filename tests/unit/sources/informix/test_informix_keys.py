@@ -1276,6 +1276,17 @@ class MixedDirectionKeyTests(unittest.TestCase):
         bridge._end_ansi_transaction()
         bridge.reset_transport.assert_called_once_with()
 
+    def test_an_ansi_operation_on_a_lost_lease_sends_no_commit(self):
+        # A lost lease closes the session, which ends its transaction: a COMMIT WORK sent
+        # first held the operation lock the lease's poisoning waits for, up to 30 s more.
+        bridge = object.__new__(PurePythonInformixBridge)
+        bridge._is_ansi_database = True
+        bridge.transport = mock.Mock(uncommitted=True)
+        bridge._connection_lease_lost = threading.Event()
+        bridge._connection_lease_lost.set()
+        bridge._end_ansi_transaction()
+        bridge.transport.execute_command.assert_not_called()
+
     def test_a_refused_ansi_probe_is_not_asked_again_at_each_connect(self):
         # The refusal ends the session, so each later connect opened two, as the locale
         # and newline probes, which are remembered, do not.

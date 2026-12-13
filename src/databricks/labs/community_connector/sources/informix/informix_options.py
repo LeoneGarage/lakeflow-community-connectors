@@ -634,7 +634,7 @@ _UNL_DEFAULT_ESCAPE = "\\"
 _UNL_NO_ESCAPE = "none"
 # Informix integer/float type names, for mapping UNLOAD text back to Python values.
 _UNLOAD_INT_TYPES = frozenset(
-    {"INTEGER", "INT", "SMALLINT", "BIGINT", "INT8", "SERIAL", "SERIAL8", "BIGSERIAL"}
+    {"INTEGER", "INT", "SMALLINT", "INT2", "BIGINT", "INT8", "SERIAL", "SERIAL8", "BIGSERIAL"}
 )
 _UNLOAD_FLOAT_TYPES = frozenset({"FLOAT", "SMALLFLOAT", "REAL", "DOUBLE", "DOUBLE PRECISION"})
 _SNAPSHOT_STAGING_TOKEN_LIFETIME_OPTION = "snapshot.staging.token.lifetime.seconds"

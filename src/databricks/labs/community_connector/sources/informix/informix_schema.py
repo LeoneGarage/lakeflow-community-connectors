@@ -416,7 +416,10 @@ class _SchemaMixin:
                     raise InformixError(_m(300))
                 transition = self._immutable_lsn(current, "start_lsn", table.exposed_name)
                 minimum, now = self._bridge.minimum_lsn(), self._bridge.current_lsn()
-                if not minimum <= transition <= now:
+                # Past the log's end only: where the step was first seen is not where a reader
+                # replays from (below), and a reader still on the old layout once that aged out
+                # of the log failed here at every update, its own checkpoint still in the log.
+                if transition > now:
                     # 301: Schema transition LSN {} for '{}' is outside retained/current range [{},
                     # {}]
                     raise InformixError(_m(301, transition, table.exposed_name, minimum, now))
@@ -707,7 +710,10 @@ class _SchemaMixin:
 
         scope = scope or self._pipeline_scope()
         cache_key = (scope, table.identity)
-        if cache_key not in self._snapshot_high_water:
+        # A reader that only looks the boundary up (a delete reader's resnapshot) reads it
+        # each time: given the one this process's owner had kept, below the log by then, it
+        # ended there at every batch, and dropped a floor published past it since.
+        if not owner or cache_key not in self._snapshot_high_water:
             shared = self._shared_table_lsn(table, owner=owner, wait=wait, scope=scope)
             if shared is None:
                 return None
@@ -722,8 +728,10 @@ class _SchemaMixin:
                 # 311: Configured initial LSN {} is newer than current Informix LSN {}; choose a
                 # position captured after enabling full-row logging
                 raise InformixError(_m(311, value, current))
-            self._snapshot_high_water[cache_key] = value
             self._snapshot_schema_ids[cache_key] = schema_id
+            if not owner:
+                return value
+            self._snapshot_high_water[cache_key] = value
         return self._snapshot_high_water[cache_key]
 
     def _publish_upsert_channel_start(
@@ -1050,7 +1058,10 @@ class _SchemaMixin:
         # deletes committed between the snapshot and the resume position are not replayed.
 
         record = self._floor_record(table)
-        if record is None:
+        # Nor one written before the pipeline's latest full refresh, as the other floor reads
+        # refuse it (_floor_predates_reset): it started the bootstrap at deletes of rows no
+        # target held.
+        if record is None or self._floor_predates_reset(record):
             return None
         self._validate_immutable_record_header(record, "delete-floor", table.exposed_name)
         if record.get("table") != table.native_identity:

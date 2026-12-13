@@ -320,6 +320,9 @@ class _UnlMixin:
         # flow took that start and checkpointed past it, and the extract uploaded next, with
         # an earlier boundary_lsn, lost every delete between the two.
         self._unl_extract_files(table, options)
+        # So is a commit time the rows can take: read first as they were shaped, a bad
+        # boundary_time failed the read after the start was published, the same way.
+        self._resolve_unl_commit_time(self._table_snapshot_source(options))
         boundary = self._resolve_unl_boundary_lsn(options, self._table_snapshot_source(options))
         if boundary is None:
             high_water = self._initial_lsn(table, scope=pipeline_scope)
@@ -500,12 +503,12 @@ class _UnlMixin:
 
     def _unl_layout(self, table_options: dict[str, str]) -> dict[str, Any]:
         # Docstring: The options a file snapshot's position depends on, as the serve takes them,
-        # and the snapshot.filter its rows are served under.
+        # and the snapshot.filter and commit time its rows are served under.
         #
         # A position is a split index into the plan snapshot.split.bytes and the escape give,
         # and a record index counted by the delimiter and escape. Pinned with the manifest. The
-        # filter is applied batch by batch: changed while the extract was served, its rows
-        # landed partly under each filter.
+        # filter and the _manifest.json boundary_time are taken batch by batch: changed while
+        # the extract was served, its rows landed partly under each.
 
         delimiter, escape = self._unl_field_format(table_options)
         split_bytes = self._table_int_option(
@@ -516,6 +519,9 @@ class _UnlMixin:
             _UNL_DELIMITER_OPTION: delimiter,
             _UNL_ESCAPE_OPTION: escape,
             "snapshot.filter": _snapshot_filter(table_options),
+            "boundary_time": self._resolve_unl_commit_time(
+                self._table_snapshot_source(table_options)
+            ),
         }
 
     def _compare_unl_layout(self, table: Table, record: dict, table_options: dict[str, str]):
@@ -531,6 +537,19 @@ class _UnlMixin:
                 # snapshot started, which served the rows before under the old one: set it back
                 # until the snapshot is done, or run a full refresh
                 raise InformixError(_m(511, table.exposed_name, pinned[name], value))
+            if name in pinned and pinned[name] != value and name == "boundary_time":
+                # 513: snapshot.source '{}' has a {} boundary_time {} where its file snapshot
+                # started under {}: its rows carry the extract's commit time, and would land
+                # under two. Set it back until the snapshot is done, or run a full refresh
+                raise InformixError(
+                    _m(
+                        513,
+                        self._table_snapshot_source(table_options),
+                        _SNAPSHOT_MANIFEST_NAME,
+                        value,
+                        pinned[name],
+                    )
+                )
             if name in pinned and pinned[name] != value:
                 # 490: Option '{}' for '{}' changed from {!r} to {!r} after its file snapshot
                 # started, and the snapshot's position is a place in the split plan or the

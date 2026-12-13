@@ -626,6 +626,50 @@ class HostShardRetireRaceTests(unittest.TestCase):
         self.addCleanup(os.close, descriptor)
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    def test_a_lead_given_back_takes_the_shard_a_sibling_made_for_it(self):
+        # Whether the lead made its shard was asked after the lock that recorded the lead was
+        # let go: a sibling thread's poll, seeing the key led, made the shard in between, and
+        # a lead given back when its thread could not start left that shard reading with no
+        # lead, beside the leader another process became.
+        directory = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory, True)
+        endpoints = informix_module._HostShardEndpoints(directory)
+
+        def cleanup():
+            informix_module._SHARED_CDC_SHARDS.pop(self.KEY, None)
+            informix_module._SHARED_CDC_THREADS.pop(self.KEY, None)
+            informix_module._host_shard_stop_leading(endpoints, self.KEY)
+
+        self.addCleanup(cleanup)
+        config = self.CONFIG
+
+        class SiblingPolls(dict):
+            # The sibling's poll, at the moment the lead is recorded.
+            def __setitem__(self, key, value):
+                super().__setitem__(key, value)
+                informix_module._shared_cdc_shard(key, reader_factory=lambda: None, **config)
+
+        endpoints.leading = SiblingPolls()
+        start = threading.Thread.start
+
+        def refuse_accept(thread):
+            if thread.name.startswith("informix-host-shard-"):
+                raise RuntimeError("can't start new thread")
+            return start(thread)
+
+        with (
+            mock.patch.object(informix_module, "_HOST_SHARD_ENDPOINTS", endpoints),
+            mock.patch.object(informix_module, "_run_shared_cdc_shard", lambda *_: None),
+            mock.patch.object(threading.Thread, "start", refuse_accept),
+            self.assertLogs(informix_modules.LOGGER, "WARNING"),
+        ):
+            led = informix_module._host_shard_try_lead(
+                endpoints, self.KEY, lambda: None, self.CONFIG
+            )
+
+        self.assertFalse(led)
+        self.assertNotIn(self.KEY, informix_module._SHARED_CDC_SHARDS)
+
     def test_a_given_up_shard_retiring_later_leaves_a_newer_lead_alone(self):
         # A shard given up leaves the registry and its thread idles out. Retiring then, it
         # gave up the key's lead whatever shard held it: the one this process had led the

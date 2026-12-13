@@ -4122,6 +4122,21 @@ class WorkspaceFilesApiTests(unittest.TestCase):
         provider.refresh.assert_called_once_with("dapi-old")
         self.assertEqual(calls[-1], "Bearer dapi-new")
 
+    def test_a_401_whose_token_another_request_failed_to_replace_stands(self):
+        # Another request's refresh of the same token had failed and dropped it: this one's
+        # refresh returned no token and raised nothing, was taken for replaced, and the
+        # retry minted again, a second failed mint chain per request refused at once.
+        provider = mock.Mock()
+        provider.bearer.return_value = "dapi-old"
+        provider.refresh.return_value = ""
+        client = lakebase_state.WorkspaceFilesApi("https://ws", provider)
+        fake_urlopen, calls = self._unauthorized_then(["401", "ok"])
+        with mock.patch.object(lakebase_state.urllib.request, "urlopen", fake_urlopen):
+            with self.assertRaises(lakebase_state.WorkspaceHttpError) as ctx:
+                client.get("/Volumes/c/s/v/x")
+        self.assertEqual(ctx.exception.status_code, 401)
+        self.assertEqual(len(calls), 1)
+
     def test_a_second_401_stands(self):
         provider = mock.Mock()
         provider.bearer.return_value = "dapi-token"

@@ -719,6 +719,43 @@ class IndexScanContractTests(LakeflowContractCase):
             transactions,
         )
 
+    def test_a_scan_whose_staged_pages_are_gone_starts_again(self):
+        # The scan's records were kept while the pages they name were not (removed by hand,
+        # or a sweep that kept one and not the other): resumed, a keyless table never opens
+        # its first and last pages, so it published a manifest of pages that are not there,
+        # and every serve failed (221) until a full refresh.
+        connector = self.connector(_KeylessIndexBridge())
+        table = Table.parse(_table(primary_keys=()), "demo")
+        scope = connector._pipeline_scope()
+        schema_id = "a" * 32
+        index = (["id"], [False])
+        begin, page = connector._scan_progress_writer(table, scope, schema_id, index, 1, 90)
+        begin(100)
+        page(
+            100,
+            0,
+            {"index": 0, "rows": 2, "bound": [1], "before": 90, "after": 100, "cursor": None},
+        )
+        page(
+            100,
+            1,
+            {"index": 1, "rows": 2, "bound": None, "before": 100, "after": 100, "cursor": None},
+        )
+        runs = os.path.join(
+            connector._snapshot_stage_namespace(table, scope, schema_id), "runs", "100"
+        )
+        for staged in (0, 1, 2):
+            with self.subTest(pages_there=staged):
+                if staged:
+                    os.makedirs(os.path.join(runs, f"page-{staged - 1:08d}"))
+                    with open(os.path.join(runs, f"page-{staged - 1:08d}", "data.json.gz"), "wb"):
+                        pass
+                resume = connector._scan_resume_state(table, scope, schema_id, 90, index)
+                if staged < 2:
+                    self.assertIsNone(resume)
+                else:
+                    self.assertEqual(resume["staged"], 2)
+
     def test_a_scan_taken_by_index_is_still_dropped_from_under_a_cursor_scan_set_since(self):
         # snapshot.scan says how the next snapshot reads, not how this one did. Set to
         # cursor before the stream was past the scan's end, the offset lost the scan's name
