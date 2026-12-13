@@ -166,6 +166,24 @@ class TransactionsContractTests(LakeflowContractCase):
         committed = buffer.feed({"op": "COMMIT", "tx_id": 1, "lsn": 13})
         self.assertEqual(committed.records[0]["nul"], ["k"])
 
+    def test_an_update_pair_split_by_another_change_or_table_fails(self):
+        # Informix writes an UPDATE's two images together. A before-image of one table merged
+        # with the after-image of another made a wrong-row UPDATE of the second, and a
+        # change between the two left the before-image to pair with a later after-image.
+        begin = {"op": "BEGIN", "tx_id": 1, "lsn": 10}
+        before = {"op": "BEFORE_UPDATE", "tx_id": 1, "lsn": 11, "table": "a", "row": {"k": 1}}
+        for between, message in (
+            ({"op": "AFTER_UPDATE", "tx_id": 1, "lsn": 12, "table": "b", "row": {"k": 2}}, "of b"),
+            ({"op": "INSERT", "tx_id": 1, "lsn": 12, "table": "a", "row": {"k": 3}}, "Unpaired"),
+            ({"op": "DELETE", "tx_id": 1, "lsn": 12, "table": "b", "row": {"k": 4}}, "Unpaired"),
+        ):
+            with self.subTest(op=between["op"]):
+                buffer = informix_module.TransactionBuffer()
+                buffer.feed(begin)
+                buffer.feed(before)
+                with self.assertRaisesRegex(InformixError, message):
+                    buffer.feed(between)
+
     def test_a_dropped_mount_listing_unl_files_reaches_the_retry(self):
         # os.path.isfile reads every OSError as False: the mount dropping after the listing
         # made every extract a missing file, and the read failed for good with "no .unl
@@ -542,6 +560,30 @@ class TransactionsContractTests(LakeflowContractCase):
         )
         self.assertEqual([len(tx.records) for tx in committed], [0, 2, 2])
         self.assertEqual(len(writes), 1)
+
+    def test_a_transaction_rolled_back_to_its_savepoint_again_and_again_spills_at_the_bound(self):
+        # Each rollback to a savepoint at its start takes its changes off the transaction's
+        # count, while its records stay in the poll for a spill to replay. Never past
+        # cdc.spill.records, it filled the poll with a count of 0: nothing was spilled, and
+        # every poll failed at the bound before any transaction completed (54).
+        def change(lsn):
+            return {"op": "INSERT", "tx_id": 7, "lsn": lsn, "label": 1, "row": {"id": lsn}}
+
+        stream = [{"op": "BEGIN", "tx_id": 7, "lsn": 100}]
+        for round_lsn in range(110, 170, 10):
+            stream += [change(round_lsn + 1), change(round_lsn + 2)]
+            stream.append({"op": "DISCARD", "tx_id": 7, "lsn": 101})
+        stream += [change(200), {"op": "COMMIT", "tx_id": 7, "lsn": 210}]
+        writes = []
+        records = _spill_poll(
+            stream,
+            [self._ORDERS_CAPTURE],
+            self._orders_spill(4, writes),
+            **{"cdc.max.poll.records": "13"},
+        )
+        committed = _committed_transactions(records)
+        self.assertEqual([tx.tx_id for tx in committed], [7])
+        self.assertTrue(writes)
 
     def test_native_cdc_error_preserves_code_flags_and_payload(self):
         with self.assertRaisesRegex(InformixError, r"-12.*flags 5.*native detail"):

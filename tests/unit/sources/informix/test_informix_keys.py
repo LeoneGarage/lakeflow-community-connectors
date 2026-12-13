@@ -78,6 +78,9 @@ class KeysContractTests(LakeflowContractCase):
         self.assertEqual(value(datetime(2024, 5, 15, 10, 30)), "2024-05-15T10:30:00")
         self.assertEqual(value(date(1, 1, 1)), "0001-01-01")
         self.assertEqual(value(7), 7)
+        # And year 9999, next to datetime.max, which a zone behind UTC overflows.
+        self.assertEqual(value(datetime(9999, 12, 31, 23, 59, 59)), "9999-12-31T23:59:59+00:00")
+        self.assertEqual(value(date(9999, 12, 31)), "9999-12-31")
 
     def test_variable_decimal_type_integer_truncates_values(self):
         bridge = FakeBridge()

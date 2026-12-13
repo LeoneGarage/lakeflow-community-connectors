@@ -366,15 +366,20 @@ class PurePythonInformixBridge(
             def _spill_to_bound(over: Callable[[], bool]) -> None:
                 # A bound reached before any transaction completed would fail the poll (54)
                 # where a spill makes room: spilled, an open transaction's changes leave
-                # this poll's records and their bytes. Largest first, as the transaction
-                # bound spills. Once one has completed, the poll ends there as before.
-                while (
-                    not completed_transactions
-                    and spill is not None
-                    and over()
-                    and open_transactions.held(open_transactions.largest())
-                ):
-                    _spill_open(open_transactions.largest())
+                # this poll's records and their bytes. Largest first by the records it holds
+                # here, its changes rolled back to a savepoint too, which stay for the spill
+                # to replay: by its count of live changes, one rolled back to its start
+                # again and again held 0, filled the poll, and was never spilled. Once one
+                # has completed, the poll ends there as before.
+                while not completed_transactions and spill is not None and over():
+                    largest = max(
+                        (tx_id for tx_id in begins if not spill.holds(tx_id)),
+                        key=lambda tx_id: tx_records.get(tx_id, 0),
+                        default=None,
+                    )
+                    if largest is None or tx_records.get(largest, 0) <= 1:  # its BEGIN alone
+                        return
+                    _spill_open(largest)
 
             def _compact_finished() -> None:
                 # A poll restarted at an old open BEGIN reads again every transaction the

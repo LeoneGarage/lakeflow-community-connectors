@@ -387,12 +387,12 @@ class _StagingMixin:
         )
         try:
             descriptor = _open_state_file(self._snapshot_staging_location, path)
-            metadata = os.fstat(descriptor)
-            if metadata.st_size > _MAX_SNAPSHOT_STAGE_PAGE_BYTES:
-                os.close(descriptor)
-                # 220: Compressed staged snapshot page {} for '{}' is too large
-                raise InformixError(_m(220, page_index, exposed_name))
+            # A file object first, which closes it: an fstat that failed on a flapping mount
+            # before there was one left the descriptor open, one each read of the page.
             with os.fdopen(descriptor, "rb") as raw_handle:
+                if os.fstat(raw_handle.fileno()).st_size > _MAX_SNAPSHOT_STAGE_PAGE_BYTES:
+                    # 220: Compressed staged snapshot page {} for '{}' is too large
+                    raise InformixError(_m(220, page_index, exposed_name))
                 with gzip.GzipFile(fileobj=raw_handle, mode="rb") as handle:
                     payload = handle.read(_MAX_SNAPSHOT_STAGE_PAGE_BYTES + 1)
         except (OSError, EOFError) as error:

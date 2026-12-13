@@ -10,6 +10,7 @@ import importlib
 import json
 import pickle
 import tempfile
+import threading
 import types
 import uuid
 from unittest import mock
@@ -62,6 +63,24 @@ class RegistrationContractTests(LakeflowContractCase):
         fresh._registration_scope = None
         with self.assertRaisesRegex(InformixError, "no registration or checkpoint scope"):
             fresh.read_table("app.orders", {}, {})
+
+    def test_a_replay_takes_a_blank_connection_wait_as_unset(self):
+        # A simple reader's options come from the read as given, where a form leaves a field
+        # nobody filled in as "". The replay read the wait itself, float(""), and failed
+        # where every other read takes the value as unset (_options_set).
+        end = {"phase": "stream", "commit_lsn": "110", "begin_lsn": "110", "tx_id": None}
+        start = {"phase": "stream", "commit_lsn": "100", "begin_lsn": "100", "tx_id": None}
+        for options, connector_options in (
+            ({"connection.wait.timeout.seconds": ""}, {}),
+            ({"connection.wait.timeout.seconds": ""}, {"connection.wait.timeout.seconds": ""}),
+            ({}, {"connection.wait.timeout.seconds": ""}),
+        ):
+            with self.subTest(options=options, connector_options=connector_options):
+                records = informix_module._replay_between_offsets(
+                    start, end, lambda _start: ([], dict(end)), dict(options), connector_options
+                )
+
+                self.assertEqual(list(records), [])
 
     def test_invalid_consistent_snapshot_results_are_not_published(self):
         cases = (
@@ -619,6 +638,69 @@ class RegistrationContractTests(LakeflowContractCase):
 
         # Raised to the 60s CDC default for the control-plane calls, then restored.
         self.assertEqual(transport.timeouts, [60.0, 30.0])
+
+    def test_initial_lsn_validation_on_a_lost_lease_tears_nothing_down(self):
+        # A lease lost while the validation ran: its teardown still ended the capture and
+        # closed the CDC session, two calls on a session whose slot another reader held.
+        bridge = object.__new__(PurePythonInformixBridge)
+        bridge.options = {}
+        bridge._connection_lease_lost = threading.Event()
+        calls = []
+
+        def execute(sql, parameters=()):
+            calls.append(sql.split("(")[0].split()[-1])
+            if "sysenv" in sql:
+                return [{"env_value": "demo_server"}]
+            if "cdc_opensess" in sql:
+                return [{"session_id": 7}]
+            if "cdc_activatesess" in sql:
+                bridge._connection_lease_lost.set()
+            return [{"status": 0}]
+
+        bridge.transport = mock.Mock(spec=["execute"], execute=execute)
+        bridge._validate_initial_lsn_once({"identity": "demo:app.orders", "columns": ["id"]}, 80)
+
+        routines = [call.rsplit(".", 1)[-1] for call in calls]
+        self.assertIn("cdc_activatesess", routines)
+        self.assertNotIn("cdc_endcapture", routines)
+        self.assertNotIn("cdc_closesess", routines)
+
+    def test_a_socket_timeout_that_fails_to_set_is_put_back(self):
+        # Set before the try that puts it back: a call that failed (its socket closed under
+        # it) left the CDC timeout on the client for every later connection, and a snapshot
+        # transaction's BEGIN WORK open.
+        class FailingTransport:
+            def __init__(self):
+                self.socket_timeout = 30.0
+                self.commands = []
+
+            def set_socket_timeout(self, timeout):
+                previous, self.socket_timeout = self.socket_timeout, timeout
+                if previous == 30.0:
+                    raise OSError(9, "Bad file descriptor")
+
+            def execute(self, sql, parameters=()):
+                return [{"is_ansi": 0}]
+
+            def execute_command(self, sql):
+                self.commands.append(sql)
+
+        transport = FailingTransport()
+        bridge = object.__new__(PurePythonInformixBridge)
+        bridge.transport = transport
+        bridge.options = {}
+        capture = {"identity": "demo:app.orders", "columns": ["id"]}
+        with self.assertRaises(OSError):
+            bridge._validate_initial_lsn_once(capture, 80)
+        self.assertEqual(transport.socket_timeout, 30.0)
+
+        transport = FailingTransport()
+        bridge.transport, bridge.config = transport, {"database": "testdb"}
+        with self.assertRaises(OSError):
+            with bridge._repeatable_read_transaction():
+                pass
+        self.assertEqual(transport.socket_timeout, 30.0)
+        self.assertEqual(transport.commands[-2:], ["BEGIN WORK", "ROLLBACK WORK"])
 
     def test_initial_lsn_validation_honors_cdc_read_timeout_option(self):
         class TimedTransport:

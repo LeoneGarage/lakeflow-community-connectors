@@ -107,6 +107,7 @@ from databricks.labs.community_connector.sources.informix.lakebase_state import 
     list_spill_runs,
     merge_spill_run,
     publish_state_record,
+    read_state_record,
     reset_spill_runs,
 )
 from databricks.labs.community_connector.sources.informix.sqli_codec import (
@@ -222,7 +223,7 @@ class _StreamMixin:
                     "runs",
                     run,
                 )
-                self._snapshot_cleanup_executor().submit(self._delete_spill_pages, path)
+                self._snapshot_cleanup_executor().submit(self._delete_spill_pages, path, key)
 
         return _CdcSpill(threshold, write, delete, layouts, scope, natives, commit)
 
@@ -427,7 +428,6 @@ class _StreamMixin:
             required = (
                 ["upsert"] if self._append_only_table(table, options) else ["upsert", "delete"]
             )
-            since = self._spill_mark_since()
             for run, (run_scope, _begin, commit_lsn, _first) in finished:
                 record = {
                     **self._spill_run_record(native, run_scope, run),
@@ -441,11 +441,10 @@ class _StreamMixin:
                     record["commit_lsn"] = str(commit_lsn)
                 key = self._spill_run_key(native, run_scope, run)
                 marked = self._state(
-                    merge_spill_run,
+                    self._merge_spill_mark,
                     namespace,
                     key,
                     record,
-                    since,
                     operation="spilled-run settlement",
                 )
                 del pending[run]
@@ -455,13 +454,21 @@ class _StreamMixin:
                         "runs",
                         run,
                     )
-                    self._snapshot_cleanup_executor().submit(self._delete_spill_pages, path)
+                    self._snapshot_cleanup_executor().submit(self._delete_spill_pages, path, key)
         except Exception:  # pylint: disable=broad-except
             if sampling:
                 raise
             # 430: Cannot update the spilled CDC runs of '{}' in Lakebase; trying again on the
             # next batch
             logging.getLogger(__name__).warning(_m(430, table.exposed_name), exc_info=True)
+
+    def _merge_spill_mark(self, connection, namespace: str, key: str, record: dict) -> dict:
+        # Docstring: merge_spill_run with the read's age taken as the statement goes out, on
+        # each attempt: taken once before the runs were marked, it went stale as they were (a
+        # slow mark, a reconnect's backoff) and told Lakebase the read began later than it
+        # did, so a reset since then no longer refused the mark.
+
+        return merge_spill_run(connection, namespace, key, record, self._spill_mark_since())
 
     def _spill_mark_since(self) -> float:
         # Docstring: How many seconds ago this read began, before it chose where to read from
@@ -477,19 +484,45 @@ class _StreamMixin:
         elapsed = time.monotonic() - started if started is not None else 0.0
         return _SPILL_RESET_MARGIN_SECONDS + elapsed
 
-    def _delete_spill_pages(self, path: str) -> None:
+    def _delete_spill_pages(self, path: str, key: str | None = None) -> None:
         # Docstring: Delete a consumed run's pages, then the run once nothing else is in it.
         #
         # A candidate page another writer is still renaming into place keeps the run, for
-        # the retention sweep.
+        # the retention sweep. With the run's record ``key``, each page goes only while the
+        # record still says every channel finished the run: queued on the cleanup pool
+        # behind other work, the delete ran after a reset had taken the run off a channel
+        # (_reset_spilled_runs) and a poll had found the pages there and written none, and
+        # the read of the run found none (221). A run that is not, or whose record can't be
+        # read, keeps its pages for the retention sweep. The record is read on a connection
+        # of the delete's own: the pool's thread is not the read's, and a psycopg connection
+        # can't be shared between threads.
 
         try:
-            names = os.listdir(path)
+            names = sorted(os.listdir(path))
         except OSError:
             return
-        for name in names:
-            if name.startswith("page-"):
+        connection, namespace = None, ""
+        try:
+            if key is not None:
+                state = getattr(self, "_lakebase_state", None)
+                if state is None:
+                    return
+                connection = state.connect()
+                namespace = self._lakebase_state_namespace()
+            for name in names:
+                if not name.startswith("page-"):
+                    continue
+                if connection is not None:
+                    record = read_state_record(connection, namespace, key)
+                    if record is None or not _spill_run_consumed(record):
+                        return
                 self._delete_snapshot_page(os.path.join(path, name))
+        except Exception:  # pylint: disable=broad-except
+            return
+        finally:
+            if connection is not None:
+                with contextlib.suppress(Exception):
+                    connection.close()
         with contextlib.suppress(OSError):
             os.rmdir(path)
 

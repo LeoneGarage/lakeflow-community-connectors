@@ -626,7 +626,9 @@ def _render_datetime(
         # Attaching UTC makes ``astimezone(UTC)`` a true no-op, so 0001-01-01T00:00:00Z
         # passes through into the DataFrame intact. Safe because Informix DATETIME
         # carries no timezone, so treating the wall clock as UTC preserves its value.
-        if values[0] <= 1:
+        # Year 9999 too: 9999-12-31, the usual end-of-time sentinel, overflowed above
+        # ``datetime.max`` in a zone behind UTC.
+        if values[0] <= 1 or values[0] >= 9999:
             decoded = decoded.replace(tzinfo=timezone.utc)
         return decoded
     if start == 6:

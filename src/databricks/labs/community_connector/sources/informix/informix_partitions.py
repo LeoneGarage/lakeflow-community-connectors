@@ -163,7 +163,7 @@ class _PartitionMixin:
             )
             if driver_window:
                 encoded = self._partition_embedded_rows.pop(
-                    self._partition_offset_key(start_offset), None
+                    self._partition_offset_key(start_offset, end_offset), None
                 )
                 if encoded is None:
                     # Re-planning an uncommitted batch (e.g. after a driver restart):
@@ -191,7 +191,9 @@ class _PartitionMixin:
                 all_splits=splits,
             )
         batch = self._snapshot_page_batch(table, effective_start, table_options)
-        cached = self._partition_page_batches.pop(self._partition_offset_key(start_offset), None)
+        cached = self._partition_page_batches.pop(
+            self._partition_offset_key(start_offset, end_offset), None
+        )
         checked_by = effective_start
         if batch is None and cached is None:
             batch = self._bootstrap_page_batch(
@@ -277,7 +279,9 @@ class _PartitionMixin:
         )
         if served is not None:
             return served
-        encoded = self._partition_embedded_rows.pop(self._partition_offset_key(start_offset), None)
+        encoded = self._partition_embedded_rows.pop(
+            self._partition_offset_key(start_offset, end_offset), None
+        )
         if encoded is None:
             # F2: a cache miss (Spark re-planning an uncommitted batch after a driver
             # restart) recomputes the read. The recompute must land on exactly the

@@ -119,16 +119,21 @@ def _session_ended() -> SqliTransportError:
     return SqliTransportError("Informix ended the SQLI session (SQ_EXIT)")
 
 
-_NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+# IPv6 prefixes whose addresses carry an IPv4 address in their last 32 bits: NAT64's, SIIT's
+# IPv4-translated one (RFC 2765) and the old IPv4-compatible one. Python takes them all for
+# global addresses whatever the IPv4 address they carry.
+_IPV4_EMBEDDING_PREFIXES = tuple(
+    ipaddress.ip_network(prefix) for prefix in ("64:ff9b::/96", "::ffff:0:0:0/96", "::/96")
+)
 
 
 def _public_destination(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     # Docstring: Whether a redirect may reach ``address`` without its own allow-list entry.
-    # Python takes multicast, IPv6 site-local and NAT64 addresses for global ones; a NAT64
-    # address is judged by the IPv4 address it carries (one of the instance metadata
-    # endpoint, say).
+    # Python takes multicast, IPv6 site-local, NAT64 and other IPv4-carrying addresses for
+    # global ones; one that carries an IPv4 address is judged by it (the instance metadata
+    # endpoint's, say).
 
-    if address.version == 6 and address in _NAT64_PREFIX:
+    if address.version == 6 and any(address in prefix for prefix in _IPV4_EMBEDDING_PREFIXES):
         address = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
     return (
         address.is_global
@@ -593,8 +598,12 @@ class InformixSqliClient:
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("socket timeout must be finite and positive")
         self.socket_timeout = timeout
-        if self._socket is not None:
-            self._socket.settimeout(timeout)
+        # Read once: an abrupt close on a lost lease's heartbeat clears it between a check and
+        # its use. A socket closed under the call takes no timeout, and needs none.
+        sock = self._socket
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.settimeout(timeout)
 
     def _read_protocol_offer(self) -> bytes:
         if self._input is None:

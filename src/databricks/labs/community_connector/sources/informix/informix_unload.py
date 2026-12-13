@@ -379,6 +379,9 @@ def _iter_gzip_unl_records(
     # takes them. A final unterminated record is yielded. An empty extract (gzip of no
     # rows) yields nothing. A file that ends inside a member fails (478): zlib checks a
     # member's CRC and length only at its trailer, and gives a cut one's rows without error.
+    # Each window decompresses at most ``chunk_bytes`` at a time: decompressed whole, a
+    # .unl window a hundredfold smaller than its text held all of it, and all its records,
+    # while a record-window batch paused between microbatches.
 
     decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
     offset = 0
@@ -397,21 +400,24 @@ def _iter_gzip_unl_records(
                 in_member = bool(compressed)
                 if not in_member:
                     break
-            tail += decompressor.decompress(compressed)
+            while True:
+                piece = decompressor.decompress(compressed, chunk_bytes)
+                records, tail = _unl_split_records(tail + piece, escape)
+                yield from records
+                compressed = decompressor.unconsumed_tail
+                # A full piece with no input left may still have output held in zlib.
+                if decompressor.eof or (not compressed and len(piece) < chunk_bytes):
+                    break
             if not decompressor.eof:
                 break
             # Member finished; its leftover bytes begin the next concatenated member.
             compressed = decompressor.unused_data
             decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
             in_member = False
-        records, tail = _unl_split_records(tail, escape)
-        yield from records
     if in_member:
         # 478: gzip snapshot file {} ends inside a compressed member, before its trailer: the
         # file is cut short (an incomplete copy or upload); replace it with the whole extract
         raise InformixError(_m(478, path))
-    records, tail = _unl_split_records(tail, escape)
-    yield from records
     if tail:
         yield tail
 

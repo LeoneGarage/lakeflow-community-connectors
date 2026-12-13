@@ -12,7 +12,7 @@ import struct
 from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal, localcontext
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from pyspark.sql.types import (
     BinaryType,
@@ -60,6 +60,11 @@ from databricks.labs.community_connector.sources.informix.informix_registration 
     Table,
 )
 
+# How deep a filter or transform may nest parentheses, NOTs and function calls. The parser,
+# and everything that walks its tree, descends once a level: 350 parentheses raised
+# RecursionError, not the error naming the option.
+_ROW_FILTER_MAX_DEPTH = 64
+
 
 class _RowFilterParser:
     # Docstring: Recursive-descent parser turning row_filter text into a hashable tree.
@@ -78,6 +83,7 @@ class _RowFilterParser:
         self.option, self.noun = option, noun
         self.tokens: list[tuple[str, str]] = []
         self.index = 0
+        self.depth = 0
         text = text.strip()
         if "\x00" in text:
             # Informix SQL can't be given one: a filter's snapshot failed on it after the
@@ -97,6 +103,17 @@ class _RowFilterParser:
 
     def peek(self) -> tuple[str | None, str | None]:
         return self.tokens[self.index] if self.index < len(self.tokens) else (None, None)
+
+    def nested(self, parse: Callable[[], Any]) -> Any:
+        # Docstring: ``parse()`` one level deeper, refused past _ROW_FILTER_MAX_DEPTH.
+
+        self.depth += 1
+        if self.depth > _ROW_FILTER_MAX_DEPTH:
+            self.fail(f"it nests deeper than {_ROW_FILTER_MAX_DEPTH} levels")
+        try:
+            return parse()
+        finally:
+            self.depth -= 1
 
     def take(self) -> tuple[str | None, str | None]:
         token = self.peek()
@@ -143,10 +160,10 @@ class _RowFilterParser:
 
     def parse_not(self) -> tuple:
         if self.accept_keyword("NOT"):
-            return ("not", self.parse_not())
+            return ("not", self.nested(self.parse_not))
         if self.peek() == ("punct", "("):
             self.index += 1
-            tree = self.parse_or()
+            tree = self.nested(self.parse_or)
             self.expect_punct(")")
             return tree
         return self.parse_predicate()
@@ -166,7 +183,7 @@ class _RowFilterParser:
             self.fail(f"{upper}() is not a supported function")
         if self.peek() == ("punct", "(") and upper in _EXPRESSION_FUNCTIONS:
             self.index += 1
-            arguments = [self.parse_operand()]
+            arguments = [self.nested(self.parse_operand)]
             while self.peek() == ("punct", ","):
                 self.index += 1
                 arguments.append(self.parse_literal())
@@ -324,7 +341,13 @@ def _snapshot_filter(options: dict[str, str]) -> str | None:
     if any(ord(character) < 32 for character in predicate):
         # 74: Option 'snapshot.filter' cannot contain control characters
         raise ValueError(_m(74))
-    canonical = _row_filter_text(_RowFilterParser(predicate, "snapshot.filter").parse())
+    # Before it is parsed as well as after it is written out: refused only then, one of any
+    # length was parsed first.
+    canonical = (
+        _row_filter_text(_RowFilterParser(predicate, "snapshot.filter").parse())
+        if len(predicate) <= 8192
+        else predicate
+    )
     if max(len(predicate), len(canonical)) > 8192:
         # 73: Option 'snapshot.filter' cannot exceed 8192 characters
         raise ValueError(_m(73))
@@ -1384,9 +1407,9 @@ def _hash_text(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, datetime):
-        # As the value lands (see _framework_value): a column's year-1 value reaches here
-        # as that text, zone and all, and one a transform made (the fallback of an NVL)
-        # must hash the same.
+        # As the value lands (see _framework_value): a column's year-1 or year-9999 value
+        # reaches here as that text, zone and all, and one a transform made (the fallback
+        # of an NVL) must hash the same.
         return _framework_value(value.replace(tzinfo=None))
     if isinstance(value, date):
         return value.isoformat()

@@ -11,7 +11,10 @@ import hmac
 import json
 import os
 import pathlib
+import random
+import re
 import tempfile
+import time
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from unittest import mock
@@ -966,6 +969,58 @@ class RowFilterTests(_TableOptionTestCase):
                 predicate = informix_module._row_filter_predicate(self.filtered_table(text))
                 self.assertIs(
                     informix_module._row_filter_matches(predicate, {"value": value}), expected
+                )
+
+    def test_a_filter_nested_too_deep_fails_as_an_invalid_filter(self):
+        # The parser descends once per parenthesis, NOT and function call: 350 parentheses
+        # raised RecursionError where any other invalid filter names the option.
+        for text in (
+            "(" * 350 + "value = 'a'" + ")" * 350,
+            "NOT " * 400 + "value = 'a'",
+            "UPPER(" * 400 + "value" + ")" * 400 + " = 'A'",
+        ):
+            with self.subTest(text=text[:20]):
+                with self.assertRaisesRegex(ValueError, "row_filter.*nests deeper than 64"):
+                    self.filtered_table(text)
+        table = self.filtered_table("(" * 60 + "value = 'a'" + ")" * 60)
+        self.assertEqual(table.row_filter, "value = 'a'")
+
+    def test_like_takes_time_linear_in_the_value_for_any_number_of_percent_signs(self):
+        # A LIKE pattern became one regex, each % a ``.*``, and a value it does not match
+        # backtracked in time growing as the value's length to the count of them:
+        # '%%%%%%%%%%b' took 891 s on 60 characters, '%a%a%a%a%b' 2.6 s on 200.
+        for text, value in (
+            ("value LIKE '%a%a%a%a%b'", "a" * 250),
+            ("value LIKE '%%%%%%%%%%b'", "a" * 60),
+            ("value LIKE '_%_%_%_%_%_%b_'", "a" * 400),
+        ):
+            with self.subTest(text=text):
+                predicate = informix_module._row_filter_predicate(self.filtered_table(text))
+                started = time.monotonic()
+                self.assertIs(
+                    informix_module._row_filter_matches(predicate, {"value": value}), False
+                )
+                self.assertLess(time.monotonic() - started, 0.5)
+
+    def test_like_with_several_percent_signs_matches_as_the_whole_pattern_does(self):
+        # Checked against the whole pattern as one regex, which is right, if slow, on these.
+        generator = random.Random(7)
+        for _ in range(3000):
+            pattern = "".join(generator.choice("ab%_") for _ in range(generator.randint(0, 7)))
+            pattern = pattern.rstrip(" ")
+            value = "".join(generator.choice("ab") for _ in range(generator.randint(0, 9)))
+            expected = re.fullmatch(
+                "".join({"%": ".*", "_": "."}.get(c, re.escape(c)) for c in pattern),
+                value,
+                re.DOTALL,
+            )
+            predicate = informix_module._row_filter_predicate(
+                self.filtered_table(f"value LIKE '{pattern}'")
+            )
+            with self.subTest(pattern=pattern, value=value):
+                self.assertIs(
+                    informix_module._row_filter_matches(predicate, {"value": value}),
+                    expected is not None,
                 )
 
     def test_invalid_like_filters_fail(self):

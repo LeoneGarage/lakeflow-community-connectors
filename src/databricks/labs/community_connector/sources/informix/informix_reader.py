@@ -948,8 +948,13 @@ class _ReaderMixin:
         return value == "true"
 
     @staticmethod
-    def _partition_offset_key(start_offset: dict | None) -> str:
-        return json.dumps(start_offset or {}, sort_keys=True)
+    def _partition_offset_key(start_offset: dict | None, end_offset: dict | None) -> str:
+        # Docstring: The key of the rows latest_offset read for get_partitions: their range.
+        # By its start alone, a range planned again from the same start to a later end left
+        # the later read's rows for the first range, and the rows past its end came twice.
+        # Through JSON first, as Spark hands get_partitions the offsets latest_offset gave.
+        span = json.loads(json.dumps([start_offset or {}, end_offset or {}]))
+        return json.dumps(span, sort_keys=True)
 
     @staticmethod
     def _encode_embedded_rows(rows: Iterable[dict[str, Any]]) -> list[Any]:
@@ -1295,7 +1300,7 @@ class _ReaderMixin:
             end, rows = self._unl_snapshot_offset(table, table_options, effective_start)
             if rows is not None:
                 self._partition_embedded_rows.clear()
-                self._partition_embedded_rows[self._partition_offset_key(start_offset)] = (
+                self._partition_embedded_rows[self._partition_offset_key(start_offset, end)] = (
                     self._encode_embedded_output(rows, table_options, lambda: table.columns)
                 )
             return end
@@ -1358,13 +1363,14 @@ class _ReaderMixin:
         self._partition_page_batches.clear()
         if isinstance(rows, _DeferredStagedPage):
             # get_partitions serves page 0 from the stage, so the driver never reads it.
-            self._partition_page_batches[self._partition_offset_key(start_offset)] = rows.page_batch
+            key = self._partition_offset_key(start_offset, next_offset)
+            self._partition_page_batches[key] = rows.page_batch
             return next_offset
 
         def columns():
             return self._table(table_name, table_options).columns
 
-        self._partition_embedded_rows[self._partition_offset_key(start_offset)] = (
+        self._partition_embedded_rows[self._partition_offset_key(start_offset, next_offset)] = (
             # A spilled transaction stays on its pages, which get_partitions hands to executors.
             rows
             if isinstance(rows, _SpilledRows)

@@ -28,6 +28,7 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _REPLAY_CONNECTION_WAIT_BUDGET_OPTION,
     _REPLAY_END_SEED_OPTION,
     _REPLAY_INITIAL_END_OPTION,
+    _REPLAY_MAX_PK_OPTION,
     _REPLAY_REESTABLISHED,
     _REPLAY_RESNAPSHOT_OPTION,
     _REPLAY_STOP_LSN_OPTION,
@@ -689,6 +690,7 @@ def _replay_between_offsets(start, end, read, options, connector_options, staged
         stop_pk = json.dumps((end_copy or {}).get("last_pk"))
     previous = options.get(_REPLAY_STOP_LSN_OPTION)
     previous_pk = options.get(_REPLAY_STOP_PK_OPTION)
+    previous_max_pk = options.get(_REPLAY_MAX_PK_OPTION)
     previous_wait_budget = options.get(_REPLAY_CONNECTION_WAIT_BUDGET_OPTION)
     previous_end = options.get(_REPLAY_INITIAL_END_OPTION)
     previous_seed = options.get(_REPLAY_END_SEED_OPTION)
@@ -700,6 +702,8 @@ def _replay_between_offsets(start, end, read, options, connector_options, staged
         options[_REPLAY_INITIAL_END_OPTION] = json.dumps(end, sort_keys=True)
     if replaying_chunk:
         options[_REPLAY_STOP_PK_OPTION] = stop_pk
+    if isinstance(end_copy, dict) and end_copy.get("max_pk") is not None:
+        options[_REPLAY_MAX_PK_OPTION] = json.dumps(end_copy["max_pk"])
     try:
         replay_start = start
         reestablished = False
@@ -720,15 +724,20 @@ def _replay_between_offsets(start, end, read, options, connector_options, staged
             # resnapshot of an expired checkpoint, which starts from that checkpoint.
             replay_start = staged_start(end) or replay_start
         record_parts = []
-        configured_wait = float(
-            options.get(
-                "connection.wait.timeout.seconds",
-                connector_options.get(
-                    "connection.wait.timeout.seconds",
-                    str(_DEFAULT_CONNECTION_WAIT_TIMEOUT_SECONDS),
-                ),
-            )
+        # A value left "" is unset, as every read takes it (_options_set): a simple reader's
+        # options are the read's as given, where a form leaves a field nobody filled in "".
+        configured_wait = next(
+            (
+                value
+                for value in (
+                    options.get("connection.wait.timeout.seconds"),
+                    connector_options.get("connection.wait.timeout.seconds"),
+                )
+                if value not in (None, "")
+            ),
+            _DEFAULT_CONNECTION_WAIT_TIMEOUT_SECONDS,
         )
+        configured_wait = float(configured_wait)
         replay_wait_deadline = time.monotonic() + configured_wait
         step_wait = 0.1
         # Spark cannot checkpoint an advisory yield while replaying: it has already
@@ -851,11 +860,11 @@ def _replay_between_offsets(start, end, read, options, connector_options, staged
         # An end that names a transaction is reached only by consuming that transaction.
         # The read lands on its bound without one only for an end the original read
         # reached by going idle, so landing there for this end means the replay never
-        # saw the transaction.
+        # saw the transaction. An incremental copy's step too, whose stream read names it
+        # as any does: skipped for those, Spark committed the end without its rows.
         expected_tx = (end or {}).get("tx_id")
         if (
             not initial_terms
-            and not replaying_chunk
             and expected_tx is not None
             and str(reached.get("tx_id")) != str(expected_tx)
         ):
@@ -891,6 +900,10 @@ def _replay_between_offsets(start, end, read, options, connector_options, staged
             options.pop(_REPLAY_STOP_PK_OPTION, None)
         else:
             options[_REPLAY_STOP_PK_OPTION] = previous_pk
+        if previous_max_pk is None:
+            options.pop(_REPLAY_MAX_PK_OPTION, None)
+        else:
+            options[_REPLAY_MAX_PK_OPTION] = previous_max_pk
         if previous_wait_budget is None:
             options.pop(_REPLAY_CONNECTION_WAIT_BUDGET_OPTION, None)
         else:

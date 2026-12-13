@@ -998,7 +998,7 @@ def _connector_sql(sql: str, parameters: tuple, encoding: str = "utf-8") -> str:
             if len(literal) > 32767:
                 raise ValueError("Informix DECIMAL parameter exceeds SQL literal bound")
         elif isinstance(value, datetime):
-            # A decoded year-1 value carries UTC (see cdc_protocol's datetime rendering):
+            # A decoded year-1 or year-9999 value carries UTC (see cdc_protocol):
             # an Informix DATETIME has no zone, so UTC is its wall clock. Any other
             # zone is not one the connector made.
             if value.tzinfo is not None:

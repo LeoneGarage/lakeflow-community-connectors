@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import errno
+import fcntl
 import hashlib
 import os
 import pickle
@@ -582,6 +583,42 @@ class HostShardRetireRaceTests(unittest.TestCase):
                 self.KEY in informix_module._SHARED_CDC_SHARDS, self.KEY in endpoints.leading
             )
 
+    def test_a_lead_whose_thread_cannot_start_gives_the_lead_back(self):
+        # Out of threads, the accept thread's start raised after the lead was recorded: this
+        # process kept the lock and a listener nobody accepted on, took itself for the
+        # leader at every later poll, and each follower waited out its timeout each poll.
+        directory = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory, True)
+        endpoints = informix_module._HostShardEndpoints(directory)
+
+        def cleanup():
+            informix_module._SHARED_CDC_SHARDS.pop(self.KEY, None)
+            informix_module._SHARED_CDC_THREADS.pop(self.KEY, None)
+            informix_module._host_shard_stop_leading(endpoints, self.KEY)
+
+        self.addCleanup(cleanup)
+        start = threading.Thread.start
+
+        def refuse_accept(thread):
+            if thread.name.startswith("informix-host-shard-"):
+                raise RuntimeError("can't start new thread")
+            return start(thread)
+
+        with (
+            mock.patch.object(informix_module, "_HOST_SHARD_ENDPOINTS", endpoints),
+            mock.patch.object(informix_module, "_run_shared_cdc_shard", lambda *_: None),
+            mock.patch.object(threading.Thread, "start", refuse_accept),
+            self.assertRaisesRegex(RuntimeError, "can't start new thread"),
+        ):
+            informix_module._host_shard_try_lead(endpoints, self.KEY, lambda: None, self.CONFIG)
+
+        self.assertNotIn(self.KEY, endpoints.leading)
+        lock_path, socket_path, _ = endpoints.paths(self.KEY)
+        self.assertFalse(os.path.lexists(socket_path))
+        descriptor = os.open(lock_path, os.O_RDWR)
+        self.addCleanup(os.close, descriptor)
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_a_given_up_shard_retiring_later_leaves_a_newer_lead_alone(self):
         # A shard given up leaves the registry and its thread idles out. Retiring then, it
         # gave up the key's lead whatever shard held it: the one this process had led the
@@ -696,7 +733,8 @@ class HostShardLeakTests(unittest.TestCase):
                 super().__setitem__(key, value)
 
         endpoints.mirrors = Watched()
-        view = informix_module._SharedCdcSnapshot(_table(), "f", 0, 10, [], True, None)
+        table = Table.parse(_table(), "demo")
+        view = informix_module._SharedCdcSnapshot(table, "f", 0, 10, [], True, None)
         with (
             mock.patch.object(informix_module, "_host_shard_try_lead", return_value=False),
             mock.patch.object(
@@ -707,7 +745,16 @@ class HostShardLeakTests(unittest.TestCase):
         ):
             for _ in range(2):
                 informix_module._host_shard_poll(
-                    self.KEY, lambda: None, self.CONFIG, "t", _table(), {}, 0, 0, endpoints, "o"
+                    self.KEY,
+                    lambda: None,
+                    self.CONFIG,
+                    table.native_identity,
+                    table,
+                    {},
+                    0,
+                    0,
+                    endpoints,
+                    "o",
                 )
         self.assertEqual(held, [True, True, True, True])
 
@@ -748,6 +795,85 @@ class HostShardLeakTests(unittest.TestCase):
         self.assertEqual(set(endpoints.clients), {one})
         clients[two].close.assert_called_once_with()
         clients[one].close.assert_not_called()
+
+    def test_a_request_lock_evicted_while_waited_on_still_orders_its_requests(self):
+        # Another scope's cleanup took a key's lock out while a request waited on it: the
+        # waiter went on under the lock taken out, and the next request made a lock of its
+        # own, the two sending and receiving on one socket at once, each able to read the
+        # other's reply.
+        endpoints = informix_module._HostShardEndpoints()
+        key = ("namespace", "evicted", "upsert", 0)
+        active, peak = [0], [0]
+        entered, release = threading.Event(), threading.Event()
+
+        class Connection:
+            def send(self, request):
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+                entered.set()
+                release.wait(2)
+
+            def poll(self, seconds):
+                return True
+
+            def recv(self):
+                active[0] -= 1
+                return ("ok", None)
+
+            def close(self):
+                pass
+
+        endpoints.clients[key] = Connection()
+        first = endpoints.client_locks.setdefault(key, threading.Lock())
+        first.acquire()  # a request in flight
+        waiting = threading.Thread(
+            target=informix_module._host_shard_request, args=(endpoints, key, {}), daemon=True
+        )
+        waiting.start()
+        time.sleep(0.1)  # waiting on the lock
+        endpoints.client_locks.pop(key)  # taken out by another scope's cleanup
+        first.release()
+        self.assertTrue(entered.wait(2))
+        later = threading.Thread(
+            target=informix_module._host_shard_request, args=(endpoints, key, {}), daemon=True
+        )
+        later.start()
+        time.sleep(0.2)
+        release.set()
+        waiting.join(2)
+        later.join(2)
+        self.assertEqual(peak[0], 1)
+
+    def test_a_reply_for_another_table_is_not_mirrored(self):
+        # A reply read by the wrong request was kept as the asking table's mirror, whose last
+        # commit the next poll told the leader it held: that table's own commits below it
+        # never came.
+        endpoints = informix_module._HostShardEndpoints()
+        other = Table.parse(_table(name="other"), "demo")
+        view = informix_module._SharedCdcSnapshot(other, "f", 0, 10, [], True, None)
+        with (
+            mock.patch.object(informix_module, "_host_shard_try_lead", return_value=False),
+            mock.patch.object(
+                informix_module, "_host_shard_request", return_value=("ok", "payload")
+            ),
+            mock.patch.object(informix_module, "_unwire_view", return_value=view),
+            mock.patch.object(informix_module, "_wire_table", return_value={}),
+        ):
+            table = Table.parse(_table(), "demo")
+            polled = informix_module._host_shard_poll(
+                ("namespace", "mirror", "upsert", 0),
+                lambda: None,
+                {"subscriber_ttl": 300.0},
+                table.native_identity,
+                table,
+                {},
+                0,
+                0,
+                endpoints,
+                "o",
+            )
+        self.assertIsNone(polled)
+        self.assertEqual(dict(endpoints.mirrors), {})
 
     def test_a_scope_with_a_request_in_flight_keeps_its_connection(self):
         # A scope counts as idle from when its last poll began, and a follower's request

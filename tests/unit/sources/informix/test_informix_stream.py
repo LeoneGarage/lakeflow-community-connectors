@@ -225,6 +225,38 @@ class StreamContractTests(LakeflowContractCase):
         _, written, _ = self._spilled_run(connector, table, changes, commit=110)
         self.assertTrue(os.path.isdir(written))
 
+    def test_a_queued_page_delete_keeps_a_run_reset_before_it_ran(self):
+        # Finished by both channels, a run's pages are deleted on the cleanup pool, behind
+        # whatever else is queued there. A reset before that delete ran, and a poll of the
+        # transaction again, found its pages still there and wrote none; the delete then
+        # took them, and the read of the run found none (221). The delete checks the run
+        # is still finished as it goes.
+        connector = self.connector(FakeBridge(), registration_scope="spill-queued")
+        table = connector._table("app.orders", {})
+        changes = [
+            {"op": "INSERT", "tx_id": 7, "lsn": 102 + i, "table": table.identity, "row": {"id": i}}
+            for i in range(3)
+        ]
+        part, run, key = self._spilled_run(connector, table, changes, commit=110)
+        tx = informix_module.CommittedTransaction(7, 101, 110, 101, ())
+        checkpoint = {"commit_lsn": "110", "begin_lsn": "110"}
+        queued = []
+        pool = types.SimpleNamespace(submit=lambda fn, *args: queued.append((fn, args)))
+        with mock.patch.object(connector, "_snapshot_cleanup_executor", return_value=pool):
+            for deletes in (False, True):
+                connector._note_spilled_runs([part], tx, deletes)
+                connector._settle_spilled_runs(table, checkpoint, {}, deletes)
+            self.assertEqual(len(queued), 1)
+            connector._reset_spilled_runs(table, ["upsert", "delete"], 100)
+            _, written, _ = self._spilled_run(connector, table, changes, commit=110)
+            self.assertEqual(written, run)
+            pages = sorted(os.listdir(run))
+
+            for fn, args in queued:
+                fn(*args)
+
+        self.assertEqual(sorted(os.listdir(run)), pages)
+
     def test_a_read_begun_before_a_reset_does_not_mark_the_run_done_again(self):
         # A new snapshot below the delete reader's checkpoint takes its finished marks off
         # the runs above it. A delete read already under way from the old checkpoint settled
@@ -251,6 +283,62 @@ class StreamContractTests(LakeflowContractCase):
             connector._settle_spilled_runs(table, checkpoint, {}, True)
         context.read_started = None
         self.assertEqual(self._spill_record(connector, key)["done"], {"delete": True})
+
+    def test_a_marks_read_age_is_taken_as_each_statement_goes_out(self):
+        # Taken once before the runs were marked, the age went stale as they were: one mark
+        # after a slow one, or after a reconnect's backoff, told Lakebase the read began
+        # later than it did, and a reset since then no longer refused it.
+        connector = self.connector(
+            FakeBridge(), registration_scope="spill-age", **{"cdc.spill.records": "2"}
+        )
+        table = connector._table("app.orders", {})
+        scope = informix_module._spill_scope(connector._registration_scope)
+        for run in ("a-1-2-000000000001", "a-1-2-000000000002"):
+            informix_module.merge_spill_run(
+                connector._lakebase_connection(),
+                connector._lakebase_state_namespace(),
+                connector._spill_run_key(table.native_identity, scope, run),
+                {"run": run, "begin_lsn": "50", "commit_lsn": "60"},
+            )
+        ages = []
+        real = informix_module.merge_spill_run
+
+        def slow(connection, namespace, key, record, since=None):
+            ages.append(since)
+            time.sleep(0.3)
+            return real(connection, namespace, key, record, since)
+
+        connector._call_state().read_started = time.monotonic()
+        with (
+            mock.patch.object(informix_module, "merge_spill_run", side_effect=slow),
+            mock.patch.object(informix_module, "_CDC_SPILL_LIST_SECONDS", 0),
+        ):
+            checkpoint = {"commit_lsn": "100", "begin_lsn": "100"}
+            connector._settle_spilled_runs(table, checkpoint, {}, True)
+        connector._call_state().read_started = None
+        self.assertEqual(len(ages), 2)
+        self.assertGreaterEqual(ages[1] - ages[0], 0.25)
+
+    def test_a_reset_takes_a_run_whose_commit_was_never_recorded(self):
+        # Its commit is written by the poll that saw it, best effort: a run with none, begun
+        # at or below the new start, was neither taken off nor stamped, and a read begun
+        # before the reset marked it done again from its old checkpoint.
+        connector = self.connector(
+            FakeBridge(), registration_scope="spill-uncommitted", **{"cdc.spill.records": "2"}
+        )
+        table = connector._table("app.orders", {})
+        scope = informix_module._spill_scope(connector._registration_scope)
+        key = connector._spill_run_key(table.native_identity, scope, "a-1-2-000000000003")
+        informix_module.merge_spill_run(
+            connector._lakebase_connection(),
+            connector._lakebase_state_namespace(),
+            key,
+            {"run": "a-1-2-000000000003", "begin_lsn": "90", "done": {"delete": True}},
+        )
+        connector._reset_spilled_runs(table, ["delete"], 100)
+        record = self._spill_record(connector, key)
+        self.assertEqual(record["done"], {})
+        self.assertIn("delete", record["reset_at"])
 
     def test_a_reads_start_is_noted_before_it_chooses_where_to_read_from(self):
         # The delete reader's floor check and the upsert reader's resnapshot come after it,

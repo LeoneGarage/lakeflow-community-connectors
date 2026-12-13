@@ -94,6 +94,12 @@ def _default_user(options: dict[str, str]) -> str:
     explicit = options.get("lakebase.admin_user", "").strip()
     if explicit:
         return explicit
+    if (options.get("lakebase.workspace.token") or "").strip():
+        # The admin's credential is minted through this token, so the role is its identity's:
+        # taken from DATABRICKS_CLIENT_ID, another principal's, the login failed.
+        identity = _current_user_from_captured_credential(options)
+        if identity:
+            return identity
     client_id = os.environ.get("DATABRICKS_CLIENT_ID", "").strip()
     if client_id:
         return client_id
@@ -683,49 +689,47 @@ def unused_projects(state: "LakebaseState", retention_days: int, *, delete: bool
 # not block a younger one from a low slot it could never use, so there is no cross-band
 # head-of-line blocking.
 #
-# Waiters are ranked by requester *class* in rotation, then by age. A per-namespace cursor
-# (slot_rr_cursor) records the class served last; ``rot`` ranks each live waiter's class by
-# cyclic distance *after* that cursor -- MOD(class - last - 1, N) -- so the class next in
-# rotation has rot 0 and is served first, then the next, wrapping around. One class per
-# grant, in rotation, so a class gets a turn every N grants no matter how many tickets
-# another class holds. That is what serving by arrival cannot do: because a served waiter
-# dequeues, the next same-class ticket would inherit the head and the high-volume class
-# would keep winning; the cursor rotates past a class once it is served, so a burst of
-# consumer tickets cannot crowd out the few CDC-daemon tickets. Within the chosen class the
-# oldest ticket wins (ticket_id tiebreak); empty classes are skipped for free since only
-# live waiters appear in ``live``. The ``live`` CTE drops tickets that stopped heartbeating
-# so a dead ticket cannot block a slot even between reaper sweeps, and a caller whose own
-# ticket is stale (``me`` empty) wins nothing until it heartbeats again. The ordering is
-# advisory: FOR UPDATE SKIP LOCKED + the epoch CAS serialise the actual grant, so a stale
-# cursor or a read race costs at most one extra sweep, never an over-issued slot. The
-# winner advances the cursor to its own class (see _ADVANCE_RR_CURSOR) in the same
-# transaction as the claim.
+# Waiters are ranked by requester *class* in rotation, then by age. A cursor per slot
+# (slot_rotation) records the class that slot was granted to last; ``rot`` ranks each live
+# waiter's class by cyclic distance *after* that cursor -- MOD(class - last - 1, N) -- so the
+# class next in rotation has rot 0 and is served first, then the next, wrapping around. One
+# class per grant, in rotation, so a class gets a turn every N grants of a slot no matter how
+# many tickets another class holds. That is what serving by arrival cannot do: because a
+# served waiter dequeues, the next same-class ticket would inherit the head and the
+# high-volume class would keep winning; the cursor rotates past a class once it is served,
+# so a burst of consumer tickets cannot crowd out the few CDC-daemon tickets. Per slot
+# because the bands differ: one cursor for the namespace was moved back to class 0 by every
+# consumer claim on a low slot no daemon can use, so on the high slots the snapshot drain
+# came first again each time and a CDC daemon lost its turn for as long as drains queued.
+# Within the chosen class the oldest ticket wins (ticket_id tiebreak); empty classes are
+# skipped for free since only live waiters appear in ``live``. The ``live`` CTE drops
+# tickets that stopped heartbeating so a dead ticket cannot block a slot even between
+# reaper sweeps, and a caller whose own ticket is stale (``me`` empty) wins nothing until
+# it heartbeats again. The ordering is advisory: FOR UPDATE SKIP LOCKED + the epoch CAS
+# serialise the actual grant, so a stale cursor or a read race costs at most one extra
+# sweep, never an over-issued slot. The winner advances its slot's cursor to its own class
+# (see _ADVANCE_RR_CURSOR) in the same transaction as the claim, under the slot row's lock.
+# slot_rr_cursor, the namespace's one cursor, is no longer read or written.
 #
 # ``num_classes`` is the rotation modulus (the count of distinct classes); ``1`` makes rot
 # uniformly 0, so waiters are served strictly by ticket age.
 _ACQUIRE_SLOT = _sql(
     """
-WITH cur AS (
-    SELECT COALESCE(
-        (SELECT last_class FROM slot_rr_cursor WHERE namespace = %(namespace)s), -1
-    ) AS last_class
-),
-live AS (
-    SELECT ticket_id, floor, ceiling,
-           MOD(waiter_class - (SELECT last_class FROM cur) - 1 + %(num_classes)s,
-               %(num_classes)s) AS rot
+WITH live AS (
+    SELECT ticket_id, floor, ceiling, waiter_class
     FROM slot_waiters
     WHERE namespace = %(namespace)s
       AND heartbeat_at >= now() - make_interval(secs => %(waiter_ttl)s)
 ),
 me AS (
-    SELECT rot, ticket_id FROM live WHERE ticket_id = %(ticket_id)s
+    SELECT waiter_class, ticket_id FROM live WHERE ticket_id = %(ticket_id)s
 )
 UPDATE conn_slots SET owner = %(owner)s, epoch = epoch + 1,
                       scope = %(scope)s, renewed_at = now()
 WHERE (namespace, slot_id) = (
     SELECT s.namespace, s.slot_id FROM conn_slots s
     CROSS JOIN me
+    LEFT JOIN slot_rotation r ON r.namespace = s.namespace AND r.slot_id = s.slot_id
     WHERE s.namespace = %(namespace)s
       AND s.slot_id >= %(floor)s
       AND s.slot_id < %(ceiling)s
@@ -733,10 +737,13 @@ WHERE (namespace, slot_id) = (
       AND NOT EXISTS (
           SELECT 1 FROM live w
           WHERE w.floor <= s.slot_id AND s.slot_id < w.ceiling
-            AND (w.rot, w.ticket_id) < (me.rot, me.ticket_id)
+            AND (MOD(w.waiter_class - COALESCE(r.last_class, -1) - 1 + %(num_classes)s,
+                     %(num_classes)s), w.ticket_id)
+              < (MOD(me.waiter_class - COALESCE(r.last_class, -1) - 1 + %(num_classes)s,
+                     %(num_classes)s), me.ticket_id)
       )
     ORDER BY s.slot_id
-    FOR UPDATE SKIP LOCKED
+    FOR UPDATE OF s SKIP LOCKED
     LIMIT 1
 )
 RETURNING slot_id, epoch
@@ -772,19 +779,22 @@ RETURNING slot_id
 """
 )
 
-# The winner stamps the cursor with its own class so the next grant rotates to the class
-# after it. Upsert because the row may not exist yet on the first grant in a namespace.
+# The winner stamps its slot's cursor with its own class so the slot's next grant rotates to
+# the class after it. Upsert because the row may not exist yet on the slot's first grant.
 _ADVANCE_RR_CURSOR = _sql(
     """
-INSERT INTO slot_rr_cursor (namespace, last_class) VALUES (%(namespace)s, %(waiter_class)s)
-ON CONFLICT (namespace) DO UPDATE SET last_class = EXCLUDED.last_class
+INSERT INTO slot_rotation (namespace, slot_id, last_class)
+VALUES (%(namespace)s, %(slot_id)s, %(waiter_class)s)
+ON CONFLICT (namespace, slot_id) DO UPDATE SET last_class = EXCLUDED.last_class
 """
 )
 
 # A waiter enqueues one ticket for the whole time it blocks, heartbeats it each sweep,
 # and deletes it the instant it wins a slot (or gives up). The heartbeat doubles as the
 # reaper -- it drops any ticket whose owner stopped heartbeating -- so a crashed or
-# timed-out waiter cannot wedge the queue and the table needs no separate GC.
+# timed-out waiter cannot wedge the queue and the table needs no separate GC. The reap
+# skips a row another transaction holds: that is a waiter renewing it, and two reaps
+# taking each other's rows in turn would deadlock.
 _ENQUEUE_WAITER = _sql(
     """
 INSERT INTO slot_waiters (namespace, owner, floor, ceiling, waiter_class)
@@ -802,8 +812,12 @@ RETURNING ticket_id
 _REAP_WAITERS = _sql(
     """
 DELETE FROM slot_waiters
-WHERE namespace = %(namespace)s
-  AND heartbeat_at < now() - make_interval(secs => %(waiter_ttl)s)
+WHERE (namespace, ticket_id) IN (
+    SELECT namespace, ticket_id FROM slot_waiters
+    WHERE namespace = %(namespace)s
+      AND heartbeat_at < now() - make_interval(secs => %(waiter_ttl)s)
+    FOR UPDATE SKIP LOCKED
+)
 """
 )
 _DEQUEUE_WAITER = _sql(
@@ -857,8 +871,8 @@ def acquire_slot(
     # ``enqueue_waiter``, heartbeated with the same ``waiter_ttl``. The claim yields any
     # slot a waiter ranked ahead of it is also eligible for, so this caller waits its turn.
     # ``waiter_class`` is this caller's class (matching the ticket) and ``num_classes`` the
-    # rotation modulus; on a win the cursor is advanced to ``waiter_class`` in the same
-    # transaction as the claim.
+    # rotation modulus; on a win the slot's cursor is advanced to ``waiter_class`` in the
+    # same transaction as the claim.
 
     parameters = {
         "owner": owner,
@@ -875,12 +889,13 @@ def acquire_slot(
         cursor.execute(_ACQUIRE_SLOT, parameters)
         row = cursor.fetchone()
         if row is not None:
-            # Advance the rotation cursor to this class inside the same transaction as the
-            # claim, so the next grant rotates past it. Best-effort ordering only -- a lost
-            # advance under a race just repeats a class, never over-issues a slot.
+            # Advance the slot's rotation cursor to this class inside the same transaction as
+            # the claim, so the slot's next grant rotates past it. Best-effort ordering only --
+            # a lost advance just repeats a class, never over-issues a slot.
+            slot_id, served = int(row[0]), int(waiter_class)
             cursor.execute(
                 _ADVANCE_RR_CURSOR,
-                {"namespace": namespace, "waiter_class": int(waiter_class)},
+                {"namespace": namespace, "slot_id": slot_id, "waiter_class": served},
             )
     connection.commit()
     if row is None:
@@ -929,6 +944,11 @@ def heartbeat_waiter(connection: Any, namespace: str, ticket_id: int, *, waiter_
     # the ticket no longer exists (it was reaped after a stall longer than
     # ``waiter_ttl``): acquisition only ever grants to a live ticket, so the caller must
     # enqueue a fresh one.
+    #
+    # The renewal commits before the reap. In one transaction, two waiters past the TTL
+    # renewing at once each held their own row and then waited on the other's, still
+    # stale to them: a deadlock that rolled one renewal back, and the other reap then took
+    # that live ticket.
 
     with connection.cursor() as cursor:
         cursor.execute(
@@ -936,6 +956,8 @@ def heartbeat_waiter(connection: Any, namespace: str, ticket_id: int, *, waiter_
             {"namespace": namespace, "ticket_id": int(ticket_id)},
         )
         renewed = cursor.fetchone() is not None
+    connection.commit()
+    with connection.cursor() as cursor:
         cursor.execute(
             _REAP_WAITERS,
             {"namespace": namespace, "waiter_ttl": float(waiter_ttl)},
@@ -1350,12 +1372,49 @@ RETURNING target.record_key
 """
 )
 
+# A stale activity record goes once nothing the two deletes before it would take for it is
+# left: a record of its pipeline, or of a table no active pipeline reads, created since the
+# cutoff. Activity is touched at most once a touch interval, so the records of a pipeline's
+# last day can be newer than its last touch, and the cutoff can pass between the two: gone
+# with the activity those records were kept by, no later collection took them.
 _DELETE_STALE_ACTIVITY = _sql(
+    """
+DELETE FROM state_records AS activity
+WHERE activity.namespace = %(namespace)s
+  AND activity.record_type = 'table-activity'
+  AND (activity.record->>'last_used_at')::double precision < %(cutoff_epoch)s
+  AND NOT EXISTS (
+    SELECT 1 FROM state_records AS target
+    WHERE target.namespace = activity.namespace
+      AND target.record_type NOT IN ('table-activity', 'state-gc')
+      AND target.record_key LIKE activity.record->>'table_prefix' || '/%%'
+      AND target.created_at >= to_timestamp(%(cutoff_epoch)s)
+      AND (target.record->>'scope' LIKE activity.record->>'pipeline_id' || '_@_%%'
+        OR target.record_key IN (
+          activity.record->>'table_prefix' || '/delete-floor/'
+            || (activity.record->>'pipeline_id'),
+          activity.record->>'table_prefix' || '/own-start/'
+            || (activity.record->>'pipeline_id'))
+        OR NOT EXISTS (
+          SELECT 1 FROM state_records AS active
+          WHERE active.namespace = target.namespace
+            AND active.record_type = 'table-activity'
+            AND (active.record->>'last_used_at')::double precision >= %(cutoff_epoch)s
+            AND target.record_key LIKE active.record->>'table_prefix' || '/%%'))
+  )
+RETURNING activity.record_key
+"""
+)
+
+# An update's staging-sweep claim (claim_staging_sweep): one a pipeline update, under a key
+# of its own, so none is claimed twice and none was ever deleted. Taken once it has been due
+# for the retention: a claim taken again since is due later.
+_DELETE_EXPIRED_STAGING_SWEEPS = _sql(
     """
 DELETE FROM state_records
 WHERE namespace = %(namespace)s
-  AND record_type = 'table-activity'
-  AND (record->>'last_used_at')::double precision < %(cutoff_epoch)s
+  AND record_type = 'staging-sweep'
+  AND (record->>'next_run_at')::double precision < %(cutoff_epoch)s
 RETURNING record_key
 """
 )

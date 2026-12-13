@@ -390,6 +390,17 @@ class FrameTests(unittest.TestCase):
         decoded, _ = decode_value(memoryview(normal), temporal)
         self.assertIsNone(decoded.tzinfo)
 
+    def test_year_9999_datetime_is_utc_aware(self):
+        # 9999-12-31, the usual end-of-time sentinel, sits as close to datetime.max: naive,
+        # astimezone(UTC) in a zone behind UTC (America/Los_Angeles) raised "year must be in
+        # 1..9999, not 10000", failing the read. Tagged UTC as a year-1 value is.
+        temporal = ColumnDescriptor("t", "DATETIME", length=0x000F)
+        raw = bytes([0xC7, 99, 99, 12, 31, 23, 59, 59, 99, 99, 90])
+        self.assertEqual(
+            decode_value(memoryview(raw), temporal),
+            (datetime(9999, 12, 31, 23, 59, 59, 999990, tzinfo=timezone.utc), 11),
+        )
+
     def test_datetime_partial_qualifiers(self):
         cases = (
             (0x060A, bytes([0xC3, 12, 34, 56]), "12:34:56"),
@@ -1435,11 +1446,23 @@ class SqliPacketTests(unittest.TestCase):
             redirect_enabled=True,
             redirect_allowlist=frozenset({("target.example", 9088)}),
         )
-        for value in ("224.0.0.1", "ff0e::1", "fec0::1", "64:ff9b::a9fe:a9fe", "64:ff9b::a00:1"):
+        # SIIT's IPv4-translated (::ffff:0:a.b.c.d) and the old IPv4-compatible (::a.b.c.d)
+        # addresses carry an IPv4 address too, and Python takes them for global as well.
+        for value in (
+            "224.0.0.1",
+            "ff0e::1",
+            "fec0::1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::a00:1",
+            "::ffff:0:a9fe:a9fe",
+            "::ffff:0:7f00:1",
+            "::a9fe:a9fe",
+            "::a00:1",
+        ):
             with self.subTest(value):
                 with self.assertRaisesRegex(SqliUnsupportedAuthentication, "non-public"):
                     client._validate_redirect_destination("target.example", 9088, True, (value,))
-        for value in ("8.8.8.8", "64:ff9b::808:808", "2001:4860:4860::8888"):
+        for value in ("8.8.8.8", "64:ff9b::808:808", "::ffff:0:808:808", "2001:4860:4860::8888"):
             client._validate_redirect_destination("target.example", 9088, True, (value,))
 
     def test_redirect_resolution_is_stable_and_private_requires_ip_allowlist(self):

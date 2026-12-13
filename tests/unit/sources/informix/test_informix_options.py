@@ -88,6 +88,19 @@ class OptionsContractTests(LakeflowContractCase):
         connector.read_table_metadata("app.orders", options)
         connector._upsert_channel_start_exists("app.orders", options)
 
+    def test_a_promoted_nullable_index_fails_the_delete_start_check_as_its_read_does(self):
+        # Only a key the primary.keys option gives is the option's (_apply_primary_key_override);
+        # the check took a promoted nullable index for one too, passed snapshot.scan=keyset(...)
+        # the read refuses (432), and the delete flow waited on an upsert reader that failed.
+        bridge = FakeBridge()
+        bridge.tables = [{**_table(primary_keys=()), "nullable_index_key": [["id", False]]}]
+        connector = self.connector(bridge)
+        options = {"allow.nullable.index": "true", "snapshot.scan": "keyset(id)"}
+        with self.assertRaisesRegex(InformixError, "the table has a key and pages by that"):
+            connector.read_table_metadata("app.orders", options)
+        with self.assertRaisesRegex(InformixError, "the table has a key and pages by that"):
+            connector._upsert_channel_start_exists("app.orders", options)
+
     def test_a_replay_of_staged_snapshot_pages_deletes_none_of_them(self):
         # A replay's start is not committed: one of a batch of several pages deleted each
         # page as it read the next, and its retry found no start page (221).

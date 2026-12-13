@@ -702,20 +702,24 @@ class _IndexScanMixin:
                 break
             key_reads += 1
             before = max(bridge.boundary_lsn(), last_commit)
-            read = {
-                key: [
+            read = {}
+            for key, values in doubt.items():
+                rows = (
+                    null_rows()
+                    if values is None
+                    else bridge.key_rows(table.identity, names, keys, values, isolation)
+                )
+                read[key] = [
                     (
                         token(row),
                         _index_scan_row_key(row, table, options) if table.primary_keys else None,
                     )
-                    for row in (
-                        null_rows()
-                        if values is None
-                        else bridge.key_rows(table.identity, names, keys, values, isolation)
-                    )
+                    for row in rows
                 ]
-                for key, values in doubt.items()
-            }
+                if self._drain_progress is not None:
+                    # A query a key: without word of each, many keys in doubt outlasted the
+                    # drain's watchdog, and it was failed as hung (280).
+                    self._drain_progress()
             after = bridge.current_lsn()
             read_at = clock()
             # As at the scan's end: the wait for proof is bounded, and a change it misses

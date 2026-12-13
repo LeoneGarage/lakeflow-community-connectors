@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import errno
 import gzip
 import hashlib
 import json
@@ -534,6 +535,40 @@ class StagingContractTests(LakeflowContractCase):
         self.assertEqual(list(served), rows)  # order + Decimal/date preserved
         self.assertEqual(end["phase"], "stream")
 
+    def test_a_staged_page_whose_size_cannot_be_read_closes_its_file(self):
+        # The size was read before the descriptor had a file object to close it: an fstat
+        # failing on a flapping mount left the descriptor open, one each read of the page.
+        connector = self.connector()
+        table = connector._table("app.orders", {})
+        scope = connector._pipeline_scope()
+        rows = [{"id": 1, "value": "a"}]
+        connector._publish_snapshot_stage_page(table, scope, "schema-fstat", 100, 0, rows, None)
+        opened = []
+        open_state_file, fstat = informix_module._open_state_file, os.fstat
+
+        def recording_open(*args, **kwargs):
+            opened.append(open_state_file(*args, **kwargs))
+            return opened[-1]
+
+        def failing_fstat(descriptor, *args, **kwargs):
+            if descriptor in opened:
+                raise OSError(errno.EIO, "Input/output error")
+            return fstat(descriptor, *args, **kwargs)
+
+        with (
+            mock.patch.object(informix_module, "_open_state_file", recording_open),
+            mock.patch.object(informix_module.os, "fstat", failing_fstat),
+            self.assertRaises(InformixError),
+        ):
+            connector._read_staged_page_payload_for(
+                table.native_identity, table.exposed_name, scope, "schema-fstat", 100, 0
+            )
+
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(OSError) as closed:
+            os.fstat(opened[0])
+        self.assertEqual(closed.exception.errno, errno.EBADF)
+
     def test_staged_page_rejects_a_row_count_mismatch(self):
         # The pre-decode row_count guard still fires after the in-place refactor.
         connector = self.connector()
@@ -799,6 +834,42 @@ class StagingContractTests(LakeflowContractCase):
             self.assertEqual([row["id"] for row in rows], [1, 2])
 
         self.assertEqual(end["snapshot"]["page_index"], 1)
+
+    def test_a_spilled_truncate_pages_alike_under_any_capture_label(self):
+        # A TRUNCATE's header carries the capture label where a change's carries the user, so
+        # its user_id was the label: two shards listing the table at different places wrote
+        # different pages for one run, and the second failed on the first's (218) before the
+        # TRUNCATE could fail as unsupported (348).
+        connector = self.connector(FakeBridge(), registration_scope="spill-truncate")
+        table = connector._table("app.orders", {})
+        capture = informix_module._capture_descriptor(table)
+
+        def spilled(label):
+            insert = {"op": "INSERT", "tx_id": 7, "lsn": 102, "row": {"id": 1}, "user_id": 1001}
+            truncate = {"op": "TRUNCATE", "tx_id": 7, "lsn": 103, "user_id": label}
+            changes = [
+                {**insert, "table": table.identity, "label": label},
+                {**truncate, "table": table.identity, "capture_label": label},
+            ]
+            pages = []
+            with (
+                mock.patch.object(informix_module, "_CDC_SPILL_PAGE_RECORDS", 2),
+                mock.patch.object(
+                    connector,
+                    "_publish_snapshot_stage_page",
+                    side_effect=lambda *args: pages.append(args[5]),
+                ),
+                mock.patch.object(connector, "_register_spill_run", return_value=False),
+            ):
+                writer = connector._cdc_spill([capture])
+                writer.start(7, 101, changes)
+                writer.finish(7, 110)
+            return pages
+
+        first, second = spilled(3), spilled(9)
+        self.assertEqual(first, second)
+        self.assertEqual(first[0][0]["user_id"], 1001)
+        self.assertNotIn("user_id", first[0][1])
 
     def test_the_second_channel_keeps_a_spilled_page_the_first_wrote(self):
         # Both channels read the same transaction under the same capture and scope, so the

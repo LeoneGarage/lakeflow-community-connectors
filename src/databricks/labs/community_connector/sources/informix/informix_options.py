@@ -879,6 +879,10 @@ _REPLAY_STOP_LSN_OPTION = "_informix.replay.stop.lsn"
 # JSON ``null`` meaning "the copy finished inside this range" -- which must
 # drain to max_pk rather than stop early. Absent means an ordinary read.
 _REPLAY_STOP_PK_OPTION = "_informix.replay.stop.pk"
+# The incremental copy's bound in the end a replayed batch logged, where it has one: the batch
+# may have captured it again (a bound an earlier update captured), and replayed with its
+# start's, it ended short of its cursor (7). Never persisted.
+_REPLAY_MAX_PK_OPTION = "_informix.replay.max.pk"
 # Set by a replayed read on the offset it reached when the range cannot be reproduced and
 # was re-established instead (a start the log no longer retains, under auto_snapshot):
 # _replay_between_offsets then holds it to an initial range's terms. Never persisted.

@@ -386,6 +386,42 @@ class ShardsContractTests(LakeflowContractCase):
         self.assertEqual(copied["schema_fingerprint"], live)
         self.assertTrue(list(rows))
 
+    def test_a_column_added_while_a_chunk_is_read_sends_the_chunk_back(self):
+        # The layout was checked before the chunk and not after: a column added in between,
+        # and a row written to it, landed the chunk without the column and stamped after the
+        # write, so the merge kept the chunk's row and lost the new value.
+        bridge = FakeBridge()
+        bridge.rows = [{"id": i, "value": f"v{i}"} for i in range(1, 5)]
+        options = {"snapshot.mode": "incremental", "snapshot.page.size": "1"}
+        connector = self.connector(bridge, registration_scope="update-a")
+        _, copying = connector.read_table("app.orders", {}, dict(options))
+        self.assertFalse(copying["incremental"]["done"])
+        real = connector._next_incremental_chunk
+
+        def altered_meanwhile(*args, **kwargs):
+            result = real(*args, **kwargs)
+            bridge.tables[0]["columns"].append(
+                {"name": "extra", "type_name": "INTEGER", "nullable": True}
+            )
+            bridge.rows = [dict(row, extra=99) for row in bridge.rows]
+            return result
+
+        bridge.now = 120
+        bridge.changes = [{"op": "TIMEOUT", "lsn": 120}]
+        with mock.patch.object(connector, "_next_incremental_chunk", side_effect=altered_meanwhile):
+            rows, step = connector.read_table("app.orders", copying, dict(options))
+        self.assertEqual(list(rows), [])
+        self.assertEqual(step["incremental"]["last_pk"], copying["incremental"]["last_pk"])
+
+        bridge.now = 140
+        bridge.changes = [{"op": "TIMEOUT", "lsn": 140}]
+        rows, copied = connector.read_table("app.orders", step, dict(options))
+        rows = list(rows)
+        live = _schema_fingerprint(Table.parse(bridge.tables[0], "demo"))
+        self.assertEqual(copied["schema_fingerprint"], live)
+        self.assertTrue(rows)
+        self.assertTrue(all(row["extra"] == 99 for row in rows))
+
     def test_a_blocking_resnapshots_first_batch_replays_from_the_logged_snapshot(self):
         # The resnapshot's first batch served page 0 of several. Replayed in a later update,
         # it serves page 0 of the snapshot Spark logged, as an initial snapshot's first batch
@@ -1064,6 +1100,47 @@ class SharedCdcShardTests(unittest.TestCase):
         self.assertNotIn(self.id_a, shard.refused)
         self.assertTrue(shard.subscribe(self.id_a, self.table_a, new_capture, 0, 0))
 
+    def test_a_capture_naming_a_column_gone_leaves_the_shard_before_the_read(self):
+        # A column dropped (or renamed) at the source: the shard read with the capture the
+        # consumer subscribed with, which still names it, and Informix refused the capture,
+        # failing the read for every table, every second, as long as the consumer brought
+        # that capture. Only a schema-change error (32) was traced to its table.
+        class Stop(BaseException):
+            pass
+
+        reads = []
+
+        class Reader:
+            _bridge = types.SimpleNamespace(minimum_lsn=lambda: 1, current_lsn=lambda: 500)
+
+            def _read_changes_with_reconnect(self, captures, restart, *_args, table, after=None):
+                reads.append([capture["identity"] for capture in captures])
+                raise Stop
+
+            def close(self):
+                pass
+
+        shard = self._shard_with_two_tables()
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        dropped = dataclasses.replace(
+            self.table_a,
+            columns=tuple(column for column in self.table_a.columns if column.name != "value"),
+        )
+        shard.reader_factory = Reader
+        with (
+            mock.patch.object(
+                informix_module,
+                "_shard_schema_map",
+                return_value=({self.id_a: dropped, self.id_b: self.table_b}, []),
+            ),
+            self.assertRaises(Stop),
+        ):
+            informix_module._run_shared_cdc_shard(shard, None)
+        self.assertEqual(reads, [[self.id_b]])
+        capture = _capture_descriptor(self.table_a)
+        self.assertIs(shard.subscribe(self.id_a, self.table_a, capture, 0, 0), False)
+        self.assertTrue(shard.subscribe(self.id_a, dropped, _capture_descriptor(dropped), 0, 0))
+
     def test_the_shard_daemon_reads_past_what_it_offered(self):
         class Stop(BaseException):
             pass
@@ -1254,6 +1331,48 @@ class SharedCdcShardTests(unittest.TestCase):
         self.assertIsNone(shard.poll(late.native_identity, late, _capture_descriptor(late), 0, 0))
         shard.reader_factory = mock.Mock(side_effect=AssertionError("read after it was closed"))
         informix_module._run_shared_cdc_shard(shard, None)
+
+    def test_a_catch_up_read_leaves_a_tables_open_floor_with_the_commits_it_holds(self):
+        # A table joining below the shard's position sends it back over the backlog. Each
+        # such read stopped short of the commits a covered table already held, yet replaced
+        # what was open with what it saw: a commit at 150 went out beside "nothing open"
+        # while the transaction begun at 120 was, and its checkpoint restarted above that
+        # transaction's changes; or an old transaction still open at the catch-up read's end
+        # sent its restart back below its checkpoint, by hours.
+        shard = _SharedCdcShard()
+        shard.subscribe(self.id_a, self.table_a, _capture_descriptor(self.table_a), 0, 0)
+        row = {"id": 1, "value": "a"}
+
+        def insert(tx_id, lsn, table):
+            return {"op": "INSERT", "tx_id": tx_id, "lsn": lsn, "table": table.identity, "row": row}
+
+        shard.ingest(
+            [
+                {"op": "BEGIN", "tx_id": 9, "lsn": 120},
+                insert(9, 130, self.table_a),
+                {"op": "BEGIN", "tx_id": 1, "lsn": 140},
+                insert(1, 145, self.table_a),
+                {"op": "COMMIT", "tx_id": 1, "lsn": 150},
+            ],
+            {self.id_a: self.table_a},
+            1,
+            200,
+            0,
+        )
+        shard.subscribe(self.id_b, self.table_b, _capture_descriptor(self.table_b), 50, 50)
+        for open_old in (False, True):
+            with self.subTest(open_old=open_old):
+                backlog = [
+                    {"op": "BEGIN", "tx_id": 2, "lsn": 60},
+                    insert(2, 61, self.table_b),
+                    {"op": "COMMIT", "tx_id": 2, "lsn": 70},
+                ]
+                if open_old:
+                    backlog.insert(0, {"op": "BEGIN", "tx_id": 3, "lsn": 55})
+                shard.ingest(backlog, self._schema_map(), 1, 200, 50)
+                view = shard.snapshot(self.id_a, 0)
+                self.assertEqual([tx.commit_lsn for tx in view.committed], [150])
+                self.assertEqual((view.open_begin, view.open_floor), (120, 120))
 
     def _shard_with_two_tables(self):
         shard = _SharedCdcShard()

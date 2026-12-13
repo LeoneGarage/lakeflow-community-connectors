@@ -45,6 +45,7 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _REPLAY_BEFORE_FIRST_CHUNK,
     _REPLAY_DRAIN_TO_MAX_PK,
     _REPLAY_MAX_CHUNK_FETCHES,
+    _REPLAY_MAX_PK_OPTION,
     _REPLAY_STOP_PK_OPTION,
     _RESNAPSHOT_OPTION,
     _SNAPSHOT_SCAN_CURSOR,
@@ -144,7 +145,22 @@ class _ScanMixin:
         # Not a copy that follows the stream: its bound rides in one offset with the stream's
         # position, and a bound moved would leave rows the stream dropped to the copy uncopied,
         # or those it kept copied again.
-        if not (replaying or exact) and self._incremental_bound_is_foreign(incremental):
+        logged_max = options.get(_REPLAY_MAX_PK_OPTION) if replaying and not exact else None
+        if logged_max is not None:
+            # The bound the batch had, which it may have captured again (below): with its
+            # start's, a replay of a batch that read past it ended short of its cursor (7).
+            incremental["max_pk"] = json.loads(logged_max)
+        elif (
+            not exact
+            and (
+                not replaying
+                or self._replay_stop_pk(options, table.primary_keys) is _REPLAY_DRAIN_TO_MAX_PK
+            )
+            and self._incremental_bound_is_foreign(incremental)
+        ):
+            # A replay of a batch that finished the copy has no bound in the end it logged: it
+            # captures the bound again as the batch did, or it stopped at the start's old one
+            # and the keys above it were never copied.
             # A bound from an earlier update was captured before this update's CDC
             # start, which would orphan rows inserted in between. Recapture it --
             # and only it, since the cursor still names rows this table holds. After the
@@ -165,11 +181,24 @@ class _ScanMixin:
                 table, incremental, dict(incremental.get("chunk_exprs") or {})
             )
         if not incremental["done"]:
-            chunk_rows, incremental = (
+            chunk_rows, read = (
                 self._copy_chunk(table, incremental, options, int(end["commit_lsn"]))
                 if exact
                 else self._next_incremental_chunk(table, incremental, options)
             )
+            if self._replay_stop_lsn(options) is None and _schema_fingerprint(
+                self._refresh_table_schema(table, None)
+            ) != _schema_fingerprint(table):
+                # The layout changed while the chunk was read (checked above only before it):
+                # a column added meanwhile, and a row written to it, landed the chunk without
+                # the column and stamped after the write, so a merge kept the chunk's row and
+                # lost the new value. The chunk goes back, its cursor where it was, and the
+                # next batch takes the step and reads it under the new layout. A chunk an
+                # exact copy staged is staged again then (_copy_chunk).
+                return iter(output), _with_backlog_streak(
+                    {**end, "incremental": incremental}, checkpoint, True
+                )
+            incremental = read
             output.extend(chunk_rows)
         # A copy that follows the stream keeps its block until its last window is closed in
         # a batch that is committed: a replay of the batch that closed it judges by its page.

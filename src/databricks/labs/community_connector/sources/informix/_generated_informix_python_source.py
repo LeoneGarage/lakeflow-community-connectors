@@ -1267,7 +1267,9 @@ def register_lakeflow_source(spark):
             # Attaching UTC makes ``astimezone(UTC)`` a true no-op, so 0001-01-01T00:00:00Z
             # passes through into the DataFrame intact. Safe because Informix DATETIME
             # carries no timezone, so treating the wall clock as UTC preserves its value.
-            if values[0] <= 1:
+            # Year 9999 too: 9999-12-31, the usual end-of-time sentinel, overflowed above
+            # ``datetime.max`` in a zone behind UTC.
+            if values[0] <= 1 or values[0] >= 9999:
                 decoded = decoded.replace(tzinfo=timezone.utc)
             return decoded
         if start == 6:
@@ -2316,6 +2318,10 @@ def register_lakeflow_source(spark):
     # JSON ``null`` meaning "the copy finished inside this range" -- which must
     # drain to max_pk rather than stop early. Absent means an ordinary read.
     _REPLAY_STOP_PK_OPTION = "_informix.replay.stop.pk"
+    # The incremental copy's bound in the end a replayed batch logged, where it has one: the batch
+    # may have captured it again (a bound an earlier update captured), and replayed with its
+    # start's, it ended short of its cursor (7). Never persisted.
+    _REPLAY_MAX_PK_OPTION = "_informix.replay.max.pk"
     # Set by a replayed read on the offset it reached when the range cannot be reproduced and
     # was re-established instead (a start the log no longer retains, under auto_snapshot):
     # _replay_between_offsets then holds it to an initial range's terms. Never persisted.
@@ -2674,11 +2680,12 @@ def register_lakeflow_source(spark):
             *,
             tolerate_missing: bool = False,
             deadline: float | None = None,
+            attempts: int = _API_ATTEMPTS,
         ) -> dict[str, Any] | None:
             url = f"{self._host}{path}"
             payload = json.dumps(body).encode("utf-8") if body is not None else None
             last_error: Exception | None = None
-            for attempt in range(_API_ATTEMPTS):
+            for attempt in range(attempts):
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
                     raise LakebaseStateError(f"Lakebase provisioning timed out during {method} {path}")
@@ -2713,13 +2720,13 @@ def register_lakeflow_source(spark):
                     last_error = error
                 except (*_HTTP_TRANSIENT_ERRORS, json.JSONDecodeError) as error:
                     last_error = error
-                if attempt + 1 < _API_ATTEMPTS:
+                if attempt + 1 < attempts:
                     delay = min(1.5 * (2**attempt), 8.0)
                     if deadline is not None:
                         delay = min(delay, max(0.0, deadline - time.monotonic()))
                     if delay:
                         time.sleep(delay)
-            raise LakebaseStateError(f"{method} {path} failed after {_API_ATTEMPTS} attempts") from (
+            raise LakebaseStateError(f"{method} {path} failed after {attempts} attempts") from (
                 last_error
             )
 
@@ -2964,12 +2971,19 @@ def register_lakeflow_source(spark):
         # process purges it (a conflict, or a transient failure, both waited out). Any other
         # refusal (403, 401, 400) stands: waited out too, it was hidden behind a timeout up to
         # 15 minutes later.
+        #
+        # One attempt, sent only after a GET showed the tombstone (ensure_project, and again by
+        # _purged_project while it stays): a purge retried after a timeout (the first may have
+        # done its work) went out seconds later, by when another process could have purged the
+        # tombstone and made the project again, and DELETE ?purge=true took that live project,
+        # and every state record in it, with it.
 
         try:
             return api.request(
                 "DELETE",
                 f"/api/2.0/postgres/projects/{project_id}?purge=true",
                 tolerate_missing=True,
+                attempts=1,
                 **deadline_kwargs,
             )
         except WorkspaceHttpError as error:
@@ -3000,6 +3014,9 @@ def register_lakeflow_source(spark):
                 return existing
             if time.monotonic() >= limit:
                 raise LakebaseStateError(f"purged Lakebase project {project_id} is still visible")
+            # Still a tombstone: a purge that failed (one attempt, see _purge_project) is asked
+            # again, right after the GET that showed it; one under way refuses it (a conflict).
+            _purge_project(api, project_id, deadline_kwargs)
             time.sleep(_PURGE_POLL_SECONDS)
 
 
@@ -3784,7 +3801,7 @@ def register_lakeflow_source(spark):
         # ``ALTER TABLE ... ADD COLUMN IF NOT EXISTS``: that form still takes an
         # ACCESS EXCLUSIVE lock on slot_waiters *every* time ensure_schema runs (even when
         # the column already exists), which deadlocks against the concurrent acquire_slot
-        # transactions that read slot_waiters and write conn_slots/slot_rr_cursor. The DO
+        # transactions that read slot_waiters and write conn_slots/slot_rotation. The DO
         # block only issues the ALTER (and takes the lock) on the one run that actually
         # migrates; once the column exists it is a lock-free catalog read.
         """
@@ -3805,15 +3822,28 @@ def register_lakeflow_source(spark):
         CREATE INDEX IF NOT EXISTS slot_waiters_order_idx
             ON slot_waiters (namespace, ticket_id)
         """,
-        # Round-robin rotation cursor: the requester class served most recently in a namespace.
-        # The round-robin acquire reads it to rotate service to the next class; the winner
-        # stamps its own class here. One row per namespace; -1 (the read-time default) means
-        # nothing served yet, so the rotation begins at class 0.
+        # The namespace's one round-robin cursor, which this connector no longer uses (see
+        # slot_rotation). Kept, as conn_limits.reserved_deletes is, for an older connector
+        # sharing the namespace.
         """
         CREATE TABLE IF NOT EXISTS slot_rr_cursor (
             namespace  text     NOT NULL,
             last_class smallint NOT NULL,
             PRIMARY KEY (namespace)
+        )
+        """,
+        # Round-robin rotation cursor per slot: the requester class the slot was granted to
+        # last. The round-robin acquire reads it to rotate the slot's service to the next class;
+        # the winner stamps its own class here. One row per slot granted at least once; no row
+        # (-1 at read time) means nothing served yet, so the rotation begins at class 0. A table
+        # of its own, as slot_progress is, so a deployment gains it without an ALTER of
+        # conn_slots.
+        """
+        CREATE TABLE IF NOT EXISTS slot_rotation (
+            namespace  text     NOT NULL,
+            slot_id    integer  NOT NULL,
+            last_class smallint NOT NULL,
+            PRIMARY KEY (namespace, slot_id)
         )
         """,
         # reserved_deletes held a delete-channel slot reservation the connector no longer
@@ -4597,6 +4627,7 @@ def register_lakeflow_source(spark):
             stop_pk = json.dumps((end_copy or {}).get("last_pk"))
         previous = options.get(_REPLAY_STOP_LSN_OPTION)
         previous_pk = options.get(_REPLAY_STOP_PK_OPTION)
+        previous_max_pk = options.get(_REPLAY_MAX_PK_OPTION)
         previous_wait_budget = options.get(_REPLAY_CONNECTION_WAIT_BUDGET_OPTION)
         previous_end = options.get(_REPLAY_INITIAL_END_OPTION)
         previous_seed = options.get(_REPLAY_END_SEED_OPTION)
@@ -4608,6 +4639,8 @@ def register_lakeflow_source(spark):
             options[_REPLAY_INITIAL_END_OPTION] = json.dumps(end, sort_keys=True)
         if replaying_chunk:
             options[_REPLAY_STOP_PK_OPTION] = stop_pk
+        if isinstance(end_copy, dict) and end_copy.get("max_pk") is not None:
+            options[_REPLAY_MAX_PK_OPTION] = json.dumps(end_copy["max_pk"])
         try:
             replay_start = start
             reestablished = False
@@ -4628,15 +4661,20 @@ def register_lakeflow_source(spark):
                 # resnapshot of an expired checkpoint, which starts from that checkpoint.
                 replay_start = staged_start(end) or replay_start
             record_parts = []
-            configured_wait = float(
-                options.get(
-                    "connection.wait.timeout.seconds",
-                    connector_options.get(
-                        "connection.wait.timeout.seconds",
-                        str(_DEFAULT_CONNECTION_WAIT_TIMEOUT_SECONDS),
-                    ),
-                )
+            # A value left "" is unset, as every read takes it (_options_set): a simple reader's
+            # options are the read's as given, where a form leaves a field nobody filled in "".
+            configured_wait = next(
+                (
+                    value
+                    for value in (
+                        options.get("connection.wait.timeout.seconds"),
+                        connector_options.get("connection.wait.timeout.seconds"),
+                    )
+                    if value not in (None, "")
+                ),
+                _DEFAULT_CONNECTION_WAIT_TIMEOUT_SECONDS,
             )
+            configured_wait = float(configured_wait)
             replay_wait_deadline = time.monotonic() + configured_wait
             step_wait = 0.1
             # Spark cannot checkpoint an advisory yield while replaying: it has already
@@ -4759,11 +4797,11 @@ def register_lakeflow_source(spark):
             # An end that names a transaction is reached only by consuming that transaction.
             # The read lands on its bound without one only for an end the original read
             # reached by going idle, so landing there for this end means the replay never
-            # saw the transaction.
+            # saw the transaction. An incremental copy's step too, whose stream read names it
+            # as any does: skipped for those, Spark committed the end without its rows.
             expected_tx = (end or {}).get("tx_id")
             if (
                 not initial_terms
-                and not replaying_chunk
                 and expected_tx is not None
                 and str(reached.get("tx_id")) != str(expected_tx)
             ):
@@ -4799,6 +4837,10 @@ def register_lakeflow_source(spark):
                 options.pop(_REPLAY_STOP_PK_OPTION, None)
             else:
                 options[_REPLAY_STOP_PK_OPTION] = previous_pk
+            if previous_max_pk is None:
+                options.pop(_REPLAY_MAX_PK_OPTION, None)
+            else:
+                options[_REPLAY_MAX_PK_OPTION] = previous_max_pk
             if previous_wait_budget is None:
                 options.pop(_REPLAY_CONNECTION_WAIT_BUDGET_OPTION, None)
             else:
@@ -5463,10 +5505,15 @@ def register_lakeflow_source(spark):
         # temporal Python objects at the connector boundary for consistent snapshot
         # and CDC behavior.
         if isinstance(value, (date, datetime)):
-            if value.year <= 1 and isinstance(value, datetime) and value.tzinfo is None:
-                # A year-1 timestamp built here rather than decoded (a transform's TIMESTAMP
-                # fallback) is tagged UTC as the decoders tag theirs (see cdc_protocol): naive,
-                # next to datetime.min, it overflows PySpark's time zone conversion.
+            if (
+                (value.year <= 1 or value.year >= 9999)
+                and isinstance(value, datetime)
+                and value.tzinfo is None
+            ):
+                # A year-1 or year-9999 timestamp built here rather than decoded (a transform's
+                # TIMESTAMP fallback) is tagged UTC as the decoders tag theirs (see cdc_protocol):
+                # naive, next to datetime.min or datetime.max, it overflows PySpark's time zone
+                # conversion.
                 value = value.replace(tzinfo=timezone.utc)
             return value.isoformat()
         return value
@@ -6123,8 +6170,8 @@ def register_lakeflow_source(spark):
         # unaffected. Otherwise DESC columns are wrapped so tuple comparison reproduces
         # the index's own scan order.
 
-        # A decoded year-1 DATETIME carries UTC and every other one no zone, and Python
-        # refuses to compare the two: the zone is dropped, the wall clock being the value.
+        # A decoded year-1 or year-9999 DATETIME carries UTC and every other one no zone, and
+        # Python refuses to compare the two: the zone is dropped, the wall clock being the value.
         values = [
             value.replace(tzinfo=None)
             if isinstance(value, datetime) and value.tzinfo is not None
@@ -6389,6 +6436,9 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/informix/informix_filters.py
     ########################################################
 
+    _ROW_FILTER_MAX_DEPTH = 64
+
+
     class _RowFilterParser:
         # Docstring: Recursive-descent parser turning row_filter text into a hashable tree.
         #
@@ -6406,6 +6456,7 @@ def register_lakeflow_source(spark):
             self.option, self.noun = option, noun
             self.tokens: list[tuple[str, str]] = []
             self.index = 0
+            self.depth = 0
             text = text.strip()
             if "\x00" in text:
                 # Informix SQL can't be given one: a filter's snapshot failed on it after the
@@ -6425,6 +6476,17 @@ def register_lakeflow_source(spark):
 
         def peek(self) -> tuple[str | None, str | None]:
             return self.tokens[self.index] if self.index < len(self.tokens) else (None, None)
+
+        def nested(self, parse: Callable[[], Any]) -> Any:
+            # Docstring: ``parse()`` one level deeper, refused past _ROW_FILTER_MAX_DEPTH.
+
+            self.depth += 1
+            if self.depth > _ROW_FILTER_MAX_DEPTH:
+                self.fail(f"it nests deeper than {_ROW_FILTER_MAX_DEPTH} levels")
+            try:
+                return parse()
+            finally:
+                self.depth -= 1
 
         def take(self) -> tuple[str | None, str | None]:
             token = self.peek()
@@ -6471,10 +6533,10 @@ def register_lakeflow_source(spark):
 
         def parse_not(self) -> tuple:
             if self.accept_keyword("NOT"):
-                return ("not", self.parse_not())
+                return ("not", self.nested(self.parse_not))
             if self.peek() == ("punct", "("):
                 self.index += 1
-                tree = self.parse_or()
+                tree = self.nested(self.parse_or)
                 self.expect_punct(")")
                 return tree
             return self.parse_predicate()
@@ -6494,7 +6556,7 @@ def register_lakeflow_source(spark):
                 self.fail(f"{upper}() is not a supported function")
             if self.peek() == ("punct", "(") and upper in _EXPRESSION_FUNCTIONS:
                 self.index += 1
-                arguments = [self.parse_operand()]
+                arguments = [self.nested(self.parse_operand)]
                 while self.peek() == ("punct", ","):
                     self.index += 1
                     arguments.append(self.parse_literal())
@@ -6652,7 +6714,13 @@ def register_lakeflow_source(spark):
         if any(ord(character) < 32 for character in predicate):
             # 74: Option 'snapshot.filter' cannot contain control characters
             raise ValueError(_m(74))
-        canonical = _row_filter_text(_RowFilterParser(predicate, "snapshot.filter").parse())
+        # Before it is parsed as well as after it is written out: refused only then, one of any
+        # length was parsed first.
+        canonical = (
+            _row_filter_text(_RowFilterParser(predicate, "snapshot.filter").parse())
+            if len(predicate) <= 8192
+            else predicate
+        )
         if max(len(predicate), len(canonical)) > 8192:
             # 73: Option 'snapshot.filter' cannot exceed 8192 characters
             raise ValueError(_m(73))
@@ -7712,9 +7780,9 @@ def register_lakeflow_source(spark):
         if isinstance(value, bool):
             return "true" if value else "false"
         if isinstance(value, datetime):
-            # As the value lands (see _framework_value): a column's year-1 value reaches here
-            # as that text, zone and all, and one a transform made (the fallback of an NVL)
-            # must hash the same.
+            # As the value lands (see _framework_value): a column's year-1 or year-9999 value
+            # reaches here as that text, zone and all, and one a transform made (the fallback
+            # of an NVL) must hash the same.
             return _framework_value(value.replace(tzinfo=None))
         if isinstance(value, date):
             return value.isoformat()
@@ -7783,6 +7851,12 @@ def register_lakeflow_source(spark):
         explicit = options.get("lakebase.admin_user", "").strip()
         if explicit:
             return explicit
+        if (options.get("lakebase.workspace.token") or "").strip():
+            # The admin's credential is minted through this token, so the role is its identity's:
+            # taken from DATABRICKS_CLIENT_ID, another principal's, the login failed.
+            identity = _current_user_from_captured_credential(options)
+            if identity:
+                return identity
         client_id = os.environ.get("DATABRICKS_CLIENT_ID", "").strip()
         if client_id:
             return client_id
@@ -8372,49 +8446,47 @@ def register_lakeflow_source(spark):
     # not block a younger one from a low slot it could never use, so there is no cross-band
     # head-of-line blocking.
     #
-    # Waiters are ranked by requester *class* in rotation, then by age. A per-namespace cursor
-    # (slot_rr_cursor) records the class served last; ``rot`` ranks each live waiter's class by
-    # cyclic distance *after* that cursor -- MOD(class - last - 1, N) -- so the class next in
-    # rotation has rot 0 and is served first, then the next, wrapping around. One class per
-    # grant, in rotation, so a class gets a turn every N grants no matter how many tickets
-    # another class holds. That is what serving by arrival cannot do: because a served waiter
-    # dequeues, the next same-class ticket would inherit the head and the high-volume class
-    # would keep winning; the cursor rotates past a class once it is served, so a burst of
-    # consumer tickets cannot crowd out the few CDC-daemon tickets. Within the chosen class the
-    # oldest ticket wins (ticket_id tiebreak); empty classes are skipped for free since only
-    # live waiters appear in ``live``. The ``live`` CTE drops tickets that stopped heartbeating
-    # so a dead ticket cannot block a slot even between reaper sweeps, and a caller whose own
-    # ticket is stale (``me`` empty) wins nothing until it heartbeats again. The ordering is
-    # advisory: FOR UPDATE SKIP LOCKED + the epoch CAS serialise the actual grant, so a stale
-    # cursor or a read race costs at most one extra sweep, never an over-issued slot. The
-    # winner advances the cursor to its own class (see _ADVANCE_RR_CURSOR) in the same
-    # transaction as the claim.
+    # Waiters are ranked by requester *class* in rotation, then by age. A cursor per slot
+    # (slot_rotation) records the class that slot was granted to last; ``rot`` ranks each live
+    # waiter's class by cyclic distance *after* that cursor -- MOD(class - last - 1, N) -- so the
+    # class next in rotation has rot 0 and is served first, then the next, wrapping around. One
+    # class per grant, in rotation, so a class gets a turn every N grants of a slot no matter how
+    # many tickets another class holds. That is what serving by arrival cannot do: because a
+    # served waiter dequeues, the next same-class ticket would inherit the head and the
+    # high-volume class would keep winning; the cursor rotates past a class once it is served,
+    # so a burst of consumer tickets cannot crowd out the few CDC-daemon tickets. Per slot
+    # because the bands differ: one cursor for the namespace was moved back to class 0 by every
+    # consumer claim on a low slot no daemon can use, so on the high slots the snapshot drain
+    # came first again each time and a CDC daemon lost its turn for as long as drains queued.
+    # Within the chosen class the oldest ticket wins (ticket_id tiebreak); empty classes are
+    # skipped for free since only live waiters appear in ``live``. The ``live`` CTE drops
+    # tickets that stopped heartbeating so a dead ticket cannot block a slot even between
+    # reaper sweeps, and a caller whose own ticket is stale (``me`` empty) wins nothing until
+    # it heartbeats again. The ordering is advisory: FOR UPDATE SKIP LOCKED + the epoch CAS
+    # serialise the actual grant, so a stale cursor or a read race costs at most one extra
+    # sweep, never an over-issued slot. The winner advances its slot's cursor to its own class
+    # (see _ADVANCE_RR_CURSOR) in the same transaction as the claim, under the slot row's lock.
+    # slot_rr_cursor, the namespace's one cursor, is no longer read or written.
     #
     # ``num_classes`` is the rotation modulus (the count of distinct classes); ``1`` makes rot
     # uniformly 0, so waiters are served strictly by ticket age.
     _ACQUIRE_SLOT = _sql(
         """
-    WITH cur AS (
-        SELECT COALESCE(
-            (SELECT last_class FROM slot_rr_cursor WHERE namespace = %(namespace)s), -1
-        ) AS last_class
-    ),
-    live AS (
-        SELECT ticket_id, floor, ceiling,
-               MOD(waiter_class - (SELECT last_class FROM cur) - 1 + %(num_classes)s,
-                   %(num_classes)s) AS rot
+    WITH live AS (
+        SELECT ticket_id, floor, ceiling, waiter_class
         FROM slot_waiters
         WHERE namespace = %(namespace)s
           AND heartbeat_at >= now() - make_interval(secs => %(waiter_ttl)s)
     ),
     me AS (
-        SELECT rot, ticket_id FROM live WHERE ticket_id = %(ticket_id)s
+        SELECT waiter_class, ticket_id FROM live WHERE ticket_id = %(ticket_id)s
     )
     UPDATE conn_slots SET owner = %(owner)s, epoch = epoch + 1,
                           scope = %(scope)s, renewed_at = now()
     WHERE (namespace, slot_id) = (
         SELECT s.namespace, s.slot_id FROM conn_slots s
         CROSS JOIN me
+        LEFT JOIN slot_rotation r ON r.namespace = s.namespace AND r.slot_id = s.slot_id
         WHERE s.namespace = %(namespace)s
           AND s.slot_id >= %(floor)s
           AND s.slot_id < %(ceiling)s
@@ -8422,10 +8494,13 @@ def register_lakeflow_source(spark):
           AND NOT EXISTS (
               SELECT 1 FROM live w
               WHERE w.floor <= s.slot_id AND s.slot_id < w.ceiling
-                AND (w.rot, w.ticket_id) < (me.rot, me.ticket_id)
+                AND (MOD(w.waiter_class - COALESCE(r.last_class, -1) - 1 + %(num_classes)s,
+                         %(num_classes)s), w.ticket_id)
+                  < (MOD(me.waiter_class - COALESCE(r.last_class, -1) - 1 + %(num_classes)s,
+                         %(num_classes)s), me.ticket_id)
           )
         ORDER BY s.slot_id
-        FOR UPDATE SKIP LOCKED
+        FOR UPDATE OF s SKIP LOCKED
         LIMIT 1
     )
     RETURNING slot_id, epoch
@@ -8461,19 +8536,22 @@ def register_lakeflow_source(spark):
     """
     )
 
-    # The winner stamps the cursor with its own class so the next grant rotates to the class
-    # after it. Upsert because the row may not exist yet on the first grant in a namespace.
+    # The winner stamps its slot's cursor with its own class so the slot's next grant rotates to
+    # the class after it. Upsert because the row may not exist yet on the slot's first grant.
     _ADVANCE_RR_CURSOR = _sql(
         """
-    INSERT INTO slot_rr_cursor (namespace, last_class) VALUES (%(namespace)s, %(waiter_class)s)
-    ON CONFLICT (namespace) DO UPDATE SET last_class = EXCLUDED.last_class
+    INSERT INTO slot_rotation (namespace, slot_id, last_class)
+    VALUES (%(namespace)s, %(slot_id)s, %(waiter_class)s)
+    ON CONFLICT (namespace, slot_id) DO UPDATE SET last_class = EXCLUDED.last_class
     """
     )
 
     # A waiter enqueues one ticket for the whole time it blocks, heartbeats it each sweep,
     # and deletes it the instant it wins a slot (or gives up). The heartbeat doubles as the
     # reaper -- it drops any ticket whose owner stopped heartbeating -- so a crashed or
-    # timed-out waiter cannot wedge the queue and the table needs no separate GC.
+    # timed-out waiter cannot wedge the queue and the table needs no separate GC. The reap
+    # skips a row another transaction holds: that is a waiter renewing it, and two reaps
+    # taking each other's rows in turn would deadlock.
     _ENQUEUE_WAITER = _sql(
         """
     INSERT INTO slot_waiters (namespace, owner, floor, ceiling, waiter_class)
@@ -8491,8 +8569,12 @@ def register_lakeflow_source(spark):
     _REAP_WAITERS = _sql(
         """
     DELETE FROM slot_waiters
-    WHERE namespace = %(namespace)s
-      AND heartbeat_at < now() - make_interval(secs => %(waiter_ttl)s)
+    WHERE (namespace, ticket_id) IN (
+        SELECT namespace, ticket_id FROM slot_waiters
+        WHERE namespace = %(namespace)s
+          AND heartbeat_at < now() - make_interval(secs => %(waiter_ttl)s)
+        FOR UPDATE SKIP LOCKED
+    )
     """
     )
     _DEQUEUE_WAITER = _sql(
@@ -8546,8 +8628,8 @@ def register_lakeflow_source(spark):
         # ``enqueue_waiter``, heartbeated with the same ``waiter_ttl``. The claim yields any
         # slot a waiter ranked ahead of it is also eligible for, so this caller waits its turn.
         # ``waiter_class`` is this caller's class (matching the ticket) and ``num_classes`` the
-        # rotation modulus; on a win the cursor is advanced to ``waiter_class`` in the same
-        # transaction as the claim.
+        # rotation modulus; on a win the slot's cursor is advanced to ``waiter_class`` in the
+        # same transaction as the claim.
 
         parameters = {
             "owner": owner,
@@ -8564,12 +8646,13 @@ def register_lakeflow_source(spark):
             cursor.execute(_ACQUIRE_SLOT, parameters)
             row = cursor.fetchone()
             if row is not None:
-                # Advance the rotation cursor to this class inside the same transaction as the
-                # claim, so the next grant rotates past it. Best-effort ordering only -- a lost
-                # advance under a race just repeats a class, never over-issues a slot.
+                # Advance the slot's rotation cursor to this class inside the same transaction as
+                # the claim, so the slot's next grant rotates past it. Best-effort ordering only --
+                # a lost advance just repeats a class, never over-issues a slot.
+                slot_id, served = int(row[0]), int(waiter_class)
                 cursor.execute(
                     _ADVANCE_RR_CURSOR,
-                    {"namespace": namespace, "waiter_class": int(waiter_class)},
+                    {"namespace": namespace, "slot_id": slot_id, "waiter_class": served},
                 )
         connection.commit()
         if row is None:
@@ -8618,6 +8701,11 @@ def register_lakeflow_source(spark):
         # the ticket no longer exists (it was reaped after a stall longer than
         # ``waiter_ttl``): acquisition only ever grants to a live ticket, so the caller must
         # enqueue a fresh one.
+        #
+        # The renewal commits before the reap. In one transaction, two waiters past the TTL
+        # renewing at once each held their own row and then waited on the other's, still
+        # stale to them: a deadlock that rolled one renewal back, and the other reap then took
+        # that live ticket.
 
         with connection.cursor() as cursor:
             cursor.execute(
@@ -8625,6 +8713,8 @@ def register_lakeflow_source(spark):
                 {"namespace": namespace, "ticket_id": int(ticket_id)},
             )
             renewed = cursor.fetchone() is not None
+        connection.commit()
+        with connection.cursor() as cursor:
             cursor.execute(
                 _REAP_WAITERS,
                 {"namespace": namespace, "waiter_ttl": float(waiter_ttl)},
@@ -9039,12 +9129,49 @@ def register_lakeflow_source(spark):
     """
     )
 
+    # A stale activity record goes once nothing the two deletes before it would take for it is
+    # left: a record of its pipeline, or of a table no active pipeline reads, created since the
+    # cutoff. Activity is touched at most once a touch interval, so the records of a pipeline's
+    # last day can be newer than its last touch, and the cutoff can pass between the two: gone
+    # with the activity those records were kept by, no later collection took them.
     _DELETE_STALE_ACTIVITY = _sql(
+        """
+    DELETE FROM state_records AS activity
+    WHERE activity.namespace = %(namespace)s
+      AND activity.record_type = 'table-activity'
+      AND (activity.record->>'last_used_at')::double precision < %(cutoff_epoch)s
+      AND NOT EXISTS (
+        SELECT 1 FROM state_records AS target
+        WHERE target.namespace = activity.namespace
+          AND target.record_type NOT IN ('table-activity', 'state-gc')
+          AND target.record_key LIKE activity.record->>'table_prefix' || '/%%'
+          AND target.created_at >= to_timestamp(%(cutoff_epoch)s)
+          AND (target.record->>'scope' LIKE activity.record->>'pipeline_id' || '_@_%%'
+            OR target.record_key IN (
+              activity.record->>'table_prefix' || '/delete-floor/'
+                || (activity.record->>'pipeline_id'),
+              activity.record->>'table_prefix' || '/own-start/'
+                || (activity.record->>'pipeline_id'))
+            OR NOT EXISTS (
+              SELECT 1 FROM state_records AS active
+              WHERE active.namespace = target.namespace
+                AND active.record_type = 'table-activity'
+                AND (active.record->>'last_used_at')::double precision >= %(cutoff_epoch)s
+                AND target.record_key LIKE active.record->>'table_prefix' || '/%%'))
+      )
+    RETURNING activity.record_key
+    """
+    )
+
+    # An update's staging-sweep claim (claim_staging_sweep): one a pipeline update, under a key
+    # of its own, so none is claimed twice and none was ever deleted. Taken once it has been due
+    # for the retention: a claim taken again since is due later.
+    _DELETE_EXPIRED_STAGING_SWEEPS = _sql(
         """
     DELETE FROM state_records
     WHERE namespace = %(namespace)s
-      AND record_type = 'table-activity'
-      AND (record->>'last_used_at')::double precision < %(cutoff_epoch)s
+      AND record_type = 'staging-sweep'
+      AND (record->>'next_run_at')::double precision < %(cutoff_epoch)s
     RETURNING record_key
     """
     )
@@ -9434,7 +9561,7 @@ def register_lakeflow_source(spark):
     WHERE namespace = %(namespace)s
       AND record_type = 'cdc-spill-run'
       AND record_key LIKE %(record_key_pattern)s
-      AND COALESCE(record->>'commit_lsn', record->>'begin_lsn')::numeric > %(start_lsn)s
+      AND (record->>'commit_lsn' IS NULL OR (record->>'commit_lsn')::numeric > %(start_lsn)s)
     RETURNING record_key
     """
     )
@@ -9444,8 +9571,9 @@ def register_lakeflow_source(spark):
         connection: Any, namespace: str, runs_prefix: str, channels: list[str], start_lsn: int
     ) -> int:
         # Docstring: Take ``channels`` off as finished for the spilled runs under ``runs_prefix``
-        # (a table's spill prefix and scope) that committed above ``start_lsn`` (or began there,
-        # the commit unknown); return how many.
+        # (a table's spill prefix and scope) that committed above ``start_lsn``, or whose commit
+        # was never recorded (the poll writes it best effort: one begun at or below the start may
+        # have committed past it); return how many.
         #
         # A channel started again below a run it had finished (a full refresh from an older
         # extract, a delete reader sent back below a full refresh's own start) reads the run's
@@ -9641,6 +9769,7 @@ def register_lakeflow_source(spark):
                 _DELETE_STALE_PIPELINE_STATE,
                 _DELETE_UNUSED_TABLE_STATE,
                 _DELETE_STALE_ACTIVITY,
+                _DELETE_EXPIRED_STAGING_SWEEPS,
             ):
                 cursor.execute(statement, parameters)
                 deleted += len(cursor.fetchall())
@@ -10619,7 +10748,7 @@ def register_lakeflow_source(spark):
                 if len(literal) > 32767:
                     raise ValueError("Informix DECIMAL parameter exceeds SQL literal bound")
             elif isinstance(value, datetime):
-                # A decoded year-1 value carries UTC (see cdc_protocol's datetime rendering):
+                # A decoded year-1 or year-9999 value carries UTC (see cdc_protocol):
                 # an Informix DATETIME has no zone, so UTC is its wall clock. Any other
                 # zone is not one the connector made.
                 if value.tzinfo is not None:
@@ -11258,7 +11387,8 @@ def register_lakeflow_source(spark):
         return ({mapping.get(key, key): value for key, value in row.items()} for row in rows)
 
 
-    _ROW_FILTER_LIKE_CACHE: dict[tuple[str, str], re.Pattern] = {}
+    # Compiled LIKE patterns of row filters, by (pattern, escape): each run between % signs.
+    _ROW_FILTER_LIKE_CACHE: dict[tuple[str, str], tuple[tuple[re.Pattern, int], ...]] = {}
 
 
     def _transform_may_null(operand: str | tuple) -> bool:
@@ -11309,31 +11439,60 @@ def register_lakeflow_source(spark):
         return _operand_kind(operand[2][0], kinds) if result == "same" else result
 
 
-    def _row_filter_like(pattern: str, escape: str) -> re.Pattern:
-        # Docstring: Compile a LIKE pattern (trailing blanks already removed) to a regex.
+    def _row_filter_like(pattern: str, escape: str) -> tuple[tuple[re.Pattern, int], ...]:
+        # Docstring: Compile a LIKE pattern (trailing blanks already removed) to its segments.
+        #
+        # One fixed-width regex, and its width, per run between unescaped % signs; _ is any one
+        # character. As one regex, each % a ``.*``, a value the pattern did not match
+        # backtracked in time growing as its length to the count of % signs: '%%%%%%%%%%b'
+        # took 891 s on 60 characters. _row_filter_like_matches places the segments instead.
 
         key = (pattern, escape)
         compiled = _ROW_FILTER_LIKE_CACHE.get(key)
         if compiled is None:
-            parts = []
+            segments: list[list[str]] = [[]]
             index = 0
             while index < len(pattern):
                 character = pattern[index]
                 if character == escape:
                     index += 1
-                    parts.append(re.escape(pattern[index]))
+                    segments[-1].append(re.escape(pattern[index]))
                 elif character == "%":
-                    parts.append(".*")
+                    segments.append([])
                 elif character == "_":
-                    parts.append(".")
+                    segments[-1].append(".")
                 else:
-                    parts.append(re.escape(character))
+                    segments[-1].append(re.escape(character))
                 index += 1
-            compiled = re.compile("".join(parts), re.DOTALL)
+            compiled = tuple((re.compile("".join(parts), re.DOTALL), len(parts)) for parts in segments)
             if len(_ROW_FILTER_LIKE_CACHE) >= 256:
                 _ROW_FILTER_LIKE_CACHE.clear()
             _ROW_FILTER_LIKE_CACHE[key] = compiled
         return compiled
+
+
+    def _row_filter_like_matches(pattern: str, escape: str, text: str) -> bool:
+        # Docstring: Whether ``text`` (trailing blanks removed) matches the LIKE pattern.
+        #
+        # The first segment must match the start and the last the end; each one between is
+        # taken at its leftmost place after the one before it. Leftmost is never worse: a
+        # later segment has at least as much text left. Each search is linear in the text.
+
+        segments = _row_filter_like(pattern, escape)
+        first, first_width = segments[0]
+        if len(segments) == 1:
+            return first.fullmatch(text) is not None
+        last, last_width = segments[-1]
+        tail = len(text) - last_width
+        if tail < first_width or first.match(text) is None or last.match(text, tail) is None:
+            return False
+        position = first_width
+        for segment, _width in segments[1:-1]:
+            found = segment.search(text, position, tail)
+            if found is None:
+                return False
+            position = found.end()
+        return True
 
 
     def _row_filter_compare(value: Any, op: str, literal: Any, kind: str | None) -> bool:
@@ -11343,7 +11502,7 @@ def register_lakeflow_source(spark):
             width = max(len(value), len(literal))
             value, literal = value.ljust(width), literal.ljust(width)
         elif kind == "timestamp" and isinstance(value, datetime) and value.tzinfo is not None:
-            # The decoder tags year-1 values UTC only so PySpark accepts them.
+            # The decoder tags year-1 and year-9999 values UTC only so PySpark accepts them.
             value = value.replace(tzinfo=None)
         elif kind == "float":
             # As Informix compares: the literal read as a double, against the value's.
@@ -11397,7 +11556,7 @@ def register_lakeflow_source(spark):
             hit = any(_row_filter_compare(value, "=", literal[1], kind) for literal in node[3])
             return hit != node[2]
         if tag == "like":
-            hit = _row_filter_like(node[3][1], node[4]).fullmatch(str(value).rstrip(" ")) is not None
+            hit = _row_filter_like_matches(node[3][1], node[4], str(value).rstrip(" "))
             return hit != node[2]
         inside = _row_filter_compare(value, ">=", node[3][1], kind) and _row_filter_compare(
             value, "<=", node[4][1], kind
@@ -11434,12 +11593,18 @@ def register_lakeflow_source(spark):
         return consumer
 
 
-    def _row_filter_predicate(table: Table, encoding: str = "latin-1") -> tuple | None:
+    def _row_filter_predicate(
+        table: Table, encoding: str = "latin-1", snapshot_filter: str | None = None
+    ) -> tuple | None:
         # Docstring: ``table``'s parsed row_filter with what evaluating it needs -- each
         # column's kind and, for functions, the CHAR widths to re-pad and the byte encoding
         # LENGTH counts in -- ready for :func:`_row_filter_matches`, or None without a filter.
+        #
+        # ``snapshot_filter``, a snapshot.filter in row_filter's grammar, is ANDed in: the
+        # serves of a snapshot.source extract, where no query applies it.
 
-        if table.row_filter is None:
+        filters = [text for text in (table.row_filter, snapshot_filter) if text]
+        if not filters:
             return None
         kinds = {column.name: _row_filter_kind(column) for column in table.columns}
         pad = {
@@ -11447,7 +11612,9 @@ def register_lakeflow_source(spark):
             for column in table.columns
             if column.type_name in {"CHAR", "NCHAR"} and column.length
         }
-        return _parse_row_filter(table.row_filter), kinds, {"pad": pad, "encoding": encoding}
+        trees = tuple(_parse_row_filter(text) for text in filters)
+        tree = trees[0] if len(trees) == 1 else ("and", trees)
+        return tree, kinds, {"pad": pad, "encoding": encoding}
 
 
     def _validated_volume_location(location: str, option_name: str, options: dict[str, str]) -> str:
@@ -11884,6 +12051,13 @@ def register_lakeflow_source(spark):
                 if self.pending_before is None:
                     # 136: AFTER_UPDATE without BEFORE_UPDATE in transaction {}
                     raise InformixError(_m(136, self.tx_id))
+                if self.pending_before.get("table") != record.get("table"):
+                    # Informix writes an UPDATE's two images together: merged, another table's
+                    # before-image made a wrong-row UPDATE of this one.
+                    # 508: AFTER_UPDATE of {} in transaction {} follows a BEFORE_UPDATE of {}
+                    raise InformixError(
+                        _m(508, record.get("table"), self.tx_id, self.pending_before.get("table"))
+                    )
                 merged = dict(record)
                 merged["op"] = "UPDATE"
                 merged["before"] = self.pending_before.get("before", self.pending_before.get("row"))
@@ -11901,6 +12075,11 @@ def register_lakeflow_source(spark):
                 self.pending_before = None
                 self.records.append(merged)
                 return
+            if self.pending_before is not None:
+                # A change between an UPDATE's images: the before-image would pair with a later
+                # after-image, another row's.
+                # 135: Unpaired BEFORE_UPDATE in transaction {}
+                raise InformixError(_m(135, self.tx_id))
             self.records.append(record)
 
         def discard(self, lsn: int) -> None:
@@ -12162,10 +12341,11 @@ def register_lakeflow_source(spark):
                     "ops": set(),
                 }
             # A capture label is the table's place in one shard's capture list: the other
-            # channel's shard can list it elsewhere, and both write the same pages.
-            part["rows"].append(
-                {key: value for key, value in record.items() if key not in ("label", "capture_label")}
-            )
+            # channel's shard can list it elsewhere, and both write the same pages. A TRUNCATE's
+            # user_id is its label too: its header carries the label where a change's carries
+            # the user.
+            dropped = ("label", "capture_label", "user_id" if record["op"] == "TRUNCATE" else "")
+            part["rows"].append({key: value for key, value in record.items() if key not in dropped})
             part["ops"].add(record["op"])
             part["last"] = int(record["lsn"])
             began = part["live"] is None
@@ -12850,6 +13030,9 @@ def register_lakeflow_source(spark):
             self.caught_up = False
             self.open_begins: dict[str, int | None] = {}
             self.open_floor: int | None = None
+            # Each table's open floor: that of the last read that took it at least as far as
+            # the commits its buffer holds (see ingest).
+            self.open_floors: dict[str, int | None] = {}
             self.ready = False
             # daemon configuration, set by the first subscriber
             self.reader_factory: Callable[[], Any] | None = None
@@ -13081,7 +13264,7 @@ def register_lakeflow_source(spark):
                     open_begin=self.open_begins.get(identity),
                     reached_lsn=self.reached_lsn if caught_up else None,
                     read_start_lsn=self.read_start_lsn if caught_up else None,
-                    open_floor=self.open_floor,
+                    open_floor=self.open_floors.get(identity),
                 )
 
         def throttled_locked(self) -> bool:
@@ -13123,7 +13306,14 @@ def register_lakeflow_source(spark):
 
         def _evict_locked(self, identity):
             self.subscribers.pop(identity, None)
-            for store in (self.buffers, self.cursors, self.examined, self.schema, self.open_begins):
+            for store in (
+                self.buffers,
+                self.cursors,
+                self.examined,
+                self.schema,
+                self.open_begins,
+                self.open_floors,
+            ):
                 store.pop(identity, None)
             if not self.subscribers:
                 # Where the last read left the tables that went: the next to come starts from
@@ -13156,6 +13346,48 @@ def register_lakeflow_source(spark):
                     if not self._covered(entry) and unreadable(int(entry["floor"])):
                         self._evict_locked(identity)  # recomputes the restart
                 return self.shared_restart
+
+        def _note_open_state(self, raw, buffer, schema_map, stale, global_open) -> None:
+            # Docstring: Record, for each table the read took to its commits, the transactions
+            # it saw open: the BEGIN of each that showed the table a change, and the read's
+            # floor (see ingest). Called under the shard's condition.
+
+            last = max((int(record["lsn"]) for record in raw if "lsn" in record), default=None)
+            for identity, sub in self.subscribers.items():
+                if (
+                    identity not in schema_map
+                    or identity in stale
+                    or last is None
+                    or last < self.cursors.get(identity, 0)
+                ):
+                    # A read that did not capture the table, or stopped short of the commits
+                    # it holds (one sent back over the backlog for a table joining below):
+                    # what it saw open belongs to an earlier place in the log. Served beside
+                    # those commits, one at 150 went out with nothing open while a
+                    # transaction begun at 120 was, and the table's checkpoint restarted above
+                    # that transaction's changes; or an old transaction still open at the
+                    # read's end sent the table's restart back by hours. The table keeps the
+                    # open state of the read that took it to its commits.
+                    continue
+                begins = [
+                    item.begin_lsn
+                    for item in buffer.open.values()
+                    if any(
+                        _record_matches(record, sub["table"])
+                        for record in itertools.chain(
+                            item.records,
+                            item.spilling,
+                            # An UPDATE's before image, its after image not read yet.
+                            () if item.pending_before is None else (item.pending_before,),
+                        )
+                    )
+                ]
+                self.open_begins[identity] = min(begins) if begins else None
+                # Each table's open BEGIN counts only the transactions that have shown it a
+                # change; one cut off by the poll can hold more, of any table, past where the
+                # read stopped. The restart a table checkpoints stays below all of them.
+                self.open_floors[identity] = global_open
+            self.open_floor = global_open
 
         def ingest(self, raw, schema_map, min_lsn, current_lsn, read_start, captures=None, after=None):
             # Docstring: Assemble one read's records into transactions, fan them out per table, and
@@ -13245,26 +13477,7 @@ def register_lakeflow_source(spark):
                 self.read_position = advanced
                 if candidates:
                     self.shared_restart = min(candidates)
-                open_begins: dict[str, int | None] = {}
-                for identity, sub in self.subscribers.items():
-                    begins = [
-                        item.begin_lsn
-                        for item in buffer.open.values()
-                        if any(
-                            _record_matches(record, sub["table"])
-                            for record in itertools.chain(
-                                item.records,
-                                item.spilling,
-                                # An UPDATE's before image, its after image not read yet.
-                                () if item.pending_before is None else (item.pending_before,),
-                            )
-                        )
-                    ]
-                    open_begins[identity] = min(begins) if begins else None
-                # Each table's open BEGIN counts only the transactions that have shown it a
-                # change; one cut off by the poll can hold more, of any table, past where the
-                # read stopped. The restart a table checkpoints stays below all of them.
-                self.open_begins, self.open_floor = open_begins, global_open
+                self._note_open_state(raw, buffer, schema_map, stale, global_open)
                 self.schema = dict(schema_map)
                 self.min_lsn = min_lsn
                 # current_lsn was sampled before the read, which can then reach further, into the
@@ -13720,6 +13933,7 @@ def register_lakeflow_source(spark):
                         # Its consumer falls back to a direct read, which reports the error;
                         # evicting it keeps its floor from pinning the shared restart.
                         shard.evict(identity)
+                    _refuse_captures_gone(shard, subscribers, schema_map)
                     min_lsn = reader._bridge.minimum_lsn()
                     current_lsn = reader._bridge.current_lsn()
                     # Taken after the evictions (before them, the restart was still an evicted
@@ -13772,6 +13986,31 @@ def register_lakeflow_source(spark):
                         shard.condition.wait(timeout=_SHARED_CDC_IDLE_POLL_SECONDS)
         finally:
             _close_shared_cdc_reader(reader)
+
+
+    def _refuse_captures_gone(shard: _SharedCdcShard, subscribers, schema_map) -> None:
+        # Docstring: Leave to its own direct read a table whose capture names a column its
+        # catalog no longer has (dropped, or renamed), and refuse it that capture again.
+        #
+        # Informix refuses such a capture, which failed the read for every table, every second,
+        # while the consumer still brought it: only a change found under a capture (32) was
+        # traced to its table. Its direct read reports or takes the change; a new capture is
+        # taken as ever.
+
+        for identity, table in schema_map.items():
+            capture = subscribers[identity]["capture"]
+            live = {column.name for column in table.columns if column.cdc_supported}
+            if set(capture.get("columns") or ()) - live:
+                # 507: Shared CDC shard leaves {} to direct reads: its capture names columns the
+                # table no longer has ({})
+                logging.getLogger(__name__).warning(
+                    _m(507, identity, ", ".join(sorted(set(capture["columns"]) - live)))
+                )
+                with shard.condition:
+                    entry = shard.subscribers.get(identity)
+                    if entry is not None and entry["capture"] == capture:
+                        shard.refused[identity] = capture
+                        shard.evict(identity)  # the condition's lock is reentrant
 
 
     def _refuse_changed_capture(
@@ -14197,13 +14436,20 @@ def register_lakeflow_source(spark):
                 "listener": listener,
                 "reader_factory": reader_factory,
             }
-        _shared_cdc_shard(key, reader_factory=reader_factory, **config)
-        threading.Thread(
-            target=_host_shard_accept,
-            args=(endpoints, key, listener, authkey),
-            daemon=True,
-            name=f"informix-host-shard-{key[-2]}-{key[-1]}",
-        ).start()
+        try:
+            _shared_cdc_shard(key, reader_factory=reader_factory, **config)
+            threading.Thread(
+                target=_host_shard_accept,
+                args=(endpoints, key, listener, authkey),
+                daemon=True,
+                name=f"informix-host-shard-{key[-2]}-{key[-1]}",
+            ).start()
+        except BaseException:
+            # A thread that could not start (out of threads or memory) left the lock and a
+            # listener nobody accepted on: this process took itself for the leader at every
+            # later poll, and each follower waited out its timeout each poll.
+            _host_shard_stop_leading(endpoints, key)
+            raise
         # 147: Process {} leads host-shared CDC shard {}-{}
         logging.getLogger(__name__).info(_m(147, os.getpid(), key[-2], key[-1]))
         return True
@@ -14218,9 +14464,8 @@ def register_lakeflow_source(spark):
         import multiprocessing.connection
         import socket
 
-        with endpoints.lock:
-            guard = endpoints.client_locks.setdefault(key, threading.Lock())
-        with guard:
+        guard = _host_shard_client_lock(endpoints, key)
+        try:
             connection = endpoints.clients.get(key)
             if connection is None:
                 _lock_path, socket_path, key_path = endpoints.paths(key)
@@ -14254,6 +14499,27 @@ def register_lakeflow_source(spark):
                 except OSError:
                     pass
                 raise
+        finally:
+            guard.release()
+
+
+    def _host_shard_client_lock(endpoints: _HostShardEndpoints, key: tuple) -> threading.Lock:
+        # Docstring: Take the lock that orders this process's requests on ``key``'s connection,
+        # and return it held.
+        #
+        # The one registered once it is held: another scope's cleanup can take a lock out while
+        # a request waits on it (_host_shard_forget_other_scopes). Gone, the waiter puts it back;
+        # replaced, it takes the new one. Going on under the lock taken out, the next request
+        # made a lock of its own, and the two sent and received on one socket at once.
+
+        while True:
+            with endpoints.lock:
+                guard = endpoints.client_locks.setdefault(key, threading.Lock())
+            guard.acquire()
+            with endpoints.lock:
+                if endpoints.client_locks.setdefault(key, guard) is guard:
+                    return guard
+            guard.release()
 
 
     def _host_shard_forget_other_scopes(
@@ -14391,6 +14657,14 @@ def register_lakeflow_source(spark):
         if payload is None:
             return None
         view = _unwire_view(payload)
+        if view.table.native_identity != identity:
+            # Another table's reply: mirrored, its last commit was what the next poll told the
+            # leader this table held, and this table's own commits below it never came.
+            # 151: Host-shared CDC shard {}-{} leader refused a poll ({}); reading directly
+            logging.getLogger(__name__).warning(
+                _m(151, key[-2], key[-1], f"a reply for {view.table.native_identity}")
+            )
+            return None
         committed = [tx for tx in held if tx.commit_lsn > commit] + view.committed
         with endpoints.lock:
             endpoints.mirrors[(key, identity, owner)] = (commit, floor, capture, tuple(committed))
@@ -15696,6 +15970,9 @@ def register_lakeflow_source(spark):
         # takes them. A final unterminated record is yielded. An empty extract (gzip of no
         # rows) yields nothing. A file that ends inside a member fails (478): zlib checks a
         # member's CRC and length only at its trailer, and gives a cut one's rows without error.
+        # Each window decompresses at most ``chunk_bytes`` at a time: decompressed whole, a
+        # .unl window a hundredfold smaller than its text held all of it, and all its records,
+        # while a record-window batch paused between microbatches.
 
         decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
         offset = 0
@@ -15714,21 +15991,24 @@ def register_lakeflow_source(spark):
                     in_member = bool(compressed)
                     if not in_member:
                         break
-                tail += decompressor.decompress(compressed)
+                while True:
+                    piece = decompressor.decompress(compressed, chunk_bytes)
+                    records, tail = _unl_split_records(tail + piece, escape)
+                    yield from records
+                    compressed = decompressor.unconsumed_tail
+                    # A full piece with no input left may still have output held in zlib.
+                    if decompressor.eof or (not compressed and len(piece) < chunk_bytes):
+                        break
                 if not decompressor.eof:
                     break
                 # Member finished; its leftover bytes begin the next concatenated member.
                 compressed = decompressor.unused_data
                 decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
                 in_member = False
-            records, tail = _unl_split_records(tail, escape)
-            yield from records
         if in_member:
             # 478: gzip snapshot file {} ends inside a compressed member, before its trailer: the
             # file is cut short (an incomplete copy or upload); replace it with the whole extract
             raise InformixError(_m(478, path))
-        records, tail = _unl_split_records(tail, escape)
-        yield from records
         if tail:
             yield tail
 
@@ -16936,10 +17216,10 @@ def register_lakeflow_source(spark):
             cdc_timeout = float(
                 self.options.get("cdc.read.timeout.seconds", str(_DEFAULT_CDC_READ_TIMEOUT_SECONDS))
             )
-            if set_socket_timeout is not None:
-                set_socket_timeout(max(float(previous_socket_timeout or 30), cdc_timeout))
 
             try:
+                if set_socket_timeout is not None:
+                    set_socket_timeout(max(float(previous_socket_timeout or 30), cdc_timeout))
                 server_row = self.transport.execute(
                     "SELECT env_value FROM sysmaster:sysenv WHERE env_name='INFORMIXSERVER'"
                 )[0]
@@ -17024,8 +17304,12 @@ def register_lakeflow_source(spark):
             # any failure alongside a real primary error, is still surfaced.
 
             cleanup_errors = []
+            # A lease lost meanwhile: the slot is another reader's, so the session asks the server
+            # nothing more. Its transport is closed for the loss, and the CDC session ends with it.
+            lease_lost = getattr(self, "_connection_lease_lost", None)
+            lost = lease_lost is not None and lease_lost.is_set()
             # A failed primary call that closed the client ended the CDC session with it.
-            if started and not _transport_closed(self.transport):
+            if started and not lost and not _transport_closed(self.transport):
                 try:
                     _expect_zero(
                         self.transport.execute(
@@ -17036,7 +17320,7 @@ def register_lakeflow_source(spark):
                     )
                 except Exception as error:
                     cleanup_errors.append(error)
-            if not _transport_closed(self.transport):
+            if not lost and not _transport_closed(self.transport):
                 # A failed call closes the SQLI connection, and the CDC session ends with it:
                 # cdc_closesess would then fail only for want of a connection.
                 try:
@@ -17339,19 +17623,21 @@ def register_lakeflow_source(spark):
                 execute_command("BEGIN WORK")
             set_socket_timeout = getattr(self.transport, "set_socket_timeout", None)
             previous_socket_timeout = getattr(self.transport, "socket_timeout", None)
-            if set_socket_timeout is not None:
-                set_socket_timeout(
-                    max(
-                        float(previous_socket_timeout or 30),
-                        float(
-                            self.options.get(
-                                "snapshot.read.timeout.seconds",
-                                str(_DEFAULT_SNAPSHOT_READ_TIMEOUT_SECONDS),
-                            )
-                        ),
-                    )
-                )
             try:
+                # Inside the try: raised before it, the BEGIN WORK above stayed open and the
+                # client kept whichever timeout was set for every later connection.
+                if set_socket_timeout is not None:
+                    set_socket_timeout(
+                        max(
+                            float(previous_socket_timeout or 30),
+                            float(
+                                self.options.get(
+                                    "snapshot.read.timeout.seconds",
+                                    str(_DEFAULT_SNAPSHOT_READ_TIMEOUT_SECONDS),
+                                )
+                            ),
+                        )
+                    )
                 yield execute_command
                 execute_command("COMMIT WORK")
             except BaseException as primary_error:
@@ -17709,7 +17995,14 @@ def register_lakeflow_source(spark):
             # Tests and injected bridges built with ``object.__new__`` already
             # supply a ready transport and intentionally bypass ``__init__``.
             if getattr(self, "_connected", True):
-                return
+                transport = getattr(self, "transport", None)
+                if not (self.__dict__.get("_connected") and _transport_closed(transport)):
+                    return
+                # The client closed itself under a call that returned: a command done and then
+                # SQ_EXIT, the server ending the session. Taken for connected, the next query
+                # failed, "session is not open", where a caller without a reconnect loop gave up.
+                # Connected again, the slot kept, as after reset_transport.
+                self.reset_transport()
             with self._connect_lock:
                 if self._connected:
                     return
@@ -17765,6 +18058,10 @@ def register_lakeflow_source(spark):
                             )
                 try:
                     self._connect_transport()
+                    if _transport_closed(self.transport):
+                        # A setup command the server ended the session after (SQ_EXIT): a lost
+                        # connection, not one ready.
+                        raise SqliTransportError("Informix ended the SQLI session during setup")
                     self._connected = True
                 except Exception:
                     # The session may be open already: a check after the login failed. Not
@@ -18591,6 +18888,7 @@ def register_lakeflow_source(spark):
                     # here, or the next read's first operation would fail on it before it
                     # could claim a slot.
                     lease_lost = getattr(self, "_connection_lease_lost", None)
+                    lost = lease_lost is not None and lease_lost.is_set()
                     if lease_lost is not None:
                         lease_lost.clear()
                     self._lease_loss_unseen = False
@@ -18601,9 +18899,11 @@ def register_lakeflow_source(spark):
                     # Publish the backlog hint here: this is the last point at which
                     # the connection is still live *and* the slot is still held, which
                     # is exactly the position a waiter cannot reach. Advisory, so it
-                    # must never turn a completed read into a failed one.
+                    # must never turn a completed read into a failed one. Not with the lease
+                    # lost: the slot is another reader's, and the hint's read of the current
+                    # LSN was a query outside max.concurrent.connections.
                     slot = getattr(self, "_connection_slot", None)
-                    if slot is not None:
+                    if slot is not None and not lost:
                         self._publish_connection_backlog_hint()
                     try:
                         close = getattr(self.transport, "close", None)
@@ -20511,20 +20811,24 @@ def register_lakeflow_source(spark):
                     break
                 key_reads += 1
                 before = max(bridge.boundary_lsn(), last_commit)
-                read = {
-                    key: [
+                read = {}
+                for key, values in doubt.items():
+                    rows = (
+                        null_rows()
+                        if values is None
+                        else bridge.key_rows(table.identity, names, keys, values, isolation)
+                    )
+                    read[key] = [
                         (
                             token(row),
                             _index_scan_row_key(row, table, options) if table.primary_keys else None,
                         )
-                        for row in (
-                            null_rows()
-                            if values is None
-                            else bridge.key_rows(table.identity, names, keys, values, isolation)
-                        )
+                        for row in rows
                     ]
-                    for key, values in doubt.items()
-                }
+                    if self._drain_progress is not None:
+                        # A query a key: without word of each, many keys in doubt outlasted the
+                        # drain's watchdog, and it was failed as hung (280).
+                        self._drain_progress()
                 after = bridge.current_lsn()
                 read_at = clock()
                 # As at the scan's end: the wait for proof is bounded, and a change it misses
@@ -22305,11 +22609,15 @@ def register_lakeflow_source(spark):
                         )
                 # Keyed by the option alone where the catalog gives no key, as the read's own
                 # override marks it (_apply_primary_key_override): unmarked, a keyless table
-                # with snapshot.scan=keyset(...) failed the delete flow's first check (432).
+                # with snapshot.scan=keyset(...) failed the delete flow's first check (432). Only
+                # the option's: a promoted nullable index is the table's own key to the read, which
+                # refuses keyset(...) with it, and marked here the check passed it and the delete
+                # flow waited on an upsert reader that failed.
                 cached = replace(
                     cached,
                     primary_keys=key,
-                    key_only_from_option=cached.key_only_from_option or not cached.primary_keys,
+                    key_only_from_option=cached.key_only_from_option
+                    or (override is not None and not cached.primary_keys),
                 )
                 _ensure_selected_keys(cached)
                 _ensure_materializable(cached, self._with_connection_scan(table_options))
@@ -23459,7 +23767,9 @@ def register_lakeflow_source(spark):
             commit_time = self._resolve_unl_commit_time(
                 self._table_snapshot_source(table_options) or ""
             )
-            predicate = _row_filter_predicate(table, self._source_encoding(table_options))
+            predicate = _row_filter_predicate(
+                table, self._source_encoding(table_options), _snapshot_filter(table_options)
+            )
             shaped = (
                 _shape_unl_record(
                     raw,
@@ -23495,7 +23805,9 @@ def register_lakeflow_source(spark):
             delimiter, escape = self._unl_field_format(options)
             escape_byte = _unl_escape_byte(escape, encoding)
             commit_time = self._resolve_unl_commit_time(source)
-            predicate = _row_filter_predicate(table, self._source_encoding(options))
+            predicate = _row_filter_predicate(
+                table, self._source_encoding(options), _snapshot_filter(options)
+            )
             for path in files:
                 size = os.path.getsize(path)
                 if not size:
@@ -23571,8 +23883,11 @@ def register_lakeflow_source(spark):
             raw_commit_time = partition.get("commit_time")
             commit_time = None if raw_commit_time is None else int(raw_commit_time)
             # The filter counts LENGTH in the connection's DB_LOCALE here as on the driver; the
-            # connection options travel with the pickled connector, the catalog does not.
-            predicate = _row_filter_predicate(table, self._source_encoding(table_options))
+            # connection options travel with the pickled connector, the catalog does not. The
+            # snapshot.filter rides the descriptor as the row_filter does.
+            predicate = _row_filter_predicate(
+                table, self._source_encoding(table_options), partition.get("snapshot_filter")
+            )
             read_chunk = _unl_split_read_chunk(partition)
             start = int(partition["start_byte"])
             end = int(partition["end_byte"])
@@ -23682,6 +23997,7 @@ def register_lakeflow_source(spark):
             files_api = self._staging_transport()
             token = files_api._credential.bearer() if files_api is not None else None
             host = files_api._host if files_api is not None else None
+            snapshot_filter = _snapshot_filter(table_options)
             descriptors: list[dict] = []
             for path, start_byte, end_byte, is_gzip in all_splits[start_split:end_split]:
                 descriptor = {
@@ -23699,6 +24015,7 @@ def register_lakeflow_source(spark):
                         else {"selected": [column.name for column in table.columns]}
                     ),
                     **({} if table.row_filter is None else {"row_filter": table.row_filter}),
+                    **({} if snapshot_filter is None else {"snapshot_filter": snapshot_filter}),
                     # For the NULL key check the driver's paths make (_refuse_null_key).
                     **({"primary_keys": list(table.primary_keys)} if table.primary_keys else {}),
                     "snapshot_lsn": snapshot_lsn,
@@ -24000,16 +24317,21 @@ def register_lakeflow_source(spark):
         return SqliTransportError("Informix ended the SQLI session (SQ_EXIT)")
 
 
-    _NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+    # IPv6 prefixes whose addresses carry an IPv4 address in their last 32 bits: NAT64's, SIIT's
+    # IPv4-translated one (RFC 2765) and the old IPv4-compatible one. Python takes them all for
+    # global addresses whatever the IPv4 address they carry.
+    _IPV4_EMBEDDING_PREFIXES = tuple(
+        ipaddress.ip_network(prefix) for prefix in ("64:ff9b::/96", "::ffff:0:0:0/96", "::/96")
+    )
 
 
     def _public_destination(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
         # Docstring: Whether a redirect may reach ``address`` without its own allow-list entry.
-        # Python takes multicast, IPv6 site-local and NAT64 addresses for global ones; a NAT64
-        # address is judged by the IPv4 address it carries (one of the instance metadata
-        # endpoint, say).
+        # Python takes multicast, IPv6 site-local, NAT64 and other IPv4-carrying addresses for
+        # global ones; one that carries an IPv4 address is judged by it (the instance metadata
+        # endpoint's, say).
 
-        if address.version == 6 and address in _NAT64_PREFIX:
+        if address.version == 6 and any(address in prefix for prefix in _IPV4_EMBEDDING_PREFIXES):
             address = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
         return (
             address.is_global
@@ -24474,8 +24796,12 @@ def register_lakeflow_source(spark):
             if not math.isfinite(timeout) or timeout <= 0:
                 raise ValueError("socket timeout must be finite and positive")
             self.socket_timeout = timeout
-            if self._socket is not None:
-                self._socket.settimeout(timeout)
+            # Read once: an abrupt close on a lost lease's heartbeat clears it between a check and
+            # its use. A socket closed under the call takes no timeout, and needs none.
+            sock = self._socket
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.settimeout(timeout)
 
         def _read_protocol_offer(self) -> bytes:
             if self._input is None:
@@ -25433,15 +25759,20 @@ def register_lakeflow_source(spark):
                 def _spill_to_bound(over: Callable[[], bool]) -> None:
                     # A bound reached before any transaction completed would fail the poll (54)
                     # where a spill makes room: spilled, an open transaction's changes leave
-                    # this poll's records and their bytes. Largest first, as the transaction
-                    # bound spills. Once one has completed, the poll ends there as before.
-                    while (
-                        not completed_transactions
-                        and spill is not None
-                        and over()
-                        and open_transactions.held(open_transactions.largest())
-                    ):
-                        _spill_open(open_transactions.largest())
+                    # this poll's records and their bytes. Largest first by the records it holds
+                    # here, its changes rolled back to a savepoint too, which stay for the spill
+                    # to replay: by its count of live changes, one rolled back to its start
+                    # again and again held 0, filled the poll, and was never spilled. Once one
+                    # has completed, the poll ends there as before.
+                    while not completed_transactions and spill is not None and over():
+                        largest = max(
+                            (tx_id for tx_id in begins if not spill.holds(tx_id)),
+                            key=lambda tx_id: tx_records.get(tx_id, 0),
+                            default=None,
+                        )
+                        if largest is None or tx_records.get(largest, 0) <= 1:  # its BEGIN alone
+                            return
+                        _spill_open(largest)
 
                 def _compact_finished() -> None:
                     # A poll restarted at an old open BEGIN reads again every transaction the
@@ -26337,6 +26668,27 @@ def register_lakeflow_source(spark):
                 return self._confirmed_floor_seed(table, start_offset, table_options)
             return {}, seeded
 
+        def _start_outside_log(
+            self, table, restart_from, bootstrap_lsn, bootstrap_offset, minimum=None, current=None
+        ):
+            # Docstring: A delete bootstrap's answer to a start below the retained log
+            # (``minimum``) or ahead of it (``current``): the schema-node fallback, or for a
+            # channel sent back (477) to one, an error. Outside auto_snapshot no snapshot comes
+            # to replace it: its position back unchanged ended a triggered update's flow at once,
+            # every update, and stalled a continuous one. Its upsert reader fails the same way.
+
+            if not restart_from:
+                return iter(()), self._schema_node_fallback_offset(bootstrap_offset)
+            if current is None:
+                # 283: Restart LSN {} is older than minimum retained LSN {}; resnapshot required
+                raise LogRetentionError(_m(283, bootstrap_lsn, minimum))
+            named, reached = bootstrap_lsn >> 32, current >> 32
+            # 284: Restart LSN {} for '{}' names logical log {}, which is ahead of the source's
+            # current log {}, so the source reinitialized its logical log; this checkpoint can
+            # never be resumed. Run a full refresh; changes committed before the
+            # reinitialization are no longer in the log.
+            raise LogRetentionError(_m(284, bootstrap_lsn, table.exposed_name, named, reached))
+
         def _read_table_deletes_from(
             self,
             table_name: str,
@@ -26484,7 +26836,9 @@ def register_lakeflow_source(spark):
                     logging.getLogger(__name__).warning(
                         _m(202, bootstrap_lsn, table.exposed_name, minimum),
                     )
-                    return iter(()), restart_from or self._schema_node_fallback_offset(bootstrap_offset)
+                    return self._start_outside_log(
+                        table, restart_from, bootstrap_lsn, bootstrap_offset, minimum=minimum
+                    )
                 current = self._bridge.current_lsn()
                 if (bootstrap_lsn >> 32) > (current >> 32):
                     # 203: Informix delete bootstrap boundary {} for '{}' is ahead of the source's
@@ -26493,7 +26847,9 @@ def register_lakeflow_source(spark):
                     logging.getLogger(__name__).warning(
                         _m(203, bootstrap_lsn, table.exposed_name, current),
                     )
-                    return iter(()), restart_from or self._schema_node_fallback_offset(bootstrap_offset)
+                    return self._start_outside_log(
+                        table, restart_from, bootstrap_lsn, bootstrap_offset, current=current
+                    )
                 # The seed is this update's first offset for the flow: see _read_stream.
                 return iter(()), {
                     **_offset(
@@ -27176,7 +27532,7 @@ def register_lakeflow_source(spark):
                 )
                 if driver_window:
                     encoded = self._partition_embedded_rows.pop(
-                        self._partition_offset_key(start_offset), None
+                        self._partition_offset_key(start_offset, end_offset), None
                     )
                     if encoded is None:
                         # Re-planning an uncommitted batch (e.g. after a driver restart):
@@ -27204,7 +27560,9 @@ def register_lakeflow_source(spark):
                     all_splits=splits,
                 )
             batch = self._snapshot_page_batch(table, effective_start, table_options)
-            cached = self._partition_page_batches.pop(self._partition_offset_key(start_offset), None)
+            cached = self._partition_page_batches.pop(
+                self._partition_offset_key(start_offset, end_offset), None
+            )
             checked_by = effective_start
             if batch is None and cached is None:
                 batch = self._bootstrap_page_batch(
@@ -27290,7 +27648,9 @@ def register_lakeflow_source(spark):
             )
             if served is not None:
                 return served
-            encoded = self._partition_embedded_rows.pop(self._partition_offset_key(start_offset), None)
+            encoded = self._partition_embedded_rows.pop(
+                self._partition_offset_key(start_offset, end_offset), None
+            )
             if encoded is None:
                 # F2: a cache miss (Spark re-planning an uncommitted batch after a driver
                 # restart) recomputes the read. The recompute must land on exactly the
@@ -29286,8 +29646,13 @@ def register_lakeflow_source(spark):
             return value == "true"
 
         @staticmethod
-        def _partition_offset_key(start_offset: dict | None) -> str:
-            return json.dumps(start_offset or {}, sort_keys=True)
+        def _partition_offset_key(start_offset: dict | None, end_offset: dict | None) -> str:
+            # Docstring: The key of the rows latest_offset read for get_partitions: their range.
+            # By its start alone, a range planned again from the same start to a later end left
+            # the later read's rows for the first range, and the rows past its end came twice.
+            # Through JSON first, as Spark hands get_partitions the offsets latest_offset gave.
+            span = json.loads(json.dumps([start_offset or {}, end_offset or {}]))
+            return json.dumps(span, sort_keys=True)
 
         @staticmethod
         def _encode_embedded_rows(rows: Iterable[dict[str, Any]]) -> list[Any]:
@@ -29633,7 +29998,7 @@ def register_lakeflow_source(spark):
                 end, rows = self._unl_snapshot_offset(table, table_options, effective_start)
                 if rows is not None:
                     self._partition_embedded_rows.clear()
-                    self._partition_embedded_rows[self._partition_offset_key(start_offset)] = (
+                    self._partition_embedded_rows[self._partition_offset_key(start_offset, end)] = (
                         self._encode_embedded_output(rows, table_options, lambda: table.columns)
                     )
                 return end
@@ -29696,13 +30061,14 @@ def register_lakeflow_source(spark):
             self._partition_page_batches.clear()
             if isinstance(rows, _DeferredStagedPage):
                 # get_partitions serves page 0 from the stage, so the driver never reads it.
-                self._partition_page_batches[self._partition_offset_key(start_offset)] = rows.page_batch
+                key = self._partition_offset_key(start_offset, next_offset)
+                self._partition_page_batches[key] = rows.page_batch
                 return next_offset
 
             def columns():
                 return self._table(table_name, table_options).columns
 
-            self._partition_embedded_rows[self._partition_offset_key(start_offset)] = (
+            self._partition_embedded_rows[self._partition_offset_key(start_offset, next_offset)] = (
                 # A spilled transaction stays on its pages, which get_partitions hands to executors.
                 rows
                 if isinstance(rows, _SpilledRows)
@@ -29844,7 +30210,22 @@ def register_lakeflow_source(spark):
             # Not a copy that follows the stream: its bound rides in one offset with the stream's
             # position, and a bound moved would leave rows the stream dropped to the copy uncopied,
             # or those it kept copied again.
-            if not (replaying or exact) and self._incremental_bound_is_foreign(incremental):
+            logged_max = options.get(_REPLAY_MAX_PK_OPTION) if replaying and not exact else None
+            if logged_max is not None:
+                # The bound the batch had, which it may have captured again (below): with its
+                # start's, a replay of a batch that read past it ended short of its cursor (7).
+                incremental["max_pk"] = json.loads(logged_max)
+            elif (
+                not exact
+                and (
+                    not replaying
+                    or self._replay_stop_pk(options, table.primary_keys) is _REPLAY_DRAIN_TO_MAX_PK
+                )
+                and self._incremental_bound_is_foreign(incremental)
+            ):
+                # A replay of a batch that finished the copy has no bound in the end it logged: it
+                # captures the bound again as the batch did, or it stopped at the start's old one
+                # and the keys above it were never copied.
                 # A bound from an earlier update was captured before this update's CDC
                 # start, which would orphan rows inserted in between. Recapture it --
                 # and only it, since the cursor still names rows this table holds. After the
@@ -29865,11 +30246,24 @@ def register_lakeflow_source(spark):
                     table, incremental, dict(incremental.get("chunk_exprs") or {})
                 )
             if not incremental["done"]:
-                chunk_rows, incremental = (
+                chunk_rows, read = (
                     self._copy_chunk(table, incremental, options, int(end["commit_lsn"]))
                     if exact
                     else self._next_incremental_chunk(table, incremental, options)
                 )
+                if self._replay_stop_lsn(options) is None and _schema_fingerprint(
+                    self._refresh_table_schema(table, None)
+                ) != _schema_fingerprint(table):
+                    # The layout changed while the chunk was read (checked above only before it):
+                    # a column added meanwhile, and a row written to it, landed the chunk without
+                    # the column and stamped after the write, so a merge kept the chunk's row and
+                    # lost the new value. The chunk goes back, its cursor where it was, and the
+                    # next batch takes the step and reads it under the new layout. A chunk an
+                    # exact copy staged is staged again then (_copy_chunk).
+                    return iter(output), _with_backlog_streak(
+                        {**end, "incremental": incremental}, checkpoint, True
+                    )
+                incremental = read
                 output.extend(chunk_rows)
             # A copy that follows the stream keeps its block until its last window is closed in
             # a batch that is committed: a replay of the batch that closed it judges by its page.
@@ -31485,12 +31879,12 @@ def register_lakeflow_source(spark):
             )
             try:
                 descriptor = _open_state_file(self._snapshot_staging_location, path)
-                metadata = os.fstat(descriptor)
-                if metadata.st_size > _MAX_SNAPSHOT_STAGE_PAGE_BYTES:
-                    os.close(descriptor)
-                    # 220: Compressed staged snapshot page {} for '{}' is too large
-                    raise InformixError(_m(220, page_index, exposed_name))
+                # A file object first, which closes it: an fstat that failed on a flapping mount
+                # before there was one left the descriptor open, one each read of the page.
                 with os.fdopen(descriptor, "rb") as raw_handle:
+                    if os.fstat(raw_handle.fileno()).st_size > _MAX_SNAPSHOT_STAGE_PAGE_BYTES:
+                        # 220: Compressed staged snapshot page {} for '{}' is too large
+                        raise InformixError(_m(220, page_index, exposed_name))
                     with gzip.GzipFile(fileobj=raw_handle, mode="rb") as handle:
                         payload = handle.read(_MAX_SNAPSHOT_STAGE_PAGE_BYTES + 1)
             except (OSError, EOFError) as error:
@@ -32606,7 +33000,7 @@ def register_lakeflow_source(spark):
                         "runs",
                         run,
                     )
-                    self._snapshot_cleanup_executor().submit(self._delete_spill_pages, path)
+                    self._snapshot_cleanup_executor().submit(self._delete_spill_pages, path, key)
 
             return _CdcSpill(threshold, write, delete, layouts, scope, natives, commit)
 
@@ -32811,7 +33205,6 @@ def register_lakeflow_source(spark):
                 required = (
                     ["upsert"] if self._append_only_table(table, options) else ["upsert", "delete"]
                 )
-                since = self._spill_mark_since()
                 for run, (run_scope, _begin, commit_lsn, _first) in finished:
                     record = {
                         **self._spill_run_record(native, run_scope, run),
@@ -32825,11 +33218,10 @@ def register_lakeflow_source(spark):
                         record["commit_lsn"] = str(commit_lsn)
                     key = self._spill_run_key(native, run_scope, run)
                     marked = self._state(
-                        merge_spill_run,
+                        self._merge_spill_mark,
                         namespace,
                         key,
                         record,
-                        since,
                         operation="spilled-run settlement",
                     )
                     del pending[run]
@@ -32839,13 +33231,21 @@ def register_lakeflow_source(spark):
                             "runs",
                             run,
                         )
-                        self._snapshot_cleanup_executor().submit(self._delete_spill_pages, path)
+                        self._snapshot_cleanup_executor().submit(self._delete_spill_pages, path, key)
             except Exception:  # pylint: disable=broad-except
                 if sampling:
                     raise
                 # 430: Cannot update the spilled CDC runs of '{}' in Lakebase; trying again on the
                 # next batch
                 logging.getLogger(__name__).warning(_m(430, table.exposed_name), exc_info=True)
+
+        def _merge_spill_mark(self, connection, namespace: str, key: str, record: dict) -> dict:
+            # Docstring: merge_spill_run with the read's age taken as the statement goes out, on
+            # each attempt: taken once before the runs were marked, it went stale as they were (a
+            # slow mark, a reconnect's backoff) and told Lakebase the read began later than it
+            # did, so a reset since then no longer refused the mark.
+
+            return merge_spill_run(connection, namespace, key, record, self._spill_mark_since())
 
         def _spill_mark_since(self) -> float:
             # Docstring: How many seconds ago this read began, before it chose where to read from
@@ -32861,19 +33261,45 @@ def register_lakeflow_source(spark):
             elapsed = time.monotonic() - started if started is not None else 0.0
             return _SPILL_RESET_MARGIN_SECONDS + elapsed
 
-        def _delete_spill_pages(self, path: str) -> None:
+        def _delete_spill_pages(self, path: str, key: str | None = None) -> None:
             # Docstring: Delete a consumed run's pages, then the run once nothing else is in it.
             #
             # A candidate page another writer is still renaming into place keeps the run, for
-            # the retention sweep.
+            # the retention sweep. With the run's record ``key``, each page goes only while the
+            # record still says every channel finished the run: queued on the cleanup pool
+            # behind other work, the delete ran after a reset had taken the run off a channel
+            # (_reset_spilled_runs) and a poll had found the pages there and written none, and
+            # the read of the run found none (221). A run that is not, or whose record can't be
+            # read, keeps its pages for the retention sweep. The record is read on a connection
+            # of the delete's own: the pool's thread is not the read's, and a psycopg connection
+            # can't be shared between threads.
 
             try:
-                names = os.listdir(path)
+                names = sorted(os.listdir(path))
             except OSError:
                 return
-            for name in names:
-                if name.startswith("page-"):
+            connection, namespace = None, ""
+            try:
+                if key is not None:
+                    state = getattr(self, "_lakebase_state", None)
+                    if state is None:
+                        return
+                    connection = state.connect()
+                    namespace = self._lakebase_state_namespace()
+                for name in names:
+                    if not name.startswith("page-"):
+                        continue
+                    if connection is not None:
+                        record = read_state_record(connection, namespace, key)
+                        if record is None or not _spill_run_consumed(record):
+                            return
                     self._delete_snapshot_page(os.path.join(path, name))
+            except Exception:  # pylint: disable=broad-except
+                return
+            finally:
+                if connection is not None:
+                    with contextlib.suppress(Exception):
+                        connection.close()
             with contextlib.suppress(OSError):
                 os.rmdir(path)
 

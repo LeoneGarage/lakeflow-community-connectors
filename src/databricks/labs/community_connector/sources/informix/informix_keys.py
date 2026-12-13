@@ -371,10 +371,15 @@ def _framework_value(value: Any) -> Any:
     # temporal Python objects at the connector boundary for consistent snapshot
     # and CDC behavior.
     if isinstance(value, (date, datetime)):
-        if value.year <= 1 and isinstance(value, datetime) and value.tzinfo is None:
-            # A year-1 timestamp built here rather than decoded (a transform's TIMESTAMP
-            # fallback) is tagged UTC as the decoders tag theirs (see cdc_protocol): naive,
-            # next to datetime.min, it overflows PySpark's time zone conversion.
+        if (
+            (value.year <= 1 or value.year >= 9999)
+            and isinstance(value, datetime)
+            and value.tzinfo is None
+        ):
+            # A year-1 or year-9999 timestamp built here rather than decoded (a transform's
+            # TIMESTAMP fallback) is tagged UTC as the decoders tag theirs (see cdc_protocol):
+            # naive, next to datetime.min or datetime.max, it overflows PySpark's time zone
+            # conversion.
             value = value.replace(tzinfo=timezone.utc)
         return value.isoformat()
     return value
@@ -1031,8 +1036,8 @@ def _order_key(values: Sequence[Any], descending: Sequence[bool]) -> tuple:
     # unaffected. Otherwise DESC columns are wrapped so tuple comparison reproduces
     # the index's own scan order.
 
-    # A decoded year-1 DATETIME carries UTC and every other one no zone, and Python
-    # refuses to compare the two: the zone is dropped, the wall clock being the value.
+    # A decoded year-1 or year-9999 DATETIME carries UTC and every other one no zone, and
+    # Python refuses to compare the two: the zone is dropped, the wall clock being the value.
     values = [
         value.replace(tzinfo=None)
         if isinstance(value, datetime) and value.tzinfo is not None

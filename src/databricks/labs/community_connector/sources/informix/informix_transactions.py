@@ -358,7 +358,8 @@ def _renamed_rows(rows: Iterator[dict], renames: tuple[tuple[str, str], ...] | N
     return ({mapping.get(key, key): value for key, value in row.items()} for row in rows)
 
 
-_ROW_FILTER_LIKE_CACHE: dict[tuple[str, str], re.Pattern] = {}
+# Compiled LIKE patterns of row filters, by (pattern, escape): each run between % signs.
+_ROW_FILTER_LIKE_CACHE: dict[tuple[str, str], tuple[tuple[re.Pattern, int], ...]] = {}
 
 
 def _transform_may_null(operand: str | tuple) -> bool:
@@ -409,31 +410,60 @@ def _operand_kind(operand: str | tuple, kinds: dict) -> str | None:
     return _operand_kind(operand[2][0], kinds) if result == "same" else result
 
 
-def _row_filter_like(pattern: str, escape: str) -> re.Pattern:
-    # Docstring: Compile a LIKE pattern (trailing blanks already removed) to a regex.
+def _row_filter_like(pattern: str, escape: str) -> tuple[tuple[re.Pattern, int], ...]:
+    # Docstring: Compile a LIKE pattern (trailing blanks already removed) to its segments.
+    #
+    # One fixed-width regex, and its width, per run between unescaped % signs; _ is any one
+    # character. As one regex, each % a ``.*``, a value the pattern did not match
+    # backtracked in time growing as its length to the count of % signs: '%%%%%%%%%%b'
+    # took 891 s on 60 characters. _row_filter_like_matches places the segments instead.
 
     key = (pattern, escape)
     compiled = _ROW_FILTER_LIKE_CACHE.get(key)
     if compiled is None:
-        parts = []
+        segments: list[list[str]] = [[]]
         index = 0
         while index < len(pattern):
             character = pattern[index]
             if character == escape:
                 index += 1
-                parts.append(re.escape(pattern[index]))
+                segments[-1].append(re.escape(pattern[index]))
             elif character == "%":
-                parts.append(".*")
+                segments.append([])
             elif character == "_":
-                parts.append(".")
+                segments[-1].append(".")
             else:
-                parts.append(re.escape(character))
+                segments[-1].append(re.escape(character))
             index += 1
-        compiled = re.compile("".join(parts), re.DOTALL)
+        compiled = tuple((re.compile("".join(parts), re.DOTALL), len(parts)) for parts in segments)
         if len(_ROW_FILTER_LIKE_CACHE) >= 256:
             _ROW_FILTER_LIKE_CACHE.clear()
         _ROW_FILTER_LIKE_CACHE[key] = compiled
     return compiled
+
+
+def _row_filter_like_matches(pattern: str, escape: str, text: str) -> bool:
+    # Docstring: Whether ``text`` (trailing blanks removed) matches the LIKE pattern.
+    #
+    # The first segment must match the start and the last the end; each one between is
+    # taken at its leftmost place after the one before it. Leftmost is never worse: a
+    # later segment has at least as much text left. Each search is linear in the text.
+
+    segments = _row_filter_like(pattern, escape)
+    first, first_width = segments[0]
+    if len(segments) == 1:
+        return first.fullmatch(text) is not None
+    last, last_width = segments[-1]
+    tail = len(text) - last_width
+    if tail < first_width or first.match(text) is None or last.match(text, tail) is None:
+        return False
+    position = first_width
+    for segment, _width in segments[1:-1]:
+        found = segment.search(text, position, tail)
+        if found is None:
+            return False
+        position = found.end()
+    return True
 
 
 def _row_filter_compare(value: Any, op: str, literal: Any, kind: str | None) -> bool:
@@ -443,7 +473,7 @@ def _row_filter_compare(value: Any, op: str, literal: Any, kind: str | None) -> 
         width = max(len(value), len(literal))
         value, literal = value.ljust(width), literal.ljust(width)
     elif kind == "timestamp" and isinstance(value, datetime) and value.tzinfo is not None:
-        # The decoder tags year-1 values UTC only so PySpark accepts them.
+        # The decoder tags year-1 and year-9999 values UTC only so PySpark accepts them.
         value = value.replace(tzinfo=None)
     elif kind == "float":
         # As Informix compares: the literal read as a double, against the value's.
@@ -497,7 +527,7 @@ def _row_filter_value(node: tuple, row: dict, kinds: dict, context: dict) -> boo
         hit = any(_row_filter_compare(value, "=", literal[1], kind) for literal in node[3])
         return hit != node[2]
     if tag == "like":
-        hit = _row_filter_like(node[3][1], node[4]).fullmatch(str(value).rstrip(" ")) is not None
+        hit = _row_filter_like_matches(node[3][1], node[4], str(value).rstrip(" "))
         return hit != node[2]
     inside = _row_filter_compare(value, ">=", node[3][1], kind) and _row_filter_compare(
         value, "<=", node[4][1], kind
@@ -534,12 +564,18 @@ def _filtered_pages(consume: Callable, predicate: tuple, max_rows: int = 0) -> C
     return consumer
 
 
-def _row_filter_predicate(table: Table, encoding: str = "latin-1") -> tuple | None:
+def _row_filter_predicate(
+    table: Table, encoding: str = "latin-1", snapshot_filter: str | None = None
+) -> tuple | None:
     # Docstring: ``table``'s parsed row_filter with what evaluating it needs -- each
     # column's kind and, for functions, the CHAR widths to re-pad and the byte encoding
     # LENGTH counts in -- ready for :func:`_row_filter_matches`, or None without a filter.
+    #
+    # ``snapshot_filter``, a snapshot.filter in row_filter's grammar, is ANDed in: the
+    # serves of a snapshot.source extract, where no query applies it.
 
-    if table.row_filter is None:
+    filters = [text for text in (table.row_filter, snapshot_filter) if text]
+    if not filters:
         return None
     kinds = {column.name: _row_filter_kind(column) for column in table.columns}
     pad = {
@@ -547,7 +583,9 @@ def _row_filter_predicate(table: Table, encoding: str = "latin-1") -> tuple | No
         for column in table.columns
         if column.type_name in {"CHAR", "NCHAR"} and column.length
     }
-    return _parse_row_filter(table.row_filter), kinds, {"pad": pad, "encoding": encoding}
+    trees = tuple(_parse_row_filter(text) for text in filters)
+    tree = trees[0] if len(trees) == 1 else ("and", trees)
+    return tree, kinds, {"pad": pad, "encoding": encoding}
 
 
 def _validated_volume_location(location: str, option_name: str, options: dict[str, str]) -> str:
@@ -984,6 +1022,13 @@ class Transaction:
             if self.pending_before is None:
                 # 136: AFTER_UPDATE without BEFORE_UPDATE in transaction {}
                 raise InformixError(_m(136, self.tx_id))
+            if self.pending_before.get("table") != record.get("table"):
+                # Informix writes an UPDATE's two images together: merged, another table's
+                # before-image made a wrong-row UPDATE of this one.
+                # 508: AFTER_UPDATE of {} in transaction {} follows a BEFORE_UPDATE of {}
+                raise InformixError(
+                    _m(508, record.get("table"), self.tx_id, self.pending_before.get("table"))
+                )
             merged = dict(record)
             merged["op"] = "UPDATE"
             merged["before"] = self.pending_before.get("before", self.pending_before.get("row"))
@@ -1001,6 +1046,11 @@ class Transaction:
             self.pending_before = None
             self.records.append(merged)
             return
+        if self.pending_before is not None:
+            # A change between an UPDATE's images: the before-image would pair with a later
+            # after-image, another row's.
+            # 135: Unpaired BEFORE_UPDATE in transaction {}
+            raise InformixError(_m(135, self.tx_id))
         self.records.append(record)
 
     def discard(self, lsn: int) -> None:
@@ -1262,10 +1312,11 @@ class _CdcSpill:
                 "ops": set(),
             }
         # A capture label is the table's place in one shard's capture list: the other
-        # channel's shard can list it elsewhere, and both write the same pages.
-        part["rows"].append(
-            {key: value for key, value in record.items() if key not in ("label", "capture_label")}
-        )
+        # channel's shard can list it elsewhere, and both write the same pages. A TRUNCATE's
+        # user_id is its label too: its header carries the label where a change's carries
+        # the user.
+        dropped = ("label", "capture_label", "user_id" if record["op"] == "TRUNCATE" else "")
+        part["rows"].append({key: value for key, value in record.items() if key not in dropped})
         part["ops"].add(record["op"])
         part["last"] = int(record["lsn"])
         began = part["live"] is None

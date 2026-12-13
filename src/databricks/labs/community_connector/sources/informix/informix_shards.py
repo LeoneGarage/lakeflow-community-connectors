@@ -581,6 +581,9 @@ class _SharedCdcShard:
         self.caught_up = False
         self.open_begins: dict[str, int | None] = {}
         self.open_floor: int | None = None
+        # Each table's open floor: that of the last read that took it at least as far as
+        # the commits its buffer holds (see ingest).
+        self.open_floors: dict[str, int | None] = {}
         self.ready = False
         # daemon configuration, set by the first subscriber
         self.reader_factory: Callable[[], Any] | None = None
@@ -812,7 +815,7 @@ class _SharedCdcShard:
                 open_begin=self.open_begins.get(identity),
                 reached_lsn=self.reached_lsn if caught_up else None,
                 read_start_lsn=self.read_start_lsn if caught_up else None,
-                open_floor=self.open_floor,
+                open_floor=self.open_floors.get(identity),
             )
 
     def throttled_locked(self) -> bool:
@@ -854,7 +857,14 @@ class _SharedCdcShard:
 
     def _evict_locked(self, identity):
         self.subscribers.pop(identity, None)
-        for store in (self.buffers, self.cursors, self.examined, self.schema, self.open_begins):
+        for store in (
+            self.buffers,
+            self.cursors,
+            self.examined,
+            self.schema,
+            self.open_begins,
+            self.open_floors,
+        ):
             store.pop(identity, None)
         if not self.subscribers:
             # Where the last read left the tables that went: the next to come starts from
@@ -887,6 +897,48 @@ class _SharedCdcShard:
                 if not self._covered(entry) and unreadable(int(entry["floor"])):
                     self._evict_locked(identity)  # recomputes the restart
             return self.shared_restart
+
+    def _note_open_state(self, raw, buffer, schema_map, stale, global_open) -> None:
+        # Docstring: Record, for each table the read took to its commits, the transactions
+        # it saw open: the BEGIN of each that showed the table a change, and the read's
+        # floor (see ingest). Called under the shard's condition.
+
+        last = max((int(record["lsn"]) for record in raw if "lsn" in record), default=None)
+        for identity, sub in self.subscribers.items():
+            if (
+                identity not in schema_map
+                or identity in stale
+                or last is None
+                or last < self.cursors.get(identity, 0)
+            ):
+                # A read that did not capture the table, or stopped short of the commits
+                # it holds (one sent back over the backlog for a table joining below):
+                # what it saw open belongs to an earlier place in the log. Served beside
+                # those commits, one at 150 went out with nothing open while a
+                # transaction begun at 120 was, and the table's checkpoint restarted above
+                # that transaction's changes; or an old transaction still open at the
+                # read's end sent the table's restart back by hours. The table keeps the
+                # open state of the read that took it to its commits.
+                continue
+            begins = [
+                item.begin_lsn
+                for item in buffer.open.values()
+                if any(
+                    _record_matches(record, sub["table"])
+                    for record in itertools.chain(
+                        item.records,
+                        item.spilling,
+                        # An UPDATE's before image, its after image not read yet.
+                        () if item.pending_before is None else (item.pending_before,),
+                    )
+                )
+            ]
+            self.open_begins[identity] = min(begins) if begins else None
+            # Each table's open BEGIN counts only the transactions that have shown it a
+            # change; one cut off by the poll can hold more, of any table, past where the
+            # read stopped. The restart a table checkpoints stays below all of them.
+            self.open_floors[identity] = global_open
+        self.open_floor = global_open
 
     def ingest(self, raw, schema_map, min_lsn, current_lsn, read_start, captures=None, after=None):
         # Docstring: Assemble one read's records into transactions, fan them out per table, and
@@ -976,26 +1028,7 @@ class _SharedCdcShard:
             self.read_position = advanced
             if candidates:
                 self.shared_restart = min(candidates)
-            open_begins: dict[str, int | None] = {}
-            for identity, sub in self.subscribers.items():
-                begins = [
-                    item.begin_lsn
-                    for item in buffer.open.values()
-                    if any(
-                        _record_matches(record, sub["table"])
-                        for record in itertools.chain(
-                            item.records,
-                            item.spilling,
-                            # An UPDATE's before image, its after image not read yet.
-                            () if item.pending_before is None else (item.pending_before,),
-                        )
-                    )
-                ]
-                open_begins[identity] = min(begins) if begins else None
-            # Each table's open BEGIN counts only the transactions that have shown it a
-            # change; one cut off by the poll can hold more, of any table, past where the
-            # read stopped. The restart a table checkpoints stays below all of them.
-            self.open_begins, self.open_floor = open_begins, global_open
+            self._note_open_state(raw, buffer, schema_map, stale, global_open)
             self.schema = dict(schema_map)
             self.min_lsn = min_lsn
             # current_lsn was sampled before the read, which can then reach further, into the
@@ -1451,6 +1484,7 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
                     # Its consumer falls back to a direct read, which reports the error;
                     # evicting it keeps its floor from pinning the shared restart.
                     shard.evict(identity)
+                _refuse_captures_gone(shard, subscribers, schema_map)
                 min_lsn = reader._bridge.minimum_lsn()
                 current_lsn = reader._bridge.current_lsn()
                 # Taken after the evictions (before them, the restart was still an evicted
@@ -1503,6 +1537,31 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
                     shard.condition.wait(timeout=_SHARED_CDC_IDLE_POLL_SECONDS)
     finally:
         _close_shared_cdc_reader(reader)
+
+
+def _refuse_captures_gone(shard: _SharedCdcShard, subscribers, schema_map) -> None:
+    # Docstring: Leave to its own direct read a table whose capture names a column its
+    # catalog no longer has (dropped, or renamed), and refuse it that capture again.
+    #
+    # Informix refuses such a capture, which failed the read for every table, every second,
+    # while the consumer still brought it: only a change found under a capture (32) was
+    # traced to its table. Its direct read reports or takes the change; a new capture is
+    # taken as ever.
+
+    for identity, table in schema_map.items():
+        capture = subscribers[identity]["capture"]
+        live = {column.name for column in table.columns if column.cdc_supported}
+        if set(capture.get("columns") or ()) - live:
+            # 507: Shared CDC shard leaves {} to direct reads: its capture names columns the
+            # table no longer has ({})
+            logging.getLogger(__name__).warning(
+                _m(507, identity, ", ".join(sorted(set(capture["columns"]) - live)))
+            )
+            with shard.condition:
+                entry = shard.subscribers.get(identity)
+                if entry is not None and entry["capture"] == capture:
+                    shard.refused[identity] = capture
+                    shard.evict(identity)  # the condition's lock is reentrant
 
 
 def _refuse_changed_capture(

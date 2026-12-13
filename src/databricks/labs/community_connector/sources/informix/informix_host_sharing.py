@@ -317,13 +317,20 @@ def _host_shard_try_lead(
             "listener": listener,
             "reader_factory": reader_factory,
         }
-    _shared_cdc_shard(key, reader_factory=reader_factory, **config)
-    threading.Thread(
-        target=_host_shard_accept,
-        args=(endpoints, key, listener, authkey),
-        daemon=True,
-        name=f"informix-host-shard-{key[-2]}-{key[-1]}",
-    ).start()
+    try:
+        _shared_cdc_shard(key, reader_factory=reader_factory, **config)
+        threading.Thread(
+            target=_host_shard_accept,
+            args=(endpoints, key, listener, authkey),
+            daemon=True,
+            name=f"informix-host-shard-{key[-2]}-{key[-1]}",
+        ).start()
+    except BaseException:
+        # A thread that could not start (out of threads or memory) left the lock and a
+        # listener nobody accepted on: this process took itself for the leader at every
+        # later poll, and each follower waited out its timeout each poll.
+        _host_shard_stop_leading(endpoints, key)
+        raise
     # 147: Process {} leads host-shared CDC shard {}-{}
     logging.getLogger(__name__).info(_m(147, os.getpid(), key[-2], key[-1]))
     return True
@@ -338,9 +345,8 @@ def _host_shard_request(endpoints: _HostShardEndpoints, key: tuple, request: dic
     import multiprocessing.connection
     import socket
 
-    with endpoints.lock:
-        guard = endpoints.client_locks.setdefault(key, threading.Lock())
-    with guard:
+    guard = _host_shard_client_lock(endpoints, key)
+    try:
         connection = endpoints.clients.get(key)
         if connection is None:
             _lock_path, socket_path, key_path = endpoints.paths(key)
@@ -374,6 +380,27 @@ def _host_shard_request(endpoints: _HostShardEndpoints, key: tuple, request: dic
             except OSError:
                 pass
             raise
+    finally:
+        guard.release()
+
+
+def _host_shard_client_lock(endpoints: _HostShardEndpoints, key: tuple) -> threading.Lock:
+    # Docstring: Take the lock that orders this process's requests on ``key``'s connection,
+    # and return it held.
+    #
+    # The one registered once it is held: another scope's cleanup can take a lock out while
+    # a request waits on it (_host_shard_forget_other_scopes). Gone, the waiter puts it back;
+    # replaced, it takes the new one. Going on under the lock taken out, the next request
+    # made a lock of its own, and the two sent and received on one socket at once.
+
+    while True:
+        with endpoints.lock:
+            guard = endpoints.client_locks.setdefault(key, threading.Lock())
+        guard.acquire()
+        with endpoints.lock:
+            if endpoints.client_locks.setdefault(key, guard) is guard:
+                return guard
+        guard.release()
 
 
 def _host_shard_forget_other_scopes(
@@ -511,6 +538,14 @@ def _host_shard_poll(
     if payload is None:
         return None
     view = _unwire_view(payload)
+    if view.table.native_identity != identity:
+        # Another table's reply: mirrored, its last commit was what the next poll told the
+        # leader this table held, and this table's own commits below it never came.
+        # 151: Host-shared CDC shard {}-{} leader refused a poll ({}); reading directly
+        logging.getLogger(__name__).warning(
+            _m(151, key[-2], key[-1], f"a reply for {view.table.native_identity}")
+        )
+        return None
     committed = [tx for tx in held if tx.commit_lsn > commit] + view.committed
     with endpoints.lock:
         endpoints.mirrors[(key, identity, owner)] = (commit, floor, capture, tuple(committed))

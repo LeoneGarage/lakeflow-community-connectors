@@ -91,10 +91,10 @@ class _FakeCursor:
             return
         # Acquisition leads with a CTE; _acquire honours the statement's own ordering
         # clauses.
-        if text.startswith("WITH cur AS"):
+        if text.startswith("WITH live AS"):
             self._acquire(args, text)
             return
-        if "INSERT INTO slot_rr_cursor" in text:
+        if "INSERT INTO slot_rotation" in text:
             self._advance_rr_cursor(args)
             return
         if "UPDATE conn_slots SET renewed_at = now()" in text:
@@ -288,7 +288,7 @@ class _FakeCursor:
         expires = "renewed_at < now() - make_interval(secs => %(lease)s)" in text
         # The queue's NOT EXISTS over the live waiters, ranked by the rotation cursor:
         # a slot is eligible only when no waiter ranked ahead is also eligible for it.
-        queued = "slot_rr_cursor" in text
+        queued = "slot_rotation" in text
         now = self._database.now()
         with self._database.lock:
             eligible = sorted(
@@ -324,24 +324,24 @@ class _FakeCursor:
     def _round_robin_eligible(self, args: dict, eligible: list, now: float) -> list:
         """Filter ``eligible`` to the slots this ticket may claim under round-robin.
 
-        Mirrors _ACQUIRE_SLOT: read the namespace rotation cursor
-        (``last_class``, default -1), rank each live waiter's class by cyclic distance
-        after it -- rot = (class - last - 1) mod N -- key it (rot, ticket), and keep a
-        slot only when no live waiter with a *lower* key has a band covering it. So the
-        class next in rotation is served first, wrapping, one class per grant. Called
-        under the database lock.
+        Mirrors _ACQUIRE_SLOT: read each slot's rotation cursor (``last_class``, default
+        -1), rank each live waiter's class by cyclic distance after it -- rot = (class -
+        last - 1) mod N -- key it (rot, ticket), and keep a slot only when no live waiter
+        with a *lower* key has a band covering it. So the class next in the slot's
+        rotation is served first, wrapping, one class per grant. Called under the
+        database lock.
         """
 
         ttl = float(args["waiter_ttl"])
         num_classes = int(args["num_classes"])
-        last_class = self._database.rr_cursor.get(args["namespace"], -1)
         live = {
             ticket: waiter
             for (ns, ticket), waiter in self._database.waiters.items()
             if ns == args["namespace"] and now - waiter["heartbeat_at"] <= ttl
         }
 
-        def rr_key(ticket: int) -> tuple:
+        def rr_key(ticket: int, slot_id: int) -> tuple:
+            last_class = self._database.rr_cursor.get((args["namespace"], slot_id), -1)
             waiter_class = live[ticket].get("waiter_class", 0)
             rot = (waiter_class - last_class - 1 + num_classes) % num_classes
             return (rot, ticket)
@@ -351,19 +351,20 @@ class _FakeCursor:
             # A reaped/stale ticket wins nothing until it heartbeats again -- the CROSS
             # JOIN me produces no row.
             return []
-        my_key = rr_key(me_ticket)
         return [
             slot_id
             for slot_id in eligible
             if not any(
-                waiter["floor"] <= slot_id < waiter["ceiling"] and rr_key(ticket) < my_key
+                waiter["floor"] <= slot_id < waiter["ceiling"]
+                and rr_key(ticket, slot_id) < rr_key(me_ticket, slot_id)
                 for ticket, waiter in live.items()
             )
         ]
 
     def _advance_rr_cursor(self, args: dict) -> None:
         with self._database.lock:
-            self._database.rr_cursor[args["namespace"]] = int(args["waiter_class"])
+            key = (args["namespace"], int(args["slot_id"]))
+            self._database.rr_cursor[key] = int(args["waiter_class"])
 
     def _guarded(self, args: dict, text: str) -> dict | None:
         # Apply only the guards the statement actually carries: dropping
@@ -632,8 +633,8 @@ class _FakeCursor:
         with self._database.lock:
             for key in self._spill_run_keys(args):
                 record = json.loads(self._database.records[key])
-                position = record.get("commit_lsn") or record.get("begin_lsn")
-                if position is None or int(position) <= int(args["start_lsn"]):
+                committed = record.get("commit_lsn")
+                if committed is not None and int(committed) <= int(args["start_lsn"]):
                     continue
                 done = {
                     channel: mark
@@ -746,8 +747,8 @@ class _FakeDatabase:
         # bigserial sequence behind ticket_id.
         self.waiters: dict[tuple[str, int], dict] = {}
         self.waiter_seq: int = 0
-        # Round-robin rotation cursor: namespace -> class served most recently.
-        self.rr_cursor: dict[str, int] = {}
+        # Round-robin rotation cursors: (namespace, slot_id) -> class the slot served last.
+        self.rr_cursor: dict[tuple[str, int], int] = {}
         self.hints: dict[tuple[str, str], dict] = {}
         self.limits: dict[str, dict] = {}
         self.records: dict[tuple[str, str], str] = {}
@@ -1604,20 +1605,25 @@ class LakebaseStateRecordTests(unittest.TestCase):
         self.assertEqual(cursor.execute.call_count, 1)
         connection.commit.assert_called_once()
 
-    def test_state_gc_winner_uses_thirty_day_cutoff_and_three_cleanup_steps(self):
+    def test_state_gc_winner_uses_thirty_day_cutoff_and_four_cleanup_steps(self):
+        # The fourth: an update's staging-sweep claim, one a pipeline update, written and
+        # never deleted (L1). Taken once it has been due for the retention.
         connection = mock.MagicMock()
         cursor = connection.cursor.return_value.__enter__.return_value
         cursor.fetchone.side_effect = [({"next_run_at": 1},), (3_000_000.0,)]
-        cursor.fetchall.side_effect = [[("a",)], [("b",), ("c",)], [("d",)]]
+        cursor.fetchall.side_effect = [[("a",)], [("b",), ("c",)], [("d",)], [("e",)]]
 
         deleted = lakebase_state.collect_stale_table_state(
             connection, "ns", "state-gc/table-activity", 30, 24
         )
 
-        self.assertEqual(deleted, 4)
-        self.assertEqual(cursor.execute.call_count, 5)
+        self.assertEqual(deleted, 5)
+        self.assertEqual(cursor.execute.call_count, 6)
         cleanup_args = cursor.execute.call_args_list[2].args[1]
         self.assertEqual(cleanup_args["cutoff_epoch"], 3_000_000 - 30 * 86400)
+        sweeps = " ".join(cursor.execute.call_args_list[5].args[0].split())
+        self.assertIn("record_type = 'staging-sweep'", sweeps)
+        self.assertIn("(record->>'next_run_at')::double precision < %(cutoff_epoch)s", sweeps)
 
     def test_obsolete_scope_delete_casts_nullable_retained_scope(self):
         # Regression: retained_scope defaults to None, which psycopg sends with an
@@ -2458,6 +2464,16 @@ class LakebasePasswordValidationTests(unittest.TestCase):
         ):
             self.assertIn("target.created_at < to_timestamp(%(cutoff_epoch)s)", sql)
 
+    def test_state_gc_keeps_an_activity_while_records_it_covers_are_newer_than_its_cutoff(self):
+        # Activity is touched at most once a touch interval, so a pipeline's records of its last
+        # day can be newer than its last touch. A collection whose cutoff fell between the two
+        # kept those records and deleted the activity, and with it every later collection's way
+        # to them. Checked on PostgreSQL 16 (activity_gc_check.py): the activity stays until a
+        # later collection takes the records, then goes with them.
+        sql = " ".join(lakebase_state._DELETE_STALE_ACTIVITY.split())
+        self.assertIn("AND NOT EXISTS ( SELECT 1 FROM state_records AS target", sql)
+        self.assertIn("target.created_at >= to_timestamp(%(cutoff_epoch)s)", sql)
+
     def test_absent_role_is_provisioned_then_revalidated(self):
         state = self._state(**{"lakebase.password": "pw"})
 
@@ -2765,6 +2781,7 @@ class LakebaseProjectCreationTests(unittest.TestCase):
                     "DELETE",
                     "/api/2.0/postgres/projects/proj?purge=true",
                     tolerate_missing=True,
+                    attempts=1,
                 ),
                 mock.call(
                     "GET",
@@ -2781,6 +2798,42 @@ class LakebaseProjectCreationTests(unittest.TestCase):
         api.await_operation.assert_has_calls(
             [mock.call({"name": "operations/purge"}), mock.call({"done": True})]
         )
+
+    def test_a_tombstones_purge_is_sent_once_and_again_only_on_a_tombstone(self):
+        # A purge retried after a timeout (the first may have done its work) went out seconds
+        # later, by when another process could have purged the tombstone and made the
+        # project again: DELETE ?purge=true then took that live project, and every state
+        # record in it, with it.
+        sent = []
+        tombstone = {"name": "projects/proj", "delete_time": "2026-08-10T06:51:32Z"}
+        gets = iter([tombstone, tombstone, {"name": "projects/proj"}])
+
+        class Response(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+        def urlopen(request, timeout):
+            sent.append(request.get_method())
+            if request.get_method() == "DELETE":
+                raise TimeoutError("timed out")
+            return Response(json.dumps(next(gets)).encode())
+
+        api = lakebase_state._WorkspaceApi("https://workspace.example", "t")
+        with (
+            mock.patch.object(lakebase_state.urllib.request, "urlopen", side_effect=urlopen),
+            mock.patch.object(lakebase_state.time, "sleep"),
+            mock.patch.object(
+                lakebase_state,
+                "_endpoint_facts",
+                return_value={"endpoint": "endpoint", "host": "host"},
+            ),
+        ):
+            lakebase_state.ensure_project(api, "proj")
+        # Each DELETE right after a GET that showed the tombstone; none once it was gone.
+        self.assertEqual(sent, ["GET", "DELETE", "GET", "DELETE", "GET"])
 
     def test_a_failed_creation_is_not_taken_for_a_concurrent_one(self):
         # The creation's operation failed while the project it left is visible: its error,
@@ -2919,6 +2972,16 @@ class LakebaseAdminIdentityTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"DATABRICKS_CLIENT_ID": "env-sp"}, clear=True):
             self.assertEqual(self._state()._admin_user(), "env-sp")
         self.assertEqual(self.paths, [])
+
+    def test_an_explicit_token_names_its_own_identity_over_the_client_id_environment(self):
+        # The admin's OAuth credential is minted through lakebase.workspace.token, so it is
+        # that token's identity's: logged in as DATABRICKS_CLIENT_ID's role instead, another
+        # principal's, provisioning failed authentication.
+        self.responses = [{"userName": "token-owner@example.com"}]
+        with mock.patch.dict(os.environ, {"DATABRICKS_CLIENT_ID": "env-sp"}, clear=True):
+            state = self._state(**{"lakebase.workspace.token": "explicit-token"})
+            self.assertEqual(state._admin_user(), "token-owner@example.com")
+        self.assertEqual(self.paths, ["/api/2.0/preview/scim/v2/Me"])
 
     def test_unresolvable_identity_names_the_option_that_fixes_it(self):
         self.responses = [None]
@@ -3189,6 +3252,36 @@ class LakebaseWaiterQueueTests(unittest.TestCase):
         self.assertNotIn(("ns", stale), self.database.waiters)
         self.assertIn(("ns", live), self.database.waiters)
 
+    def test_a_waiters_heartbeat_is_committed_before_it_reaps_others(self):
+        # Two waiters past the TTL heartbeat at once: each renewal locks its own row, and in
+        # one transaction each reap then waits on the other's stale-looking row, a deadlock
+        # (40P01) that rolled one renewal back and let the other reap that live ticket
+        # (shown on PostgreSQL 16). Committed first, a heartbeat holds no row while it reaps,
+        # and the reap skips a row another waiter is renewing.
+        self._seed("ns", 1)
+        ticket = self._enqueue("ns", "live", floor=0, ceiling=1)
+        log: list[str] = []
+        execute, commit = _FakeCursor.execute, self.connection.commit
+
+        def logged_execute(cursor, statement, parameters=None):
+            log.append(" ".join(statement.split()))
+            return execute(cursor, statement, parameters)
+
+        def logged_commit():
+            log.append("COMMIT")
+            commit()
+
+        with (
+            mock.patch.object(_FakeCursor, "execute", logged_execute),
+            mock.patch.object(self.connection, "commit", logged_commit),
+        ):
+            lakebase_state.heartbeat_waiter(self.connection, "ns", ticket, waiter_ttl=15.0)
+
+        renew = next(i for i, text in enumerate(log) if text.startswith("UPDATE slot_waiters"))
+        reap = next(i for i, text in enumerate(log) if text.startswith("DELETE FROM slot_waiters"))
+        self.assertIn("COMMIT", log[renew + 1 : reap])
+        self.assertIn("FOR UPDATE SKIP LOCKED", log[reap])
+
     def test_dequeue_unblocks_a_younger_waiter(self):
         # Once the older waiter gives up (dequeues), the younger may claim the slot.
         self._seed("ns", 1)
@@ -3309,7 +3402,7 @@ class LakebaseRoundRobinQueueTests(unittest.TestCase):
         self.assertIsNotNone(slot)
         lakebase_state.dequeue_waiter(self.connection, "ns", daemon)
         lakebase_state.release_slot(self.connection, slot)
-        self.assertEqual(self.database.rr_cursor["ns"], self.CDC_DAEMON)
+        self.assertEqual(self.database.rr_cursor[("ns", slot.slot_id)], self.CDC_DAEMON)
 
         consumer = self._enqueue("consumer", self.CONSUMER, ceiling=1)
         daemon2 = self._enqueue("daemon2", self.CDC_DAEMON, ceiling=1)
@@ -3336,6 +3429,39 @@ class LakebaseRoundRobinQueueTests(unittest.TestCase):
         daemon = self._enqueue("daemon", self.CDC_DAEMON, ceiling=1)
 
         self.assertIsNotNone(self._rr_acquire("daemon", daemon, self.CDC_DAEMON, slot_count=1))
+
+    def test_a_consumer_claim_on_a_slot_only_consumers_use_keeps_the_daemons_rotation(self):
+        # Slot 0 is the consumers' alone; slot 1 every class's. The snapshot daemon is served
+        # slot 1, so the CDC daemon is next there. A consumer then claimed slot 0, uncontested,
+        # and moved the one cursor back to class 0, so the second snapshot ticket, younger
+        # than the CDC daemon's, was ahead again: a CDC daemon lost each turn while drains
+        # queued. The rotation is now kept per slot.
+        self._seed(2)
+        first = self._enqueue("k0", self.CONSUMER, ceiling=2)
+        low = self._rr_acquire("k0", first, self.CONSUMER, slot_count=2)
+        lakebase_state.dequeue_waiter(self.connection, "ns", first)
+        holder = self._enqueue("holder", self.CONSUMER, ceiling=2)
+        high = self._rr_acquire("holder", holder, self.CONSUMER, slot_count=2)
+        lakebase_state.dequeue_waiter(self.connection, "ns", holder)
+        self.assertEqual((low.slot_id, high.slot_id), (0, 1))
+        snap = self._enqueue("snap", self.SNAPSHOT_DAEMON, floor=1, ceiling=2)
+        cdc = self._enqueue("cdc", self.CDC_DAEMON, floor=1, ceiling=2)
+        snap2 = self._enqueue("snap2", self.SNAPSHOT_DAEMON, floor=1, ceiling=2)
+
+        lakebase_state.release_slot(self.connection, high)
+        served = self._rr_acquire("snap", snap, self.SNAPSHOT_DAEMON, slot_count=2, floor=1)
+        self.assertIsNotNone(served)
+        lakebase_state.dequeue_waiter(self.connection, "ns", snap)
+        lakebase_state.release_slot(self.connection, low)
+        consumer = self._enqueue("k1", self.CONSUMER, ceiling=2)
+        self.assertEqual(self._rr_acquire("k1", consumer, self.CONSUMER, slot_count=2).slot_id, 0)
+        lakebase_state.dequeue_waiter(self.connection, "ns", consumer)
+        lakebase_state.release_slot(self.connection, served)
+
+        self.assertIsNone(
+            self._rr_acquire("snap2", snap2, self.SNAPSHOT_DAEMON, slot_count=2, floor=1)
+        )
+        self.assertIsNotNone(self._rr_acquire("cdc", cdc, self.CDC_DAEMON, slot_count=2, floor=1))
 
     def test_capacity_is_never_exceeded_under_round_robin(self):
         # Fairness must not weaken the capacity guarantee: N round-robin acquirers on an

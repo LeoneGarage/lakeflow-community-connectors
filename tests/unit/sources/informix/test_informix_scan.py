@@ -1694,6 +1694,70 @@ class IncrementalSnapshotTests(unittest.TestCase):
         )
         self.assertEqual(resumed["incremental"]["last_pk"], [8])
 
+    def test_a_replayed_batch_that_recaptured_a_foreign_bound_copies_to_the_bound_it_had(self):
+        # The batch took a bound from an earlier update and captured it again higher, then
+        # copied past the old one. Replayed, it kept the start's old bound: a batch that
+        # stopped inside the copy ended short of its cursor and failed every restart (7),
+        # and one that finished the copy stopped at the old bound, its keys above never
+        # copied.
+        for page_size, expected in (("3", [3, 4, 5]), ("100", [3, 4, 5, 6, 7, 8])):
+            with self.subTest(page_size=page_size):
+                bridge = FakeBridge()
+                bridge.rows = [{"id": index, "value": str(index)} for index in range(1, 5)]
+                first = self.connector(bridge, registration_scope="update-A")
+                _, start = first.read_table("app.orders", {}, {"snapshot.page.size": "2"})
+                self.assertEqual(start["incremental"]["max_pk"], [4])
+                bridge.rows += [{"id": index, "value": str(index)} for index in range(5, 9)]
+                options = {"snapshot.page.size": page_size}
+                second = self.connector(bridge, registration_scope="update-B")
+                _, end = second.read_table("app.orders", start, dict(options))
+
+                replaying = self.connector(bridge, registration_scope="update-C")
+                self.assertEqual(self._replay_through(replaying, options, start, end), expected)
+
+    def test_a_replayed_copy_step_that_missed_its_end_transaction_fails(self):
+        # A copy step's end names the transaction its stream read consumed. A replay that
+        # never saw it, a later commit crossing its bound, landed on the bound with none,
+        # and the check that refuses that landing skipped copy steps: Spark committed the
+        # end, and the transaction's rows were never read.
+        bridge = FakeBridge()
+        bridge.rows = [{"id": i, "value": f"v{i}"} for i in range(1, 5)]
+        options = {
+            "snapshot.mode": "incremental",
+            "snapshot.page.size": "1",
+            "max.records.per.batch": "1",
+        }
+        connector = self.connector(bridge, registration_scope="copy-step")
+        _, start = connector.read_table("app.orders", {}, dict(options))
+        bridge.now = 120
+        later = [
+            {"op": "BEGIN", "tx_id": 8, "lsn": 106},
+            {"op": "INSERT", "tx_id": 8, "lsn": 107, "row": {"id": 10, "value": "y"}},
+            {"op": "COMMIT", "tx_id": 8, "lsn": 110},
+        ]
+        bridge.changes = [
+            {"op": "BEGIN", "tx_id": 7, "lsn": 101},
+            {"op": "INSERT", "tx_id": 7, "lsn": 102, "row": {"id": 9, "value": "x"}},
+            {"op": "COMMIT", "tx_id": 7, "lsn": 105},
+            *later,
+        ]
+        _, end = connector.read_table("app.orders", start, dict(options))
+        self.assertEqual((end["commit_lsn"], end["tx_id"]), ("105", 7))
+        self.assertIn("incremental", end)
+        bridge.changes = later  # the replay never sees transaction 7
+
+        replay = dict(options)
+        with self.assertRaisesRegex(InformixError, "end transaction 7 at LSN 105"):
+            list(
+                informix_module._replay_between_offsets(
+                    start,
+                    end,
+                    lambda offset: connector.read_table("app.orders", offset, replay),
+                    replay,
+                    connector.options,
+                )
+            )
+
     def test_a_foreign_scopes_snapshot_bound_is_not_reused(self):
         # Regression for the tw214 loss. A cancelled update published
         # max_pk=W0056332 at 22:41:58; the restart published a fresh, higher

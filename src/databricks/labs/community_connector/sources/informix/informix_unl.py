@@ -890,7 +890,9 @@ class _UnlMixin:
         commit_time = self._resolve_unl_commit_time(
             self._table_snapshot_source(table_options) or ""
         )
-        predicate = _row_filter_predicate(table, self._source_encoding(table_options))
+        predicate = _row_filter_predicate(
+            table, self._source_encoding(table_options), _snapshot_filter(table_options)
+        )
         shaped = (
             _shape_unl_record(
                 raw,
@@ -926,7 +928,9 @@ class _UnlMixin:
         delimiter, escape = self._unl_field_format(options)
         escape_byte = _unl_escape_byte(escape, encoding)
         commit_time = self._resolve_unl_commit_time(source)
-        predicate = _row_filter_predicate(table, self._source_encoding(options))
+        predicate = _row_filter_predicate(
+            table, self._source_encoding(options), _snapshot_filter(options)
+        )
         for path in files:
             size = os.path.getsize(path)
             if not size:
@@ -1002,8 +1006,11 @@ class _UnlMixin:
         raw_commit_time = partition.get("commit_time")
         commit_time = None if raw_commit_time is None else int(raw_commit_time)
         # The filter counts LENGTH in the connection's DB_LOCALE here as on the driver; the
-        # connection options travel with the pickled connector, the catalog does not.
-        predicate = _row_filter_predicate(table, self._source_encoding(table_options))
+        # connection options travel with the pickled connector, the catalog does not. The
+        # snapshot.filter rides the descriptor as the row_filter does.
+        predicate = _row_filter_predicate(
+            table, self._source_encoding(table_options), partition.get("snapshot_filter")
+        )
         read_chunk = _unl_split_read_chunk(partition)
         start = int(partition["start_byte"])
         end = int(partition["end_byte"])
@@ -1113,6 +1120,7 @@ class _UnlMixin:
         files_api = self._staging_transport()
         token = files_api._credential.bearer() if files_api is not None else None
         host = files_api._host if files_api is not None else None
+        snapshot_filter = _snapshot_filter(table_options)
         descriptors: list[dict] = []
         for path, start_byte, end_byte, is_gzip in all_splits[start_split:end_split]:
             descriptor = {
@@ -1130,6 +1138,7 @@ class _UnlMixin:
                     else {"selected": [column.name for column in table.columns]}
                 ),
                 **({} if table.row_filter is None else {"row_filter": table.row_filter}),
+                **({} if snapshot_filter is None else {"snapshot_filter": snapshot_filter}),
                 # For the NULL key check the driver's paths make (_refuse_null_key).
                 **({"primary_keys": list(table.primary_keys)} if table.primary_keys else {}),
                 "snapshot_lsn": snapshot_lsn,

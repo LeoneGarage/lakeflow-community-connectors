@@ -83,6 +83,7 @@ from typing import Any
 from databricks.labs.community_connector.sources.informix.lakebase_state_store import (
     _CLAIM_STATE_GC,
     _CONNECTION_LOST_ERROR_TYPES,
+    _DELETE_EXPIRED_STAGING_SWEEPS,
     _DELETE_OBSOLETE_SCOPED_RECORDS,
     _DELETE_STALE_ACTIVITY,
     _DELETE_STALE_PIPELINE_STATE,
@@ -402,7 +403,7 @@ SET record = jsonb_set(
 WHERE namespace = %(namespace)s
   AND record_type = 'cdc-spill-run'
   AND record_key LIKE %(record_key_pattern)s
-  AND COALESCE(record->>'commit_lsn', record->>'begin_lsn')::numeric > %(start_lsn)s
+  AND (record->>'commit_lsn' IS NULL OR (record->>'commit_lsn')::numeric > %(start_lsn)s)
 RETURNING record_key
 """
 )
@@ -412,8 +413,9 @@ def reset_spill_runs(
     connection: Any, namespace: str, runs_prefix: str, channels: list[str], start_lsn: int
 ) -> int:
     # Docstring: Take ``channels`` off as finished for the spilled runs under ``runs_prefix``
-    # (a table's spill prefix and scope) that committed above ``start_lsn`` (or began there,
-    # the commit unknown); return how many.
+    # (a table's spill prefix and scope) that committed above ``start_lsn``, or whose commit
+    # was never recorded (the poll writes it best effort: one begun at or below the start may
+    # have committed past it); return how many.
     #
     # A channel started again below a run it had finished (a full refresh from an older
     # extract, a delete reader sent back below a full refresh's own start) reads the run's
@@ -609,6 +611,7 @@ def collect_stale_table_state(
             _DELETE_STALE_PIPELINE_STATE,
             _DELETE_UNUSED_TABLE_STATE,
             _DELETE_STALE_ACTIVITY,
+            _DELETE_EXPIRED_STAGING_SWEEPS,
         ):
             cursor.execute(statement, parameters)
             deleted += len(cursor.fetchall())

@@ -442,6 +442,28 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
                     [("snapshot", 0, 2), ("snapshot", 0, 4), ("stream", None, 0)],
                 )
 
+    def test_a_snapshot_filter_keeps_only_its_rows_from_an_extract(self):
+        # snapshot.filter, accepted with snapshot.source, filtered no .unl serve: an extract
+        # landed every row, those the filter leaves out too. Each path applies it as it
+        # applies row_filter, the executor's from the split's descriptor.
+        plain, packed = self._source(self._FIVE_RECORDS), self._gzip_source(self._FIVE_RECORDS)
+        windows = {"snapshot.source": packed, "snapshot.gzip.records.per.batch": "2"}
+        for name, options, executors in (
+            ("serial", {"snapshot.source": plain}, False),
+            ("splits", {"snapshot.source": plain, "snapshot.split.bytes": "6"}, True),
+            ("gzip windows", windows, True),
+        ):
+            with self.subTest(name):
+                options = {**options, "snapshot.filter": "id > 2 AND id <> 4"}
+                # Its own scope: each pins its own split layout.
+                connector = self.connector(FakeBridge(), registration_scope=name)
+                if executors:
+                    rows, _batches, _end = self._serve(connector, options)
+                else:
+                    rows = list(connector.read_table("app.orders", {}, options)[0])
+
+                self.assertEqual([row["id"] for row in rows], [3, 5])
+
     def test_a_replayed_gzip_window_counts_the_records_a_filter_dropped(self):
         # Replaying records [0, 2) under a filter that drops one returns the one row left;
         # only a file holding fewer records than the window fails closed.

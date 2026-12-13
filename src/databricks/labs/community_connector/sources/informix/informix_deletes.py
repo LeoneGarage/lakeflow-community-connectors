@@ -64,6 +64,7 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _m,
 )
 from databricks.labs.community_connector.sources.informix.informix_registration import (
+    LogRetentionError,
     SharedStateAccessUnavailable,
     Table,
     _replay_keeps_floor,
@@ -683,6 +684,27 @@ class _DeleteChannelMixin:
             return self._confirmed_floor_seed(table, start_offset, table_options)
         return {}, seeded
 
+    def _start_outside_log(
+        self, table, restart_from, bootstrap_lsn, bootstrap_offset, minimum=None, current=None
+    ):
+        # Docstring: A delete bootstrap's answer to a start below the retained log
+        # (``minimum``) or ahead of it (``current``): the schema-node fallback, or for a
+        # channel sent back (477) to one, an error. Outside auto_snapshot no snapshot comes
+        # to replace it: its position back unchanged ended a triggered update's flow at once,
+        # every update, and stalled a continuous one. Its upsert reader fails the same way.
+
+        if not restart_from:
+            return iter(()), self._schema_node_fallback_offset(bootstrap_offset)
+        if current is None:
+            # 283: Restart LSN {} is older than minimum retained LSN {}; resnapshot required
+            raise LogRetentionError(_m(283, bootstrap_lsn, minimum))
+        named, reached = bootstrap_lsn >> 32, current >> 32
+        # 284: Restart LSN {} for '{}' names logical log {}, which is ahead of the source's
+        # current log {}, so the source reinitialized its logical log; this checkpoint can
+        # never be resumed. Run a full refresh; changes committed before the
+        # reinitialization are no longer in the log.
+        raise LogRetentionError(_m(284, bootstrap_lsn, table.exposed_name, named, reached))
+
     def _read_table_deletes_from(
         self,
         table_name: str,
@@ -830,7 +852,9 @@ class _DeleteChannelMixin:
                 logging.getLogger(__name__).warning(
                     _m(202, bootstrap_lsn, table.exposed_name, minimum),
                 )
-                return iter(()), restart_from or self._schema_node_fallback_offset(bootstrap_offset)
+                return self._start_outside_log(
+                    table, restart_from, bootstrap_lsn, bootstrap_offset, minimum=minimum
+                )
             current = self._bridge.current_lsn()
             if (bootstrap_lsn >> 32) > (current >> 32):
                 # 203: Informix delete bootstrap boundary {} for '{}' is ahead of the source's
@@ -839,7 +863,9 @@ class _DeleteChannelMixin:
                 logging.getLogger(__name__).warning(
                     _m(203, bootstrap_lsn, table.exposed_name, current),
                 )
-                return iter(()), restart_from or self._schema_node_fallback_offset(bootstrap_offset)
+                return self._start_outside_log(
+                    table, restart_from, bootstrap_lsn, bootstrap_offset, current=current
+                )
             # The seed is this update's first offset for the flow: see _read_stream.
             return iter(()), {
                 **_offset(

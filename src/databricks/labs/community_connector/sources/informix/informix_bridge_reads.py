@@ -399,10 +399,10 @@ class _BridgeReadMixin:
         cdc_timeout = float(
             self.options.get("cdc.read.timeout.seconds", str(_DEFAULT_CDC_READ_TIMEOUT_SECONDS))
         )
-        if set_socket_timeout is not None:
-            set_socket_timeout(max(float(previous_socket_timeout or 30), cdc_timeout))
 
         try:
+            if set_socket_timeout is not None:
+                set_socket_timeout(max(float(previous_socket_timeout or 30), cdc_timeout))
             server_row = self.transport.execute(
                 "SELECT env_value FROM sysmaster:sysenv WHERE env_name='INFORMIXSERVER'"
             )[0]
@@ -487,8 +487,12 @@ class _BridgeReadMixin:
         # any failure alongside a real primary error, is still surfaced.
 
         cleanup_errors = []
+        # A lease lost meanwhile: the slot is another reader's, so the session asks the server
+        # nothing more. Its transport is closed for the loss, and the CDC session ends with it.
+        lease_lost = getattr(self, "_connection_lease_lost", None)
+        lost = lease_lost is not None and lease_lost.is_set()
         # A failed primary call that closed the client ended the CDC session with it.
-        if started and not _transport_closed(self.transport):
+        if started and not lost and not _transport_closed(self.transport):
             try:
                 _expect_zero(
                     self.transport.execute(
@@ -499,7 +503,7 @@ class _BridgeReadMixin:
                 )
             except Exception as error:
                 cleanup_errors.append(error)
-        if not _transport_closed(self.transport):
+        if not lost and not _transport_closed(self.transport):
             # A failed call closes the SQLI connection, and the CDC session ends with it:
             # cdc_closesess would then fail only for want of a connection.
             try:
@@ -802,19 +806,21 @@ class _BridgeReadMixin:
             execute_command("BEGIN WORK")
         set_socket_timeout = getattr(self.transport, "set_socket_timeout", None)
         previous_socket_timeout = getattr(self.transport, "socket_timeout", None)
-        if set_socket_timeout is not None:
-            set_socket_timeout(
-                max(
-                    float(previous_socket_timeout or 30),
-                    float(
-                        self.options.get(
-                            "snapshot.read.timeout.seconds",
-                            str(_DEFAULT_SNAPSHOT_READ_TIMEOUT_SECONDS),
-                        )
-                    ),
-                )
-            )
         try:
+            # Inside the try: raised before it, the BEGIN WORK above stayed open and the
+            # client kept whichever timeout was set for every later connection.
+            if set_socket_timeout is not None:
+                set_socket_timeout(
+                    max(
+                        float(previous_socket_timeout or 30),
+                        float(
+                            self.options.get(
+                                "snapshot.read.timeout.seconds",
+                                str(_DEFAULT_SNAPSHOT_READ_TIMEOUT_SECONDS),
+                            )
+                        ),
+                    )
+                )
             yield execute_command
             execute_command("COMMIT WORK")
         except BaseException as primary_error:

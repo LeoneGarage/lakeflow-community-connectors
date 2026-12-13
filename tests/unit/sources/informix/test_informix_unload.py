@@ -1721,6 +1721,29 @@ pathlib.Path(__file__).parent / "tools" / "cycles" / "silver_generate_test_tool.
             plain = list(informix_module._iter_unl_records(self._reader(data), 0, len(data)))
             self.assertEqual(gz, plain, data)
 
+    def test_iter_gzip_unl_records_decompresses_a_window_at_a_time(self):
+        # A window of compressed bytes was decompressed whole and its records listed at
+        # once: .unl text compresses a hundredfold and more, so one 4 MiB window held
+        # hundreds of MiB, kept while a record-window batch paused between microbatches.
+        data = (b"x" * 100 + b"|\n") * 20_000
+        compressed = gzip.compress(data) + gzip.compress(b"tail|\n")
+        split = informix_module._unl_split_records
+        held: list[int] = []
+
+        def recording_split(buffer, escape):
+            held.append(len(buffer))
+            return split(buffer, escape)
+
+        with mock.patch.object(informix_module, "_unl_split_records", recording_split):
+            records = list(
+                informix_module._iter_gzip_unl_records(
+                    self._reader(compressed), len(compressed), chunk_bytes=512
+                )
+            )
+
+        self.assertEqual(records, [b"x" * 100 + b"|"] * 20_000 + [b"tail|"])
+        self.assertLessEqual(max(held), 512 + 102)
+
     def test_iter_gzip_unl_records_handles_concatenated_members(self):
         # `cat a.gz b.gz` -> two gzip members; the reader must decode both, in order.
         compressed = gzip.compress(b"1|a|\n2|b|\n") + gzip.compress(b"3|c|\n4|d|\n")

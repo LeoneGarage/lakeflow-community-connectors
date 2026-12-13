@@ -213,11 +213,12 @@ class _WorkspaceApi:
         *,
         tolerate_missing: bool = False,
         deadline: float | None = None,
+        attempts: int = _API_ATTEMPTS,
     ) -> dict[str, Any] | None:
         url = f"{self._host}{path}"
         payload = json.dumps(body).encode("utf-8") if body is not None else None
         last_error: Exception | None = None
-        for attempt in range(_API_ATTEMPTS):
+        for attempt in range(attempts):
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
                 raise LakebaseStateError(f"Lakebase provisioning timed out during {method} {path}")
@@ -252,13 +253,13 @@ class _WorkspaceApi:
                 last_error = error
             except (*_HTTP_TRANSIENT_ERRORS, json.JSONDecodeError) as error:
                 last_error = error
-            if attempt + 1 < _API_ATTEMPTS:
+            if attempt + 1 < attempts:
                 delay = min(1.5 * (2**attempt), 8.0)
                 if deadline is not None:
                     delay = min(delay, max(0.0, deadline - time.monotonic()))
                 if delay:
                     time.sleep(delay)
-        raise LakebaseStateError(f"{method} {path} failed after {_API_ATTEMPTS} attempts") from (
+        raise LakebaseStateError(f"{method} {path} failed after {attempts} attempts") from (
             last_error
         )
 
@@ -503,12 +504,19 @@ def _purge_project(api: _WorkspaceApi, project_id: str, deadline_kwargs: dict) -
     # process purges it (a conflict, or a transient failure, both waited out). Any other
     # refusal (403, 401, 400) stands: waited out too, it was hidden behind a timeout up to
     # 15 minutes later.
+    #
+    # One attempt, sent only after a GET showed the tombstone (ensure_project, and again by
+    # _purged_project while it stays): a purge retried after a timeout (the first may have
+    # done its work) went out seconds later, by when another process could have purged the
+    # tombstone and made the project again, and DELETE ?purge=true took that live project,
+    # and every state record in it, with it.
 
     try:
         return api.request(
             "DELETE",
             f"/api/2.0/postgres/projects/{project_id}?purge=true",
             tolerate_missing=True,
+            attempts=1,
             **deadline_kwargs,
         )
     except WorkspaceHttpError as error:
@@ -539,6 +547,9 @@ def _purged_project(
             return existing
         if time.monotonic() >= limit:
             raise LakebaseStateError(f"purged Lakebase project {project_id} is still visible")
+        # Still a tombstone: a purge that failed (one attempt, see _purge_project) is asked
+        # again, right after the GET that showed it; one under way refuses it (a conflict).
+        _purge_project(api, project_id, deadline_kwargs)
         time.sleep(_PURGE_POLL_SECONDS)
 
 
@@ -1323,7 +1334,7 @@ _SCHEMA_STATEMENTS = (
     # ``ALTER TABLE ... ADD COLUMN IF NOT EXISTS``: that form still takes an
     # ACCESS EXCLUSIVE lock on slot_waiters *every* time ensure_schema runs (even when
     # the column already exists), which deadlocks against the concurrent acquire_slot
-    # transactions that read slot_waiters and write conn_slots/slot_rr_cursor. The DO
+    # transactions that read slot_waiters and write conn_slots/slot_rotation. The DO
     # block only issues the ALTER (and takes the lock) on the one run that actually
     # migrates; once the column exists it is a lock-free catalog read.
     """
@@ -1344,15 +1355,28 @@ _SCHEMA_STATEMENTS = (
     CREATE INDEX IF NOT EXISTS slot_waiters_order_idx
         ON slot_waiters (namespace, ticket_id)
     """,
-    # Round-robin rotation cursor: the requester class served most recently in a namespace.
-    # The round-robin acquire reads it to rotate service to the next class; the winner
-    # stamps its own class here. One row per namespace; -1 (the read-time default) means
-    # nothing served yet, so the rotation begins at class 0.
+    # The namespace's one round-robin cursor, which this connector no longer uses (see
+    # slot_rotation). Kept, as conn_limits.reserved_deletes is, for an older connector
+    # sharing the namespace.
     """
     CREATE TABLE IF NOT EXISTS slot_rr_cursor (
         namespace  text     NOT NULL,
         last_class smallint NOT NULL,
         PRIMARY KEY (namespace)
+    )
+    """,
+    # Round-robin rotation cursor per slot: the requester class the slot was granted to
+    # last. The round-robin acquire reads it to rotate the slot's service to the next class;
+    # the winner stamps its own class here. One row per slot granted at least once; no row
+    # (-1 at read time) means nothing served yet, so the rotation begins at class 0. A table
+    # of its own, as slot_progress is, so a deployment gains it without an ALTER of
+    # conn_slots.
+    """
+    CREATE TABLE IF NOT EXISTS slot_rotation (
+        namespace  text     NOT NULL,
+        slot_id    integer  NOT NULL,
+        last_class smallint NOT NULL,
+        PRIMARY KEY (namespace, slot_id)
     )
     """,
     # reserved_deletes held a delete-channel slot reservation the connector no longer

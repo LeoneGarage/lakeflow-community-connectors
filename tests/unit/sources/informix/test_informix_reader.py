@@ -1192,6 +1192,37 @@ class ReaderContractTests(LakeflowContractCase):
         )
         self.assertEqual(read_table.call_count, 2)  # once in latest_offset, once on miss
 
+    def test_partitioned_rows_are_served_for_the_end_they_were_read_to(self):
+        # The rows latest_offset reads are kept by start alone: planned again from the same
+        # start to a later end, the range Spark then planned to the first end was served the
+        # later read's rows, and the next batch served those past the first end again.
+        connector = self._partitioned_connector()
+        start = {"phase": "stream", "commit_lsn": "5"}
+        first, later = (
+            {"phase": "stream", "commit_lsn": "6"},
+            {"phase": "stream", "commit_lsn": "7"},
+        )
+        reads = iter(
+            [
+                ([{"id": 3}], first),
+                ([{"id": 3}, {"id": 4}], later),
+                ([{"id": 3}], first),
+            ]
+        )
+
+        def read(*_args, **_kwargs):
+            rows, end = next(reads)
+            return iter(rows), dict(end)
+
+        with mock.patch.object(connector, "_read_upserts", side_effect=read):
+            self.assertEqual(connector.latest_offset("app.orders", {}, start), first)
+            self.assertEqual(connector.latest_offset("app.orders", {}, start), later)
+            partitions = connector.get_partitions("app.orders", {}, start, first)
+
+        self.assertEqual(
+            partitions, [{"kind": "embedded", "rows": [{"id": 3}], "transformed": True}]
+        )
+
     def test_partitioned_cache_miss_replay_fails_closed_on_a_short_read(self):
         # A recompute that reaches a lower LSN than the committed end must raise rather
         # than serve a prefix: Spark would commit ``end`` and the rest would be lost. It

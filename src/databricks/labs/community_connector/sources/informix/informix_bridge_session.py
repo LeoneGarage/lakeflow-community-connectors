@@ -23,6 +23,7 @@ from databricks.labs.community_connector.sources.informix.informix_host_sharing 
     _catalog_column,
     _field,
     _sysmaster_database_name,
+    _transport_closed,
 )
 from databricks.labs.community_connector.sources.informix.informix_keys import (
     _PROMOTE_UNIQUE_INDEX_OPTION,
@@ -135,7 +136,14 @@ class _BridgeSessionMixin:
         # Tests and injected bridges built with ``object.__new__`` already
         # supply a ready transport and intentionally bypass ``__init__``.
         if getattr(self, "_connected", True):
-            return
+            transport = getattr(self, "transport", None)
+            if not (self.__dict__.get("_connected") and _transport_closed(transport)):
+                return
+            # The client closed itself under a call that returned: a command done and then
+            # SQ_EXIT, the server ending the session. Taken for connected, the next query
+            # failed, "session is not open", where a caller without a reconnect loop gave up.
+            # Connected again, the slot kept, as after reset_transport.
+            self.reset_transport()
         with self._connect_lock:
             if self._connected:
                 return
@@ -191,6 +199,10 @@ class _BridgeSessionMixin:
                         )
             try:
                 self._connect_transport()
+                if _transport_closed(self.transport):
+                    # A setup command the server ended the session after (SQ_EXIT): a lost
+                    # connection, not one ready.
+                    raise SqliTransportError("Informix ended the SQLI session during setup")
                 self._connected = True
             except Exception:
                 # The session may be open already: a check after the login failed. Not
@@ -1017,6 +1029,7 @@ class _BridgeSessionMixin:
                 # here, or the next read's first operation would fail on it before it
                 # could claim a slot.
                 lease_lost = getattr(self, "_connection_lease_lost", None)
+                lost = lease_lost is not None and lease_lost.is_set()
                 if lease_lost is not None:
                     lease_lost.clear()
                 self._lease_loss_unseen = False
@@ -1027,9 +1040,11 @@ class _BridgeSessionMixin:
                 # Publish the backlog hint here: this is the last point at which
                 # the connection is still live *and* the slot is still held, which
                 # is exactly the position a waiter cannot reach. Advisory, so it
-                # must never turn a completed read into a failed one.
+                # must never turn a completed read into a failed one. Not with the lease
+                # lost: the slot is another reader's, and the hint's read of the current
+                # LSN was a query outside max.concurrent.connections.
                 slot = getattr(self, "_connection_slot", None)
-                if slot is not None:
+                if slot is not None and not lost:
                     self._publish_connection_backlog_hint()
                 try:
                     close = getattr(self.transport, "close", None)

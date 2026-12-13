@@ -41,6 +41,34 @@ from informix_test_support import (
 class IndexScanContractTests(LakeflowContractCase):
     """The contract suite's tests of index_scan: run against the in-memory bridge."""
 
+    def test_the_keys_read_again_at_the_end_each_show_the_drain_is_live(self):
+        # The rows of each key in doubt are read again, a query a key, with no word to the
+        # drain's watchdog: many keys outlasted a short connection.wait.timeout.seconds, and
+        # the drain was failed as hung (280).
+        read_keys = 0
+        for seed in range(12):
+            events: list[str] = []
+            source = _IndexScanSource(random_module.Random(seed))
+            key_rows = source.key_rows
+
+            def recording_key_rows(*args, _key_rows=key_rows, _events=events, **kwargs):
+                _events.append("key")
+                return _key_rows(*args, **kwargs)
+
+            source.key_rows = recording_key_rows
+            make = self.connector
+
+            def connector(*args, _make=make, _events=events, **kwargs):
+                made = _make(*args, **kwargs)
+                made._drain_progress = lambda: _events.append("ping")
+                return made
+
+            with mock.patch.object(self, "connector", connector):
+                self._index_scan(source, 8)
+            read_keys += events.count("key")
+            with self.subTest(seed=seed):
+                self.assertNotIn("key key", " ".join(events))
+        self.assertGreater(read_keys, 1)
     def test_a_keyed_change_log_snapshot_and_the_stream_after_it_add_up_to_the_table(self):
         # A table with a key of its own on the append path took the plain key-paged
         # snapshot, and its stream started at the snapshot's page-start LSN unfiltered: a

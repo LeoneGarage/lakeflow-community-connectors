@@ -1112,11 +1112,15 @@ class _SchemaMixin:
                     )
             # Keyed by the option alone where the catalog gives no key, as the read's own
             # override marks it (_apply_primary_key_override): unmarked, a keyless table
-            # with snapshot.scan=keyset(...) failed the delete flow's first check (432).
+            # with snapshot.scan=keyset(...) failed the delete flow's first check (432). Only
+            # the option's: a promoted nullable index is the table's own key to the read, which
+            # refuses keyset(...) with it, and marked here the check passed it and the delete
+            # flow waited on an upsert reader that failed.
             cached = replace(
                 cached,
                 primary_keys=key,
-                key_only_from_option=cached.key_only_from_option or not cached.primary_keys,
+                key_only_from_option=cached.key_only_from_option
+                or (override is not None and not cached.primary_keys),
             )
             _ensure_selected_keys(cached)
             _ensure_materializable(cached, self._with_connection_scan(table_options))

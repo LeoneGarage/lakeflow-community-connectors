@@ -199,6 +199,27 @@ class BridgeSessionContractTests(LakeflowContractCase):
         self.assertFalse(bridge._connection_lease_lost.is_set())
         self.assertFalse(bridge._lease_loss_unseen)
 
+    def test_a_release_after_a_lost_lease_asks_the_server_nothing(self):
+        # Its loss cleared first, a release of a lease the heartbeat had just lost published
+        # the backlog hint, reading the current LSN on a session whose slot another reader
+        # held by then: a query outside max.concurrent.connections.
+        bridge = object.__new__(PurePythonInformixBridge)
+        bridge._operation_lock = threading.RLock()
+        bridge._connect_lock = threading.RLock()
+        bridge._connection_lease_lost = threading.Event()
+        bridge._connection_lease_lost.set()
+        bridge._lease_loss_unseen = True
+        bridge._connected = True
+        bridge._connection_slot = "slot-0001"
+        bridge.transport = mock.Mock(spec=["close"])
+        bridge._release_connection_slot = lambda **_: None
+        with mock.patch.object(bridge, "_publish_connection_backlog_hint") as hint:
+            bridge.release_connection()
+        hint.assert_not_called()
+        bridge.transport.close.assert_called_once()
+        self.assertFalse(bridge._connection_lease_lost.is_set())
+        self.assertFalse(bridge._connected)
+
     def test_the_bridge_reads_the_rows_with_a_null_in_an_index_column(self):
         bridge = object.__new__(PurePythonInformixBridge)
         bridge.options = {}
@@ -1971,6 +1992,51 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
                 bridge._heartbeat_connection_slot(object(), stop, lambda: reported.append(True))
 
         self.assertEqual(reported, [])
+
+    def test_a_client_the_server_closed_under_a_command_is_connected_again(self):
+        # A command done and then SQ_EXIT closes the client (SQ_EXIT after SQ_DONE), which
+        # the bridge, still taking itself for connected, never saw: the next query failed,
+        # "session is not open", where a caller without a reconnect loop gave up.
+        class Transport:
+            db_locale = "en_US.819"
+
+            def __init__(self):
+                self.state = types.SimpleNamespace(name="POISONED")
+                self.connects = 0
+
+            def connect(self):
+                self.connects += 1
+                self.state = types.SimpleNamespace(name="DATABASE_OPEN")
+
+            def close(self):
+                pass
+
+            def execute(self, sql, parameters=(), max_result_bytes=None):
+                return [{"dbs_collate": "en_US.819"}]
+
+            def execute_command(self, sql):
+                pass
+
+        bridge = informix_module.PurePythonInformixBridge(
+            {
+                "hostname": "localhost",
+                "database": "demo",
+                "user": "informix",
+                "password": "secret",
+                "server": "demo_on",
+            }
+        )
+        bridge.transport = Transport()
+        bridge._connected = True
+        bridge._is_ansi_database = False
+        bridge._newline_refused = True
+        bridge._lakebase_slot = object()  # the slot it holds, kept
+        bridge._apply_startup_jitter = lambda: None
+
+        bridge._ensure_connected()
+
+        self.assertEqual(bridge.transport.connects, 1)
+        self.assertTrue(bridge._connected)
 
     def test_a_release_whose_hint_read_breaks_an_ansi_commit_returns(self):
         # The hint's log position read is an operation, so in an ANSI database it ends with

@@ -727,6 +727,26 @@ class SchemaContractTests(LakeflowContractCase):
         self.assertEqual(again["commit_lsn"], "90")
         self.assertNotIn("floor_seed", again)
 
+    def test_an_own_start_sent_back_below_the_retained_log_fails(self):
+        # Sent back (477) to an upsert start the log no longer holds, the delete reader gave
+        # its position back unchanged: a triggered update ended the flow at once, every time,
+        # and a continuous one stalled, with nothing but a warning, while no snapshot came to
+        # replace it outside auto_snapshot.
+        bridge = FakeBridge()
+        reader = self._floor_updates(bridge)
+        bridge.now = 120
+        _, seeded = reader(3, "full_refresh").read_table_deletes("app.orders", {}, {})
+        _, waiting = reader(4).read_table_deletes("app.orders", seeded, {})
+        table = Table.parse(_table(), "demo")
+        later = reader(4)
+        later._publish_upsert_channel_start(
+            table, 90, seeded["schema_id"], _schema_fingerprint(table), later._pipeline_scope()
+        )
+        bridge.minimum = 100
+
+        with self.assertRaises(informix_module.LogRetentionError):
+            reader(4).read_table_deletes("app.orders", waiting, {})
+
     def test_an_upsert_start_published_as_the_own_start_is_taken_is_kept(self):
         # The upsert reader published its start after the delete reader looked for one and
         # before it took the update's start: neither the reader's note (no own start yet)
@@ -755,20 +775,24 @@ class SchemaContractTests(LakeflowContractCase):
         self.assertEqual(start[0], 90)
 
     def test_an_own_start_restart_that_waits_keeps_its_position(self):
-        # The upsert reader's start is below the retained log: the restart waits for a
-        # resnapshot (202). It waited on an offset of advisory fields, which lost the own
-        # start: the next batch bootstrapped as a reader with no checkpoint, at a start
-        # published later and above the refresh's.
+        # The upsert reader's start is below the retained log (202). It waited on an offset
+        # of advisory fields, which lost the own start: the next batch bootstrapped as a
+        # reader with no checkpoint, at a start published later and above the refresh's.
+        # Then it gave its position back unchanged, which ended a triggered update's flow
+        # at once, every update, while no snapshot came outside auto_snapshot: it fails,
+        # its position kept, as its upsert reader would (283).
         bridge = FakeBridge()
         reader = self._floor_updates(bridge)
         table, seeded = self._own_start_sent_back(bridge, reader, 30)
         bridge.minimum = 50
 
-        with self.assertLogs(informix_modules.LOGGER, level="WARNING") as logs:
-            _, waiting = reader(4).read_table_deletes("app.orders", seeded, {})
+        with (
+            self.assertLogs(informix_modules.LOGGER, level="WARNING") as logs,
+            self.assertRaises(informix_module.LogRetentionError),
+        ):
+            reader(4).read_table_deletes("app.orders", seeded, {})
 
         self.assertIn("waiting for a resnapshot", "\n".join(logs.output))
-        self.assertEqual(waiting, seeded)
 
     def test_an_upsert_start_published_before_capacity_lowers_the_own_start(self):
         # A partitioned reader serving a staged snapshot publishes its start only before
