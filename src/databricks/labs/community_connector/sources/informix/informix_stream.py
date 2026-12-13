@@ -106,6 +106,7 @@ from databricks.labs.community_connector.sources.informix.lakebase_state import 
     list_spill_runs,
     merge_spill_run,
     publish_state_record,
+    reset_spill_runs,
 )
 from databricks.labs.community_connector.sources.informix.sqli_codec import (
     SqliProtocolError,
@@ -217,6 +218,28 @@ class _StreamMixin:
                 self._snapshot_cleanup_executor().submit(self._delete_spill_pages, path)
 
         return _CdcSpill(threshold, write, delete, layouts, scope, natives, commit)
+
+    def _reset_spilled_runs(self, table: Table, channels: list[str], start_lsn: int) -> None:
+        # Docstring: Before ``channels`` read the table again from ``start_lsn``: its spilled
+        # runs above it are not finished for them (see reset_spill_runs), so a poll writes
+        # their pages again.
+
+        scope = _spill_scope(getattr(self, "_registration_scope", None))
+        if scope is None or not getattr(self, "_snapshot_staging_location", None):
+            return
+        native = table.native_identity
+        self._state(
+            reset_spill_runs,
+            self._lakebase_state_namespace(),
+            "/".join((*self._table_state_keys_for(native), _CDC_SPILL_SCHEMA, scope)),
+            channels,
+            start_lsn,
+            operation="spilled-run reset",
+        )
+        # This process's own pending runs go with them, listed again at the next settlement.
+        for channel in channels:
+            self._spill_runs.pop((native, channel), None)
+            self._spill_runs_listed.pop((native, channel), None)
 
     def _spill_run_key(self, native_identity: str, scope: str, run: str) -> str:
         # Docstring: A run's Lakebase record key, under its table's state prefix so the

@@ -571,6 +571,42 @@ class ScanContractTests(LakeflowContractCase):
 
         self.assertEqual(page([capture], 1), page([other, capture], 2))
 
+    def test_a_fuse_drain_retried_at_the_same_snapshot_keeps_the_first_ones_commit_time(self):
+        # A drain that failed after staging a page, retried in the update on a quiet log, took
+        # the same snapshot LSN and a new commit time for its rows: on FUSE the page staged
+        # first was found unequal, and every retry failed (218) until the log moved on.
+        bridge = FakeBridge()
+        bridge.rows.append({"id": 3, "value": "c"})
+        connector = self.connector(
+            bridge,
+            registration_scope="fuse-retry",
+            **{"snapshot.page.size": "1", "snapshot.staging.transport": "fuse"},
+        )
+        real = connector._publish_snapshot_stage_page
+
+        def fail_on_the_second_page(*args, **kwargs):
+            if args[4] == 1:
+                raise InformixError("the drain failed after its first page")
+            return real(*args, **kwargs)
+
+        times = iter([1_700_000_100, 1_700_000_200])
+        with mock.patch.object(connector, "_source_utc_time", side_effect=lambda: next(times)):
+            with (
+                mock.patch.object(
+                    connector, "_publish_snapshot_stage_page", fail_on_the_second_page
+                ),
+                self.assertRaisesRegex(InformixError, "after its first page"),
+            ):
+                rows, _ = connector.read_table("app.orders", {}, {})
+                list(rows)
+            rows, _ = connector.read_table("app.orders", {}, {})
+            rows = list(rows)
+        self.assertEqual([row["id"] for row in rows], [1])
+        self.assertEqual(
+            rows[0][informix_module.COMMIT_TIME],
+            informix_module._commit_time_value(1_700_000_100),
+        )
+
     def test_consistent_snapshot_publishes_fresh_resume_lsn_to_both_readers(self):
         bridge = FakeBridge()
 

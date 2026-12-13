@@ -376,6 +376,48 @@ WHERE namespace = %(namespace)s
 )
 
 
+_RESET_SPILL_RUNS = _sql(
+    """
+UPDATE state_records
+SET record = jsonb_set(
+  record, '{done}', COALESCE(record->'done', '{}'::jsonb) - %(channels)s::text[]
+)
+WHERE namespace = %(namespace)s
+  AND record_type = 'cdc-spill-run'
+  AND record_key LIKE %(record_key_pattern)s
+  AND COALESCE(record->>'commit_lsn', record->>'begin_lsn')::numeric > %(start_lsn)s
+RETURNING record_key
+"""
+)
+
+
+def reset_spill_runs(
+    connection: Any, namespace: str, runs_prefix: str, channels: list[str], start_lsn: int
+) -> int:
+    # Docstring: Take ``channels`` off as finished for the spilled runs under ``runs_prefix``
+    # (a table's spill prefix and scope) that committed above ``start_lsn`` (or began there,
+    # the commit unknown); return how many.
+    #
+    # A channel started again below a run it had finished (a full refresh from an older
+    # extract, a delete reader sent back below a full refresh's own start) reads the run's
+    # transaction again. Marked finished by every channel, its pages were deleted and a poll
+    # writes none: the read found no page (221) until the record expired.
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            _RESET_SPILL_RUNS,
+            {
+                "namespace": namespace,
+                "record_key_pattern": f"{runs_prefix}/%",
+                "channels": list(channels),
+                "start_lsn": int(start_lsn),
+            },
+        )
+        count = len(cursor.fetchall())
+    connection.commit()
+    return count
+
+
 def merge_spill_run(
     connection: Any, namespace: str, record_key: str, record: dict[str, Any]
 ) -> dict[str, Any]:

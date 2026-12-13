@@ -1344,6 +1344,9 @@ class _SchemaMixin:
             self._publish_delete_snapshot_floor(
                 table, schema_id, snapshot_lsn, pipeline_scope, resnapshot=resnapshot
             )
+        # The channels that start from this snapshot read again what committed after it: a
+        # full refresh from an older extract, transactions they had finished.
+        self._reset_spilled_runs(table, ["upsert", "delete"] if floor else ["upsert"], snapshot_lsn)
         # The floor first: a delete reader that started at an earlier snapshot's floor takes
         # this update's start as the sign that the floor is settled (_confirmed_floor_seed).
         # Publish only once the strategy has finalized its safe handoff:

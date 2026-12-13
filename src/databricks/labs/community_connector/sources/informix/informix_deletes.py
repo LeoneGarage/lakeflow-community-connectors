@@ -362,6 +362,9 @@ class _DeleteChannelMixin:
             logging.getLogger(__name__).warning(
                 _m(477, table.exposed_name, restart_from["floor_seed"], end["commit_lsn"])
             )
+            # It reads again what committed above that start, spilled transactions it had
+            # finished included.
+            self._reset_spilled_runs(table, ["delete"], int(end["commit_lsn"]))
         if seeded is not None and end.get("commit_lsn") is not None:
             end = {**end, "floor_seed": seeded}
             if seed_floor is not None:

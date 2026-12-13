@@ -50,6 +50,7 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _SNAPSHOT_SCAN_KEYSET,
     _SNAPSHOT_SCAN_OPTION,
     _UNL_SNAPSHOT_MODES,
+    COMMIT_TIME,
     InformixError,
     _m,
 )
@@ -66,6 +67,7 @@ from databricks.labs.community_connector.sources.informix.informix_shards import
 from databricks.labs.community_connector.sources.informix.informix_transactions import (
     _dropped_mount_error,
     _filtered_pages,
+    _is_path,
     _remove_tree,
     _strict_lsn,
 )
@@ -76,6 +78,9 @@ from databricks.labs.community_connector.sources.informix.informix_unload import
     _offset,
     _shape_snapshot,
 )
+
+# No page 0 staged at a snapshot yet (_staged_page_commit_time).
+_NOT_STAGED = object()
 
 
 class _ScanMixin:
@@ -740,8 +745,19 @@ class _ScanMixin:
                 page_rows: list[dict[str, Any]],
             ) -> None:
                 nonlocal page_count, row_count, shaped_bytes, previous_upper_pk, first_upper_pk
+                nonlocal commit_time
                 if not page_rows:
                     return
+                if page_index == 0 and scan_index is None and self._staging_transport() is None:
+                    # An earlier attempt of this update failed after staging at this snapshot
+                    # (a quiet log gives a retry the same LSN): its rows' commit time, so the
+                    # pages are equal. On FUSE a page found unequal fails (218), retry after
+                    # retry, until the log moves on. Over REST a page is written over.
+                    earlier = self._staged_page_commit_time(
+                        table, pipeline_scope, schema_id, snapshot_lsn
+                    )
+                    if earlier is not _NOT_STAGED:
+                        commit_time = earlier
                 for index, row in enumerate(page_rows):
                     if not isinstance(row, dict) or set(row) != expected_columns:
                         # 248: Consistent snapshot row {} does not exactly match table columns for
@@ -1360,6 +1376,28 @@ class _ScanMixin:
             "staged": staged,
             "rows": rows,
         }
+
+    def _staged_page_commit_time(
+        self, table: Table, pipeline_scope: str, schema_id: str, snapshot_lsn: int
+    ) -> Any:
+        # Docstring: The commit time (epoch seconds, or None) of the rows page 0 at this
+        # snapshot holds, staged by an earlier attempt, or _NOT_STAGED where none is there.
+
+        page = os.path.join(
+            self._snapshot_stage_namespace(table, pipeline_scope, schema_id),
+            "runs",
+            str(snapshot_lsn),
+            "page-00000000",
+            "data.json.gz",
+        )
+        if not _is_path(page):
+            return _NOT_STAGED
+        record = self._read_snapshot_stage_page_record(
+            table, pipeline_scope, schema_id, snapshot_lsn, 0
+        )
+        rows = _decode_snapshot_stage_value(record["rows"])
+        value = rows[0].get(COMMIT_TIME) if rows else None
+        return None if value is None else int(value.timestamp())
 
     def _scan_progress_writer(self, table, scope, schema_id, index, commit_time, initial):
         # Docstring: ``(begin, page)``: record that a scan under ``scope`` began at a

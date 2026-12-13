@@ -163,6 +163,9 @@ class _FakeCursor:
         if "'cdc-spill-run'" in text and text.startswith("SELECT record FROM state_records"):
             self._select_spill_runs(args)
             return
+        if "'cdc-spill-run'" in text and text.startswith("UPDATE state_records"):
+            self._reset_spill_runs(args)
+            return
         if "'table-activity'" in text and "INSERT INTO state_records" in text:
             self._touch_activity(args)
             return
@@ -611,6 +614,23 @@ class _FakeCursor:
         self._database.records.pop(key, None)
         self._database.record_types.pop(key, None)
         self._database.record_created.pop(key, None)
+
+    def _reset_spill_runs(self, args: dict) -> None:
+        # The runs above the start lose the channels' done marks; RETURNING their keys.
+        self._result = []
+        with self._database.lock:
+            for key in self._spill_run_keys(args):
+                record = json.loads(self._database.records[key])
+                position = record.get("commit_lsn") or record.get("begin_lsn")
+                if position is None or int(position) <= int(args["start_lsn"]):
+                    continue
+                done = {
+                    channel: mark
+                    for channel, mark in (record.get("done") or {}).items()
+                    if channel not in args["channels"]
+                }
+                self._database.records[key] = json.dumps({**record, "done": done})
+                self._result.append((key[1],))
 
     def _delete_spill_run(self, args: dict) -> None:
         key = (args["namespace"], args["record_key"])

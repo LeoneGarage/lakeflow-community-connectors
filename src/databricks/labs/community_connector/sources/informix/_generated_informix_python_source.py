@@ -9377,6 +9377,48 @@ def register_lakeflow_source(spark):
     )
 
 
+    _RESET_SPILL_RUNS = _sql(
+        """
+    UPDATE state_records
+    SET record = jsonb_set(
+      record, '{done}', COALESCE(record->'done', '{}'::jsonb) - %(channels)s::text[]
+    )
+    WHERE namespace = %(namespace)s
+      AND record_type = 'cdc-spill-run'
+      AND record_key LIKE %(record_key_pattern)s
+      AND COALESCE(record->>'commit_lsn', record->>'begin_lsn')::numeric > %(start_lsn)s
+    RETURNING record_key
+    """
+    )
+
+
+    def reset_spill_runs(
+        connection: Any, namespace: str, runs_prefix: str, channels: list[str], start_lsn: int
+    ) -> int:
+        # Docstring: Take ``channels`` off as finished for the spilled runs under ``runs_prefix``
+        # (a table's spill prefix and scope) that committed above ``start_lsn`` (or began there,
+        # the commit unknown); return how many.
+        #
+        # A channel started again below a run it had finished (a full refresh from an older
+        # extract, a delete reader sent back below a full refresh's own start) reads the run's
+        # transaction again. Marked finished by every channel, its pages were deleted and a poll
+        # writes none: the read found no page (221) until the record expired.
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                _RESET_SPILL_RUNS,
+                {
+                    "namespace": namespace,
+                    "record_key_pattern": f"{runs_prefix}/%",
+                    "channels": list(channels),
+                    "start_lsn": int(start_lsn),
+                },
+            )
+            count = len(cursor.fetchall())
+        connection.commit()
+        return count
+
+
     def merge_spill_run(
         connection: Any, namespace: str, record_key: str, record: dict[str, Any]
     ) -> dict[str, Any]:
@@ -22225,6 +22267,9 @@ def register_lakeflow_source(spark):
                 self._publish_delete_snapshot_floor(
                     table, schema_id, snapshot_lsn, pipeline_scope, resnapshot=resnapshot
                 )
+            # The channels that start from this snapshot read again what committed after it: a
+            # full refresh from an older extract, transactions they had finished.
+            self._reset_spilled_runs(table, ["upsert", "delete"] if floor else ["upsert"], snapshot_lsn)
             # The floor first: a delete reader that started at an earlier snapshot's floor takes
             # this update's start as the sign that the floor is settled (_confirmed_floor_seed).
             # Publish only once the strategy has finalized its safe handoff:
@@ -25587,6 +25632,9 @@ def register_lakeflow_source(spark):
                 logging.getLogger(__name__).warning(
                     _m(477, table.exposed_name, restart_from["floor_seed"], end["commit_lsn"])
                 )
+                # It reads again what committed above that start, spilled transactions it had
+                # finished included.
+                self._reset_spilled_runs(table, ["delete"], int(end["commit_lsn"]))
             if seeded is not None and end.get("commit_lsn") is not None:
                 end = {**end, "floor_seed": seeded}
                 if seed_floor is not None:
@@ -29320,6 +29368,9 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/informix/informix_scan.py
     ########################################################
 
+    _NOT_STAGED = object()
+
+
     class _ScanMixin:
         # Docstring: Incremental chunks, snapshots, and the index-ordered scan's progress files.
 
@@ -29982,8 +30033,19 @@ def register_lakeflow_source(spark):
                     page_rows: list[dict[str, Any]],
                 ) -> None:
                     nonlocal page_count, row_count, shaped_bytes, previous_upper_pk, first_upper_pk
+                    nonlocal commit_time
                     if not page_rows:
                         return
+                    if page_index == 0 and scan_index is None and self._staging_transport() is None:
+                        # An earlier attempt of this update failed after staging at this snapshot
+                        # (a quiet log gives a retry the same LSN): its rows' commit time, so the
+                        # pages are equal. On FUSE a page found unequal fails (218), retry after
+                        # retry, until the log moves on. Over REST a page is written over.
+                        earlier = self._staged_page_commit_time(
+                            table, pipeline_scope, schema_id, snapshot_lsn
+                        )
+                        if earlier is not _NOT_STAGED:
+                            commit_time = earlier
                     for index, row in enumerate(page_rows):
                         if not isinstance(row, dict) or set(row) != expected_columns:
                             # 248: Consistent snapshot row {} does not exactly match table columns for
@@ -30602,6 +30664,28 @@ def register_lakeflow_source(spark):
                 "staged": staged,
                 "rows": rows,
             }
+
+        def _staged_page_commit_time(
+            self, table: Table, pipeline_scope: str, schema_id: str, snapshot_lsn: int
+        ) -> Any:
+            # Docstring: The commit time (epoch seconds, or None) of the rows page 0 at this
+            # snapshot holds, staged by an earlier attempt, or _NOT_STAGED where none is there.
+
+            page = os.path.join(
+                self._snapshot_stage_namespace(table, pipeline_scope, schema_id),
+                "runs",
+                str(snapshot_lsn),
+                "page-00000000",
+                "data.json.gz",
+            )
+            if not _is_path(page):
+                return _NOT_STAGED
+            record = self._read_snapshot_stage_page_record(
+                table, pipeline_scope, schema_id, snapshot_lsn, 0
+            )
+            rows = _decode_snapshot_stage_value(record["rows"])
+            value = rows[0].get(COMMIT_TIME) if rows else None
+            return None if value is None else int(value.timestamp())
 
         def _scan_progress_writer(self, table, scope, schema_id, index, commit_time, initial):
             # Docstring: ``(begin, page)``: record that a scan under ``scope`` began at a
@@ -32082,6 +32166,28 @@ def register_lakeflow_source(spark):
                     self._snapshot_cleanup_executor().submit(self._delete_spill_pages, path)
 
             return _CdcSpill(threshold, write, delete, layouts, scope, natives, commit)
+
+        def _reset_spilled_runs(self, table: Table, channels: list[str], start_lsn: int) -> None:
+            # Docstring: Before ``channels`` read the table again from ``start_lsn``: its spilled
+            # runs above it are not finished for them (see reset_spill_runs), so a poll writes
+            # their pages again.
+
+            scope = _spill_scope(getattr(self, "_registration_scope", None))
+            if scope is None or not getattr(self, "_snapshot_staging_location", None):
+                return
+            native = table.native_identity
+            self._state(
+                reset_spill_runs,
+                self._lakebase_state_namespace(),
+                "/".join((*self._table_state_keys_for(native), _CDC_SPILL_SCHEMA, scope)),
+                channels,
+                start_lsn,
+                operation="spilled-run reset",
+            )
+            # This process's own pending runs go with them, listed again at the next settlement.
+            for channel in channels:
+                self._spill_runs.pop((native, channel), None)
+                self._spill_runs_listed.pop((native, channel), None)
 
         def _spill_run_key(self, native_identity: str, scope: str, run: str) -> str:
             # Docstring: A run's Lakebase record key, under its table's state prefix so the

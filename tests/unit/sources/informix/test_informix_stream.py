@@ -183,6 +183,48 @@ class StreamContractTests(LakeflowContractCase):
         deletes._settle_spilled_runs(table, checkpoint, {}, True)
         self.assertEqual(self._spill_record(deletes, key)["done"], {"upsert": True, "delete": True})
 
+    def test_a_run_both_channels_finished_is_written_again_when_they_start_below_it(self):
+        # Finished by both channels, a run's pages go and its record stays, so a poll that
+        # reads its transaction again writes none. A full refresh from an older extract, or a
+        # delete reader sent back below a full refresh's own start, served it again: no page
+        # was there (221) until the record expired, four days on.
+        connector = self.connector(FakeBridge(), registration_scope="spill-rewind")
+        table = connector._table("app.orders", {})
+        changes = [
+            {"op": "INSERT", "tx_id": 7, "lsn": 102 + i, "table": table.identity, "row": {"id": i}}
+            for i in range(3)
+        ]
+        part, run, key = self._spilled_run(connector, table, changes, commit=110)
+        tx = informix_module.CommittedTransaction(7, 101, 110, 101, ())
+        checkpoint = {"commit_lsn": "110", "begin_lsn": "110"}
+        for deletes in (False, True):
+            connector._note_spilled_runs([part], tx, deletes)
+            connector._settle_spilled_runs(table, checkpoint, {}, deletes)
+        self._flush_snapshot_cleanup(connector)
+        self.assertFalse(os.path.isdir(run))
+        self.assertEqual(
+            self._spill_record(connector, key)["done"], {"upsert": True, "delete": True}
+        )
+        # A run above the new start is the channels' to read again; one below it is not.
+        below = connector._spill_run_key(table.native_identity, part["pipeline_scope"], "x-1-2-y")
+        informix_module.merge_spill_run(
+            connector._lakebase_connection(),
+            connector._lakebase_state_namespace(),
+            below,
+            {"run": "x-1-2-y", "begin_lsn": "50", "commit_lsn": "60", "done": {"upsert": True}},
+        )
+        with mock.patch.object(
+            connector, "_reset_spilled_runs", wraps=connector._reset_spilled_runs
+        ) as reset:
+            connector._publish_snapshot_boundary(
+                table, "5" * 32, 100, 100, connector._pipeline_scope()
+            )
+        reset.assert_called_once_with(table, ["upsert", "delete"], 100)
+        self.assertEqual(self._spill_record(connector, key)["done"], {})
+        self.assertEqual(self._spill_record(connector, below)["done"], {"upsert": True})
+        _, written, _ = self._spilled_run(connector, table, changes, commit=110)
+        self.assertTrue(os.path.isdir(written))
+
     def test_a_listed_spilled_run_is_finished_by_its_commit_not_its_begin(self):
         # Informix can hand a channel a transaction whose BEGIN lies below the channel's
         # restart LSN (its first captured change came later), so a run found in Lakebase
