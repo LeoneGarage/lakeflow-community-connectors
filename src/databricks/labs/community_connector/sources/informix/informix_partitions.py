@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import random
+import sys
 import time
 from dataclasses import replace
 from typing import Any, Callable, Iterable, Iterator, Sequence
@@ -81,6 +82,7 @@ from databricks.labs.community_connector.sources.informix.informix_registration 
     SchemaTransitionUnavailable,
     SharedStateAccessUnavailable,
     Table,
+    _marks_read_start,
     _range_emits_nothing,
     _replay_between_offsets,
 )
@@ -490,6 +492,7 @@ class _PartitionMixin:
 
         return self._output_rows(rows, table_options, columns), offset
 
+    @_marks_read_start
     def _read_deletes(
         self, table_name: str, start_offset: dict, table_options: dict[str, str]
     ) -> tuple[Iterator[dict], dict]:
@@ -497,6 +500,11 @@ class _PartitionMixin:
 
         # The interface passes None on the first call of the first run, and a batch
         # read always does.
+        if start_offset is not None:
+            # It stages its spilled transactions' pages through the transport an upsert
+            # read keeps going (_read_upserts): begun after the starting credential had
+            # lapsed, its first mint was refused, and it staged over FUSE from then on.
+            self._keep_staging_credential()
         start_offset = start_offset or {}
         effective_start = self._effective_start_offset(start_offset)
         snapshot_mode = self._snapshot_mode(table_options)
@@ -552,6 +560,7 @@ class _PartitionMixin:
                 attempt_index + 1,
             )
 
+        handled = sys.exc_info()[1]
         try:
             try:
                 migration = self._table_migration(table_options)
@@ -607,7 +616,7 @@ class _PartitionMixin:
                     raise
                 return iter(()), self._capacity_retry_offset(start_offset)
         finally:
-            self._release_worker_connection()
+            self._release_worker_connection(handled)
 
     @staticmethod
     def _shared_state_retry_offset(start_offset: dict) -> dict:

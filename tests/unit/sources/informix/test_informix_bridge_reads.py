@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import sqlite3
 import types
 import unittest
 from unittest import mock
@@ -304,6 +305,29 @@ class BoundaryLsnTests(unittest.TestCase):
         self.assertEqual(bridge.current_lsn(), (7 << 32) + (3 << 12))
         self.assertEqual(bridge.boundary_lsn(), (7 << 32) + (2 << 12))
         self.assertLess(bridge.boundary_lsn(), bridge.current_lsn())
+
+    def test_the_minimum_skips_log_files_no_record_was_written_to(self):
+        # A log file added (onparams -a, DYNAMIC_LOGS) or never used shows uniqid 0 until
+        # the server switches to it: the minimum was 0, and every retention check compared
+        # against it passed.
+        database = sqlite3.connect(":memory:")
+        database.execute("CREATE TABLE syslogs (number INT, uniqid INT, used INT)")
+        database.executemany(
+            "INSERT INTO syslogs VALUES (?, ?, ?)", [(1, 41, 9), (2, 42, 3), (3, 0, 0), (4, 0, 0)]
+        )
+
+        class Transport:
+            def execute(self, sql, parameters=()):
+                cursor = database.execute(sql.replace("sysmaster:", ""), parameters)
+                names = [column[0] for column in cursor.description]
+                return [dict(zip(names, row)) for row in cursor.fetchall()]
+
+        bridge = object.__new__(PurePythonInformixBridge)
+        bridge.options = {}
+        bridge.config = {"database": "demo"}
+        bridge.transport = Transport()
+
+        self.assertEqual(bridge.minimum_lsn(), 41 << 32)
 
     def test_capture_boundaries_use_the_conservative_position(self):
         # Every position a snapshot is sequenced against -- the shared initial

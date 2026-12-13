@@ -564,6 +564,10 @@ class _SharedCdcShard:
         # identity -> the capture a read refused (32: the table changed under it). Refused
         # while its consumer still brings it: it reads directly, and the shard on without it.
         self.refused: dict[str, Any] = {}
+        # Given up or retired (see close): it takes no subscriber, and its thread reads no
+        # more. Left open, a poll that took it just before subscribed after, and its
+        # thread read on for that one beside the new leader's session.
+        self.closed = False
         self.shared_restart: int | None = None
         # Where the last read left the covered tables to go on from (ingest's
         # ``advanced``): with the floors of the tables not covered yet, the restart.
@@ -616,6 +620,8 @@ class _SharedCdcShard:
         # and must not take a view either, which would cut the other's buffer at its own
         # checkpoint.
         with self.condition:
+            if self.closed:
+                return False
             if identity in self.refused:
                 if self.refused[identity] == capture:
                     return False
@@ -776,19 +782,22 @@ class _SharedCdcShard:
                 # keep the consumer on direct reads until a covering read is ingested.
                 return None
             table = self.schema.get(identity)
-            if table is None or self.min_lsn is None or self.current_lsn is None:
+            buf = self.buffers.get(identity)
+            if table is None or self.min_lsn is None or self.current_lsn is None or buf is None:
                 return None
             if self.current_lsn < checkpoint_commit_lsn:
                 # The consumer moved on by a direct read past the shard's last read: its log
                 # position would look reinitialized (284) or behind a trigger boundary (295).
                 return None
-            buf = self.buffers.get(identity)
-            if buf is None:
-                return None
             # Drop durably-consumed transactions; keep the rest (peek, don't pop) so a
             # poll that consumes only part of its budget re-serves the remainder.
             while buf and buf[0].commit_lsn <= checkpoint_commit_lsn:
                 buf.popleft()
+            if not buf and self.throttled_locked():
+                # Another table's buffer at the cap stopped the shard reading: an empty view,
+                # taken as authoritative, held this one where it was for as long as that
+                # one did not take its own. It reads directly meanwhile.
+                return None
             committed = list(buf)
             # ``committed`` is the entire retained buffer, so nothing is withheld:
             # the consumer is caught up exactly when the daemon reached end-of-log.
@@ -805,6 +814,15 @@ class _SharedCdcShard:
                 read_start_lsn=self.read_start_lsn if caught_up else None,
                 open_floor=self.open_floor,
             )
+
+    def throttled_locked(self) -> bool:
+        # Docstring: Whether a table's buffer holds the cap, which stops the shard reading. By
+        # the change records held, as the option says: by transactions, a slow reader's
+        # buffer of large ones held many times the cap in rows. Caller holds the lock.
+
+        return any(
+            getattr(buf, "records", len(buf)) >= self.buffer_cap for buf in self.buffers.values()
+        )
 
     # ---- daemon side --------------------------------------------------------
 
@@ -824,11 +842,51 @@ class _SharedCdcShard:
         with self.condition:
             self._evict_locked(identity)
 
+    def close(self):
+        # Docstring: Give the shard up: drop every subscriber, take none again, and let its
+        # thread end. Each subscriber takes up from its checkpoint, as after a restart.
+
+        with self.condition:
+            self.closed = True
+            for identity in list(self.subscribers):
+                self._evict_locked(identity)
+            self.condition.notify_all()
+
     def _evict_locked(self, identity):
         self.subscribers.pop(identity, None)
         for store in (self.buffers, self.cursors, self.examined, self.schema, self.open_begins):
             store.pop(identity, None)
+        if not self.subscribers:
+            # Where the last read left the tables that went: the next to come starts from
+            # its own floor, not held back there (below what the log still holds, perhaps).
+            self.read_position = None
         self._recompute_restart_locked()
+
+    def fit_restart(self, min_lsn: int, current_lsn: int) -> int | None:
+        # Docstring: Fit the restart to the log's bounds before a read, and return it.
+        #
+        # A position the log no longer holds (recycled while the shard was idle or
+        # throttled), or one in a log file past the current one (the log reinitialized),
+        # is no longer continuous with what a read would bring: every table starts over
+        # from its floor, on direct reads until a read covers it again. A floor not covered
+        # yet that the log no longer holds leaves the shard to its consumer's direct read,
+        # which reports it (283, 284). Either way, activated there, every read failed, for
+        # every table, until the floor or the position went.
+
+        def unreadable(lsn: int) -> bool:
+            return lsn < min_lsn or (lsn >> 32) > (current_lsn >> 32)
+
+        with self.condition:
+            if self.read_position is not None and unreadable(self.read_position):
+                self.read_position = None
+                for identity, entry in self.subscribers.items():
+                    self._restart_table_locked(identity)
+                    entry["covered_from"] = None
+                self._recompute_restart_locked()
+            for identity, entry in list(self.subscribers.items()):
+                if not self._covered(entry) and unreadable(int(entry["floor"])):
+                    self._evict_locked(identity)  # recomputes the restart
+            return self.shared_restart
 
     def ingest(self, raw, schema_map, min_lsn, current_lsn, read_start, captures=None, after=None):
         # Docstring: Assemble one read's records into transactions, fan them out per table, and
@@ -903,7 +961,9 @@ class _SharedCdcShard:
             elif committed:
                 advanced = committed[-1].commit_lsn
             else:
-                advanced = self.shared_restart
+                # Nothing read: on from where the read started. The restart, which a table
+                # subscribing meanwhile lowered to its floor, stayed the position after it.
+                advanced = read_start
             # Never advance past the floor of a table this read did not cover. A
             # subscriber that joined (or re-joined after TTL eviction) while the read
             # was in flight lowered shared_restart to its floor; overwriting that here
@@ -964,7 +1024,11 @@ class _SharedCdcShard:
         ]
         for tx in committed:
             for identity, sub in offered:
-                if tx.commit_lsn <= self.cursors.get(identity, 0):
+                # Past its cursor and its checkpoint: one at or below what its consumer
+                # holds stayed in its buffer until a poll took it off, which a flow that
+                # no longer polls does not make (a checkpoint moved back starts the table
+                # over, its buffer too, see subscribe).
+                if tx.commit_lsn <= max(self.cursors.get(identity, 0), int(sub["checkpoint"])):
                     continue
                 if any(
                     _record_matches(record, sub["table"])
@@ -1285,6 +1349,14 @@ def _host_shard_stop_leading(
         leading = endpoints.leading.pop(key, None)
         if leading is None:
             return
+        # Shut down before it is closed: on Linux closing a socket does not wake a thread
+        # blocked in its accept(), and each lead given up left its accept thread and
+        # listening socket behind in a warm worker. Its accept then fails, and the thread
+        # finds the lead gone and ends (_host_shard_accept).
+        listening = getattr(getattr(leading["listener"], "_listener", None), "_socket", None)
+        if listening is not None:
+            with contextlib.suppress(OSError):
+                listening.shutdown(socket.SHUT_RDWR)
         with contextlib.suppress(Exception):
             leading["listener"].close()
         # Each follower accepted is served by a thread waiting for its next poll, without a
@@ -1319,6 +1391,9 @@ def _retire_shared_cdc_shard(key: tuple, shard: _SharedCdcShard) -> bool:
         with shard.condition:
             if shard.live_subscribers():
                 return False
+            # Under its lock, so a subscribe either came first, and it stays, or finds it
+            # closed and reads directly.
+            shard.closed = True
         if _SHARED_CDC_SHARDS.get(key) is shard:
             _SHARED_CDC_SHARDS.pop(key, None)
             _SHARED_CDC_THREADS.pop(key, None)
@@ -1338,6 +1413,8 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
     idle_since: float | None = None
     try:
         while True:
+            if shard.closed:
+                return
             with shard.condition:
                 subscribers = shard.live_subscribers()
                 have_subscribers = bool(subscribers)
@@ -1351,12 +1428,7 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
                 ):
                     return
             with shard.condition:
-                # By the change records held, as the option says: by transactions, a slow
-                # reader's buffer of large ones held many times the cap in rows.
-                throttled = have_subscribers and any(
-                    getattr(buf, "records", len(buf)) >= shard.buffer_cap
-                    for buf in shard.buffers.values()
-                )
+                throttled = have_subscribers and shard.throttled_locked()
                 restart = shard.shared_restart
                 identities = [(identity, sub["table"]) for identity, sub in subscribers.items()]
             if not have_subscribers or throttled or restart is None or shard.reader_factory is None:
@@ -1367,6 +1439,7 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
                 continue
             if reader is None:
                 reader = shard.reader_factory()
+            captures = None
             try:
                 schema_map, unfit = _shard_schema_map(
                     reader._bridge,
@@ -1378,10 +1451,17 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
                     # Its consumer falls back to a direct read, which reports the error;
                     # evicting it keeps its floor from pinning the shared restart.
                     shard.evict(identity)
-                if unfit:
-                    # Taken before the evictions, the restart was still the evicted floor.
-                    with shard.condition:
-                        restart = shard.shared_restart
+                min_lsn = reader._bridge.minimum_lsn()
+                current_lsn = reader._bridge.current_lsn()
+                # Taken after the evictions (before them, the restart was still an evicted
+                # floor), fitted to the log's bounds, for the tables still subscribed then.
+                restart = shard.fit_restart(min_lsn, current_lsn)
+                with shard.condition:
+                    schema_map = {
+                        identity: table
+                        for identity, table in schema_map.items()
+                        if identity in shard.subscribers
+                    }
                 if not schema_map or restart is None:
                     _close_shared_cdc_reader(reader)
                     reader = None
@@ -1389,8 +1469,6 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
                         shard.condition.wait(timeout=_SHARED_CDC_IDLE_POLL_SECONDS)
                     continue
                 captures = {identity: subscribers[identity]["capture"] for identity in schema_map}
-                min_lsn = reader._bridge.minimum_lsn()
-                current_lsn = reader._bridge.current_lsn()
                 after = shard.read_after(schema_map)
                 raw = reader._read_changes_with_reconnect(
                     list(captures.values()),
@@ -1410,7 +1488,7 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
                     _m(155),
                     exc_info=True,
                 )
-                _refuse_changed_capture(shard, identities, error)
+                _refuse_changed_capture(shard, identities, error, captures)
                 shard.mark_unready()
                 # Whatever failed, the next read starts from a fresh look at the catalog.
                 shard.catalog.force_check()
@@ -1427,7 +1505,9 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
         _close_shared_cdc_reader(reader)
 
 
-def _refuse_changed_capture(shard: _SharedCdcShard, identities, error: Exception) -> None:
+def _refuse_changed_capture(
+    shard: _SharedCdcShard, identities, error: Exception, captures: dict | None = None
+) -> None:
     # Docstring: Leave to its own direct read a table a shard read failed on because it changed
     # under the capture its consumer still holds (32), and refuse it that capture again.
     #
@@ -1435,13 +1515,19 @@ def _refuse_changed_capture(shard: _SharedCdcShard, identities, error: Exception
     # new capture, which a delete reader waiting on the upsert reader may not do for long.
     # Its direct read reports the change.
 
+    #
+    # The capture refused is the one the read used (``captures``). Its consumer may have
+    # taken the new one while the read was in flight: that one was refused instead, for
+    # good, and the table read directly until its capture changed again.
+
     for identity, _table in identities:
         # 32: Informix schema changed for {!r} during CDC; run a full refresh before decoding
         # additional records
-        if str(error) == _m(32, identity):
+        if str(error) == _m(32, identity) and captures and identity in captures:
             with shard.condition:
-                if identity in shard.subscribers:
-                    shard.refused[identity] = shard.subscribers[identity]["capture"]
+                entry = shard.subscribers.get(identity)
+                if entry is not None and entry["capture"] == captures[identity]:
+                    shard.refused[identity] = captures[identity]
                     shard.evict(identity)  # the condition's lock is reentrant
 
 

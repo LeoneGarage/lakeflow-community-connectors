@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import functools
 import logging
 import math
@@ -207,12 +208,10 @@ def _host_shard_accept(
                     # 145: Process {} gave up host-shared CDC shard {}-{}
                     logging.getLogger(__name__).warning(_m(145, os.getpid(), key[-2], key[-1]))
             if shard is not None:
-                # Its thread then finds no subscriber and lets its session go. Each
-                # subscriber takes up from its checkpoint, as after a restart.
-                with shard.condition:
-                    identities = list(shard.subscribers)
-                for identity in identities:
-                    shard.evict(identity)
+                # Its thread then ends and lets its session go, and a poll that took the
+                # shard before the lead went subscribes to it no more. Each subscriber
+                # takes up from its checkpoint, as after a restart.
+                shard.close()
             return
         failures = 0
         with endpoints.lock:
@@ -231,6 +230,23 @@ def _host_shard_accept(
         ).start()
 
 
+# What leading a shard fails with only for a while: out of descriptors, memory or space, or
+# a socket name not let go yet.
+_PASSING_LEAD_ERRNOS = frozenset(
+    {
+        errno.EMFILE,
+        errno.ENFILE,
+        errno.ENOSPC,
+        errno.EDQUOT,
+        errno.ENOMEM,
+        errno.ENOBUFS,
+        errno.EADDRINUSE,
+        errno.EAGAIN,
+        errno.EINTR,
+    }
+)
+
+
 def _host_shard_try_lead(
     endpoints: _HostShardEndpoints, key: tuple, reader_factory, config: dict[str, Any]
 ) -> bool:
@@ -239,14 +255,15 @@ def _host_shard_try_lead(
     # The auth key is written before the listener exists, and only a process holding the
     # lock replaces the socket, so a stale socket file of a dead leader is never live.
     # An error other than the lock being taken -- an unusable directory included --
-    # marks host sharing unavailable here, so this process shares within itself.
+    # marks host sharing unavailable here, so this process shares within itself; one that
+    # passes (_PASSING_LEAD_ERRNOS) leaves it to the next poll to try again.
 
     with endpoints.lock:
         if key in endpoints.leading:
             return True
         if endpoints.unavailable:
             return False
-        descriptor = None
+        descriptor = staged = None
         try:
             # POSIX's alone (flock, AF_UNIX, a user id, O_NOFOLLOW): elsewhere host sharing is
             # off, as for an unusable directory, where an ImportError failed the read.
@@ -275,6 +292,19 @@ def _host_shard_try_lead(
         except (OSError, ImportError, AttributeError) as error:
             if descriptor is not None:
                 os.close(descriptor)
+            if staged is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(staged)
+            if isinstance(error, OSError) and error.errno in _PASSING_LEAD_ERRNOS:
+                # Out of descriptors or space, or a socket name not let go yet: the next
+                # poll tries again. Taken for an unusable host, every later poll of the
+                # process shared within it, beside the leader another process became.
+                # 505: Process {} could not lead host-shared CDC shard {}-{} ({}); its
+                # consumers read directly, and the next poll tries again
+                logging.getLogger(__name__).warning(
+                    _m(505, os.getpid(), key[-2], key[-1], f"{type(error).__name__}: {error}")
+                )
+                return False
             endpoints.unavailable = f"{type(error).__name__}: {error}"
             # 146: Host-shared CDC shards are unavailable in process {} ({}); sharing within the
             # process instead
@@ -373,15 +403,28 @@ def _host_shard_forget_other_scopes(
     # Looked over at every poll: a few entries a shard at most, beside a CDC poll.
     with endpoints.lock:
         endpoints.scope_seen[(endpoint, scope)] = now
-        for seen in [seen for seen in endpoints.scope_seen if stale(seen)]:
-            endpoints.scope_seen.pop(seen, None)
-        connections = [
-            endpoints.clients.pop(other) for other in list(endpoints.clients) if stale(other)
-        ]
+        # A request in flight holds its key's lock (_host_shard_request), and may wait up to
+        # _HOST_SHARD_REPLY_SECONDS on its leader, longer than a short shared-state wait:
+        # its scope is left for a later look, its connection open under it.
+        busy = set()
         for other in [other for other in endpoints.client_locks if stale(other)]:
+            guard = endpoints.client_locks[other]
+            if not guard.acquire(blocking=False):
+                busy.add(other)
+                continue
             endpoints.client_locks.pop(other, None)
+            guard.release()
+        for seen in [seen for seen in endpoints.scope_seen if stale(seen)]:
+            if not any(other[1] == seen[1] for other in busy):
+                endpoints.scope_seen.pop(seen, None)
+        connections = [
+            endpoints.clients.pop(other)
+            for other in list(endpoints.clients)
+            if stale(other) and other not in busy
+        ]
         for mirror in [mirror for mirror in endpoints.mirrors if stale(mirror[0])]:
-            endpoints.mirrors.pop(mirror, None)
+            if mirror[0] not in busy:
+                endpoints.mirrors.pop(mirror, None)
     # Closed, each tells its leader's serving thread to stop waiting.
     for connection in connections:
         with contextlib.suppress(OSError):

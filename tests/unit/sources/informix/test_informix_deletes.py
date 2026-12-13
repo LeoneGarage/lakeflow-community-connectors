@@ -231,6 +231,32 @@ class DeletesContractTests(LakeflowContractCase):
 
         self.assertEqual(remove.call_args.args[0], staged)
 
+    def test_a_volume_still_denied_after_its_retries_leaves_a_cleanup_undone_not_failed(self):
+        # The removal opens the stage's directories with retries, and once they run out it
+        # raises SharedStateAccessUnavailable, not the OSError these best-effort cleanups
+        # caught: a page published failed in its candidate's removal, a consumed page's
+        # removal failed a chunk copy, and a finished stage's failed the stream read.
+        connector = self.connector(FakeBridge())
+        table = connector._table("app.orders", {})
+        scope, schema_id = connector._pipeline_scope(), "schema-denied"
+        denied = informix_module.SharedStateAccessUnavailable("temporarily inaccessible")
+        with (
+            mock.patch.object(
+                informix_module.PurePythonInformixBridge,
+                "_remove_connection_slot_tree",
+                side_effect=denied,
+            ),
+            self.assertLogs(informix_modules.LOGGER, "WARNING") as logs,
+        ):
+            connector._publish_snapshot_stage_page(
+                table, scope, schema_id, 100, 0, [{"id": 1, "value": "a"}], None
+            )
+            connector._delete_snapshot_page(
+                os.path.join(connector._snapshot_stage_namespace(table, scope, schema_id), "x")
+            )
+            connector._cleanup_completed_snapshot_stage(table, _stream_offset())
+        self.assertEqual(len(logs.output), 3)
+
     def test_one_reader_per_gc_interval_sweeps_the_whole_connections_stale_staging(self):
         # The per-table sweep reaches only the tables a reader serves. Once per state GC
         # interval one reader of the connection also sweeps every table's staging, so a

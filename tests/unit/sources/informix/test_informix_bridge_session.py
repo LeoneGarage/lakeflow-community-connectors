@@ -1972,6 +1972,58 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
 
         self.assertEqual(reported, [])
 
+    def test_a_release_whose_hint_read_breaks_an_ansi_commit_returns(self):
+        # The hint's log position read is an operation, so in an ANSI database it ends with
+        # a COMMIT WORK, and a session broken under it resets the transport. The release
+        # held the connect lock there, and the reset waited on it for good, with the
+        # operation lock and the slot held.
+        class Transport:
+            uncommitted = False
+
+            def __init__(self):
+                self.closed = 0
+
+            def execute(self, sql, parameters=(), max_result_bytes=None):
+                self.uncommitted = True
+                return [{"uniqid": 5, "used": 10}]
+
+            def execute_command(self, sql):
+                raise informix_module.SqliTransportError("gone")
+
+            def close(self):
+                self.closed += 1
+
+        bridge = informix_module.PurePythonInformixBridge(
+            {
+                "hostname": "localhost",
+                "database": "demo",
+                "user": "informix",
+                "password": "secret",
+                "server": "demo_on",
+            }
+        )
+        bridge.transport = Transport()
+        bridge._connected = True
+        bridge._is_ansi_database = True
+        bridge._connection_slot = "slot-0000"
+        bridge._lakebase_connection = lambda: object()
+        bridge._lakebase_namespace = lambda: "ns"
+        released = []
+        bridge._release_connection_slot = lambda **_: released.append(True)
+        published = []
+
+        with mock.patch.object(
+            informix_module, "publish_backlog_hint", lambda *args: published.append(args[-1])
+        ):
+            worker = threading.Thread(target=bridge.release_connection, daemon=True)
+            worker.start()
+            worker.join(5)
+
+        self.assertFalse(worker.is_alive(), "the release waited on its own lock")
+        self.assertEqual(len(published), 1)
+        self.assertEqual(released, [True])
+        self.assertFalse(bridge._connected)
+
 
 class BatchedCatalogReadTests(unittest.TestCase):
     """table_versions and get_tables read many tables per catalog query, and get_tables

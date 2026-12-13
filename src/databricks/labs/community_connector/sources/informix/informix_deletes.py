@@ -64,6 +64,7 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _m,
 )
 from databricks.labs.community_connector.sources.informix.informix_registration import (
+    SharedStateAccessUnavailable,
     Table,
     _replay_keeps_floor,
 )
@@ -874,9 +875,17 @@ class _DeleteChannelMixin:
             )
         return self._read_stream(table, start_offset, table_options, deletes=True)
 
-    def _release_worker_connection(self) -> None:
+    def _release_worker_connection(self, handled: BaseException | None = None) -> None:
+        # Docstring: Give the worker's SQLI session back. A failure is noted on the read's
+        # own error when one is propagating, raised otherwise. ``handled`` is the one a
+        # caller was already handling when the read began (sys.exc_info() then): seen here
+        # too, as when a Volume failure's retry reads again inside its handler, it took a
+        # failed release for a note on that error, which the retry's result discarded.
+
         # sys.exception() is Python 3.11+, while the connector supports 3.10.
         primary_error = sys.exc_info()[1]
+        if primary_error is handled:
+            primary_error = None
         if self._bridge_instance is None:
             return
         release = getattr(self._bridge_instance, "release_connection", None)
@@ -1329,7 +1338,7 @@ class _DeleteChannelMixin:
             except FileNotFoundError:
                 if _path_present(path):
                     continue
-            except OSError:
+            except (OSError, SharedStateAccessUnavailable):
                 # 212: Cannot remove completed Informix snapshot staging data: {}
                 logging.getLogger(__name__).warning(
                     _m(212, path),

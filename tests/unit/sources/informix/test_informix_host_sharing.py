@@ -5,6 +5,7 @@ Sharing CDC shards between a host's flow processes, and the snapshot drain pool.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import errno
 import hashlib
@@ -17,6 +18,7 @@ import stat
 import tempfile
 import threading
 import time
+import types
 import unittest
 from datetime import date, datetime
 from decimal import Decimal
@@ -452,6 +454,53 @@ class HostShardEndpointPathTests(unittest.TestCase):
                 self.assertFalse(led)
                 self.assertIn("AttributeError", endpoints.unavailable)
 
+    def test_a_passing_failure_to_lead_leaves_sharing_on_and_no_key_file_behind(self):
+        # Out of descriptors, disk space, or a socket name still bound: every later poll of
+        # the process shared within it, beside the leader another process became, for good,
+        # and a key file staged and not moved into place stayed.
+        import multiprocessing.connection
+
+        key = ("ns", "passing-scope", "upsert", 0)
+        for failure in (
+            {"Listener": OSError(errno.EADDRINUSE, "Address already in use")},
+            {"replace": OSError(errno.ENOSPC, "No space left on device")},
+            {"Listener": OSError(errno.EMFILE, "Too many open files")},
+        ):
+            with self.subTest(failure):
+                directory = tempfile.mkdtemp(dir="/tmp")
+                self.addCleanup(shutil.rmtree, directory, True)
+                endpoints = informix_module._HostShardEndpoints(directory)
+                patches = [
+                    mock.patch.object(multiprocessing.connection, name, side_effect=error)
+                    if name == "Listener"
+                    else mock.patch.object(informix_module.os, name, side_effect=error)
+                    for name, error in failure.items()
+                ]
+                with contextlib.ExitStack() as stack:
+                    for patch in patches:
+                        stack.enter_context(patch)
+                    stack.enter_context(self.assertLogs(informix_modules.LOGGER, "WARNING"))
+                    led = informix_module._host_shard_try_lead(endpoints, key, lambda: None, {})
+                self.assertFalse(led)
+                self.assertFalse(endpoints.unavailable)
+                _lock, _socket, key_path = endpoints.paths(key)
+                staged = os.path.basename(key_path) + "."
+                left = os.listdir(os.path.dirname(key_path))
+                self.assertFalse([name for name in left if name.startswith(staged)])
+        # Read-only, the directory will not serve: sharing goes within the process.
+        endpoints = informix_module._HostShardEndpoints(tempfile.mkdtemp(dir="/tmp"))
+        self.addCleanup(shutil.rmtree, endpoints.directory, True)
+        with (
+            mock.patch.object(
+                multiprocessing.connection,
+                "Listener",
+                side_effect=OSError(errno.EROFS, "Read-only file system"),
+            ),
+            self.assertLogs(informix_modules.LOGGER, "WARNING"),
+        ):
+            self.assertFalse(informix_module._host_shard_try_lead(endpoints, key, lambda: None, {}))
+        self.assertIn("OSError", endpoints.unavailable)
+
     def test_a_short_temp_directory_is_used(self):
         _, socket_path, _ = self._paths("/tmp")
         self.assertTrue(socket_path.startswith(f"/tmp/informix-cdc-shards-{os.getuid()}/"))
@@ -572,6 +621,23 @@ class HostShardLeakTests(unittest.TestCase):
     KEY = ("namespace", "leak-scope", "upsert", 0)
     CONFIG = {"timeout_seconds": 5, "max_records": 256, "buffer_cap": 10, "subscriber_ttl": 300.0}
 
+    def test_giving_up_a_lead_shuts_the_listening_socket_down_before_closing_it(self):
+        # On Linux, closing a socket does not wake a thread blocked in its accept(), and
+        # each lead given up left its accept thread and listening socket in a warm worker;
+        # a shutdown does wake it.
+        directory = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory, True)
+        endpoints = informix_module._HostShardEndpoints(directory)
+        calls = mock.Mock()
+        listener = types.SimpleNamespace(
+            _listener=types.SimpleNamespace(_socket=calls.socket), close=calls.close
+        )
+        endpoints.leading[self.KEY] = {"listener": listener, "connections": set(), "lock_fd": -1}
+
+        informix_module._host_shard_stop_leading(endpoints, self.KEY)
+
+        self.assertEqual([call[0] for call in calls.mock_calls], ["socket.shutdown", "close"])
+
     def test_giving_up_a_lead_ends_the_threads_serving_its_followers(self):
         # A follower accepted is served by a thread waiting for its next poll, without a
         # bound; the lead given up closed only the listener, so a follower that never polled
@@ -682,6 +748,26 @@ class HostShardLeakTests(unittest.TestCase):
         self.assertEqual(set(endpoints.clients), {one})
         clients[two].close.assert_called_once_with()
         clients[one].close.assert_not_called()
+
+    def test_a_scope_with_a_request_in_flight_keeps_its_connection(self):
+        # A scope counts as idle from when its last poll began, and a follower's request
+        # waits up to a minute on its leader: under a shared-state wait shorter than that,
+        # another scope's poll closed the connection the request was waiting on.
+        endpoints = informix_module._HostShardEndpoints()
+        one, two = ("namespace", "one", "upsert", 0), ("namespace", "two", "upsert", 0)
+        connection = mock.Mock()
+        endpoints.clients[two] = connection
+        in_flight = endpoints.client_locks.setdefault(two, threading.Lock())
+        in_flight.acquire()
+        endpoints.scope_seen[("namespace", "two")] = 0.0
+        informix_module._host_shard_forget_other_scopes(endpoints, one, 1)
+        self.assertIs(endpoints.clients.get(two), connection)
+        connection.close.assert_not_called()
+        in_flight.release()
+        informix_module._host_shard_forget_other_scopes(endpoints, one, 1)
+        self.assertNotIn(two, endpoints.clients)
+        self.assertNotIn(two, endpoints.client_locks)
+        connection.close.assert_called_once_with()
 
     def test_a_drain_is_submitted_while_no_worker_can_retire(self):
         # The pool was found, then the job submitted: between the two the last idle worker

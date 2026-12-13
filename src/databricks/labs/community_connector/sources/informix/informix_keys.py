@@ -765,7 +765,7 @@ def _state_gc_settings(options: dict[str, str]) -> tuple[int, float]:
     if interval_hours >= retention_days * 24:
         # 460: Option 'state.gc.interval.hours' ({}) must be shorter than
         # 'state.gc.retention.days' ({} days): a sweep could then remove a live table's state
-        raise ValueError(_m(460, options.get("state.gc.interval.hours"), retention_days))
+        raise ValueError(_m(460, f"{interval_hours:g}", retention_days))
     return retention_days, interval_hours
 
 

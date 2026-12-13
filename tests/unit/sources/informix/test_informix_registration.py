@@ -2280,6 +2280,26 @@ class RegistrationContractTests(LakeflowContractCase):
 
         self.assertEqual(replayed, [])
 
+    def test_a_retry_yields_range_replays_as_nothing(self):
+        # A yield for capacity or a dropped mount ends where it starts, a retry count apart.
+        # Replayed, it read from the start, and with the log recycled past it since,
+        # auto_snapshot snapshotted the table again for a batch that held no rows.
+        start = _stream_offset(100)
+        for field in ("capacity_retry_count", "dropped_mount_retry_count"):
+            with self.subTest(field):
+                end = {**start, field: 2}
+                self.assertTrue(informix_module._range_emits_nothing(start, end))
+                self.assertTrue(informix_module._range_emits_nothing({**start, field: 1}, end))
+
+                def read(offset):
+                    raise AssertionError("nothing to read")
+
+                self.assertEqual(
+                    list(informix_module._replay_between_offsets(start, end, read, {}, {})), []
+                )
+        moved = {**_stream_offset(120), "capacity_retry_count": 1}
+        self.assertFalse(informix_module._range_emits_nothing(start, moved))
+
     def test_a_reset_delete_positions_wait_replays_as_nothing(self):
         # The floor replaced, a floor-seeded position starts again and waits on advisory
         # fields alone. Spark logs that range from the positional start; replayed or planned

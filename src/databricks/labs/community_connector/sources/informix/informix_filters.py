@@ -748,11 +748,13 @@ def _expression_kind(
     return kind if result == "same" else result
 
 
-def _row_filter_datetime_sql(value: datetime, column: Column) -> str:
+def _row_filter_datetime_sql(
+    value: datetime, column: Column, option: str = _ROW_FILTER_OPTION
+) -> str:
     # Docstring: Render ``value`` as an Informix DATETIME literal in ``column``'s qualifier.
     #
     # Fails when ``value`` carries a non-zero field finer than the qualifier holds, which
-    # could match in Python yet never in SQL.
+    # could match in Python yet never in SQL; ``option`` is the one the error names.
 
     end = (column.length or 0) & 0xF
     digits = end - 10 if end > 10 else 0
@@ -765,7 +767,7 @@ def _row_filter_datetime_sql(value: datetime, column: Column) -> str:
     )
     if kept != value:
         # 113: Option '{}' value TIMESTAMP '{}' is more precise than DATETIME column {}
-        raise InformixError(_m(113, _ROW_FILTER_OPTION, value, column.name))
+        raise InformixError(_m(113, option, value, column.name))
     text = f"{value.year:04d}-{value.month:02d}-{value.day:02d}"
     fields = {6: f" {value.hour:02d}", 8: f":{value.minute:02d}", 10: f":{value.second:02d}"}
     text += "".join(part for code, part in fields.items() if end >= code)
@@ -825,7 +827,7 @@ def _check_row_filter(tree: tuple, table: Table, option: str = _ROW_FILTER_OPTIO
         if not isinstance(operand, str):
             for literal in _operand_literals(operand):
                 if literal[0] == "timestamp":
-                    _row_filter_datetime_sql(literal[1], column)
+                    _row_filter_datetime_sql(literal[1], column, option)
                 _exact_literal(literal, name, option)
         if tag == "null":
             return
@@ -845,7 +847,7 @@ def _check_row_filter(tree: tuple, table: Table, option: str = _ROW_FILTER_OPTIO
                     else f"Option '{option}' compares {name}, a {kind}, with a {literal[0]} value"
                 )
             if kind == "timestamp":
-                _row_filter_datetime_sql(literal[1], column)
+                _row_filter_datetime_sql(literal[1], column, option)
             if kind in _FLOAT_KINDS:
                 _float_literal(literal[1], kind, option, name)
             else:

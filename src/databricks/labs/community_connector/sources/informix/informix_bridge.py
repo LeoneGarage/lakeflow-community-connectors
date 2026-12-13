@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib.metadata
 import logging
-import sys
 import threading
 import time
 from typing import Any, Callable
@@ -172,7 +171,10 @@ class PurePythonInformixBridge(
             redirect_max=int(options.get("redirect.max", "3")),
         )
         self._connected = False
-        self._connect_lock = threading.Lock()
+        # Reentrant: release_connection reads the backlog hint's log position under it, and
+        # in an ANSI database a session broken under that read's COMMIT WORK resets the
+        # transport, which takes it again on the same thread.
+        self._connect_lock = threading.RLock()
         self._operation_lock = threading.RLock()
         self._connection_lease_lost = threading.Event()
         # Orders a heartbeat's report of a lost lease against a release stopping it: held
@@ -232,6 +234,10 @@ class PurePythonInformixBridge(
         # The socket timeout in force: the session's own for its calls, and for each
         # read what its size can take.
         socket_timeout = session_timeout = None
+        # This poll's own failure, taken where it is raised: sys.exc_info() in the teardown
+        # also sees one a caller is handling, as a Volume failure's retry reads again
+        # inside that failure's handler.
+        active_error: BaseException | None = None
         try:
             if set_socket_timeout is not None:
                 socket_timeout = session_timeout = max(
@@ -595,6 +601,9 @@ class PurePythonInformixBridge(
                 # 59: CDC read ended with an incomplete native frame
                 raise InformixError(_m(59))
             return records
+        except BaseException as error:
+            active_error = error
+            raise
         finally:
             cleanup_errors = []
             if set_socket_timeout is not None and socket_timeout != session_timeout:
@@ -640,7 +649,7 @@ class PurePythonInformixBridge(
                 except Exception as error:
                     cleanup_errors.append(error)
             if cleanup_errors:
-                self._settle_poll_cleanup(cleanup_errors, sys.exc_info()[1])
+                self._settle_poll_cleanup(cleanup_errors, active_error)
 
     def _settle_poll_cleanup(
         self, cleanup_errors: list[BaseException], active_error: BaseException | None

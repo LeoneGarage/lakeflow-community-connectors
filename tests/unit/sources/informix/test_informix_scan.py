@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import dataclasses
 import errno
 import glob
 import hashlib
@@ -78,6 +79,47 @@ class ScanContractTests(LakeflowContractCase):
             with self.assertRaises(OSError):
                 connector._adopted_scan_scope(table, scope, {})
         discard.assert_not_called()
+
+    def test_a_passing_failure_beside_the_record_leaves_a_scans_progress(self):
+        # The check also asks the source (the log's minimum, the index) and stats the
+        # Volume: a connection reset or a denied Volume read as a record that cannot be read,
+        # and the scan's progress, hours of it perhaps, was thrown away.
+        connector = self.connector(_KeylessIndexBridge())
+        table = Table.parse(_table(primary_keys=()), "demo")
+        scope = f"{uuid.UUID(int=1)}_@_{uuid.UUID(int=3)}"
+        connector.set_registration_scope(scope)
+        pointer = {
+            "version": informix_module._SCAN_PROGRESS_VERSION,
+            "table": table.native_identity,
+            "scope": f"{uuid.UUID(int=1)}_@_{uuid.UUID(int=2)}",
+            "schema_id": "s",
+            "boundary": 90,
+            "initial": 80,
+        }
+        connector.set_update_request("continue")
+        for failure in (
+            PermissionError(errno.EACCES, "Permission denied"),
+            ConnectionResetError(errno.ECONNRESET, "Connection reset by peer"),
+        ):
+            with self.subTest(failure=failure):
+                with (
+                    mock.patch.object(connector, "_read_progress_file", return_value=pointer),
+                    mock.patch.object(connector, "_latest_progress_file", side_effect=failure),
+                    mock.patch.object(connector, "_discard_scan_progress") as discard,
+                ):
+                    with self.assertRaises(OSError):
+                        connector._adopted_scan_scope(table, scope, {})
+                discard.assert_not_called()
+        # A record gone is one that cannot be read.
+        with (
+            mock.patch.object(connector, "_read_progress_file", return_value=pointer),
+            mock.patch.object(
+                connector, "_latest_progress_file", side_effect=FileNotFoundError(2, "gone")
+            ),
+            mock.patch.object(connector, "_discard_scan_progress") as discard,
+        ):
+            self.assertEqual(connector._adopted_scan_scope(table, scope, {}), scope)
+        discard.assert_called_once()
 
     def test_an_index_scan_that_cannot_record_its_progress_still_completes(self):
         bridge = _KeylessIndexBridge()
@@ -607,6 +649,53 @@ class ScanContractTests(LakeflowContractCase):
             informix_module._commit_time_value(1_700_000_100),
         )
 
+    def test_a_fuse_drain_retried_where_an_index_scan_did_not_resume_keeps_its_commit_time(self):
+        # The first attempt's commit time was taken up only where the table had no index to
+        # scan by. One that did, but did not resume from what it recorded (a byte limit on
+        # the snapshot, or a scan that gave way to the cursor), staged with a new one, and on
+        # FUSE every retry at the same snapshot failed (218).
+        bridge = FakeBridge()
+        bridge.rows.append({"id": 3, "value": "c"})
+        connector = self.connector(
+            bridge,
+            registration_scope="fuse-retry-scan",
+            **{
+                "snapshot.page.size": "1",
+                "snapshot.staging.transport": "fuse",
+                "snapshot.max.bytes": "100000000",
+            },
+        )
+        real = connector._publish_snapshot_stage_page
+        attempts = []
+
+        def fail_on_the_first_attempts_second_page(*args, **kwargs):
+            if args[4] == 1 and len(attempts) == 1:
+                raise InformixError("the drain failed after its first page")
+            return real(*args, **kwargs)
+
+        def gives_way(*_args, **_kwargs):
+            attempts.append(True)
+            return None
+
+        times = iter([1_700_000_100, 1_700_000_200])
+        with (
+            mock.patch.object(connector, "_source_utc_time", side_effect=lambda: next(times)),
+            mock.patch.object(connector, "_scan_index", return_value=(["id"], [False])),
+            mock.patch.object(connector, "_index_scan_snapshot", side_effect=gives_way),
+            mock.patch.object(
+                connector, "_publish_snapshot_stage_page", fail_on_the_first_attempts_second_page
+            ),
+        ):
+            with self.assertRaisesRegex(InformixError, "after its first page"):
+                rows, _ = connector.read_table("app.orders", {}, {})
+                list(rows)
+            rows, _ = connector.read_table("app.orders", {}, {})
+            rows = list(rows)
+        self.assertEqual(
+            rows[0][informix_module.COMMIT_TIME],
+            informix_module._commit_time_value(1_700_000_100),
+        )
+
     def test_consistent_snapshot_publishes_fresh_resume_lsn_to_both_readers(self):
         bridge = FakeBridge()
 
@@ -858,6 +947,48 @@ class IncrementalSnapshotTests(unittest.TestCase):
                 stale,
                 {"snapshot.page.size": "1"},
             )
+
+    def test_an_all_ascending_key_compares_alike_however_it_was_written(self):
+        # A key all ascending is written as no directions () where it is normalized, and as
+        # one False per column where it is carried: compared as written, the two took each
+        # other for a changed order (237), and the copy had to restart.
+        bridge = FakeBridge()
+        bridge.tables = [
+            {
+                "database": "demo",
+                "owner": "app",
+                "name": "orders",
+                "columns": [
+                    {"name": "id", "type_name": "INTEGER", "nullable": False},
+                    {"name": "value", "type_name": "VARCHAR", "length": 20},
+                ],
+                "primary_keys": ["id"],
+            }
+        ]
+        connector = self.connector(bridge, **{"snapshot.page.size": "1"})
+        table = informix_module.Table.parse(bridge.tables[0], "demo")
+
+        class Checked(Exception):
+            pass
+
+        for written, held in (([], (False,)), ([False], ())):
+            with self.subTest(written=written, held=held):
+                block = {
+                    "started": True,
+                    "last_pk": None,
+                    "max_pk": informix_module._encode_snapshot_stage_value([9]),
+                    "done": False,
+                    "chunk_exprs": {},
+                    "snapshot_filter": None,
+                    "key_descending": written,
+                }
+                with (
+                    mock.patch.object(connector, "_table_int_option", side_effect=Checked),
+                    self.assertRaises(Checked),
+                ):
+                    connector._next_incremental_chunk(
+                        dataclasses.replace(table, key_descending=held), block, {}
+                    )
 
     def test_incremental_snapshot_begins_streaming_immediately(self):
         bridge = FakeBridge()

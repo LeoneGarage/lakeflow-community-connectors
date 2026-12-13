@@ -464,6 +464,51 @@ class UnloadContractTests(LakeflowContractCase):
             informix_module._schema_node_id(Table.parse(bridge.tables[0], "demo")),
         )
 
+    def test_a_full_refresh_of_a_layout_that_came_back_starts_a_node_of_its_own(self):
+        # A column added, then dropped: the layout recurs. Its initial node took the
+        # layout's id alone, the one the first initialization had, whose recorded
+        # successor is the step the table already undid: the next change went through
+        # that step's layout, or failed once the log no longer held it (301).
+        bridge = FakeBridge()
+        _, first = self.connector(bridge).read_table("app.orders", {}, {})
+        original = list(bridge.tables[0]["columns"])
+        bridge.tables[0]["columns"].append(
+            {"name": "added", "type_name": "INTEGER", "nullable": True}
+        )
+        for row in bridge.rows:
+            row["added"] = None
+        bridge.now = 120
+        bridge.changes = [{"op": "TIMEOUT", "lsn": 120}]
+        _, added = self.connector(bridge).read_table("app.orders", first, {})
+        self.assertNotEqual(added["schema_id"], first["schema_id"])
+        bridge.tables[0]["columns"] = original
+        for row in bridge.rows:
+            row.pop("added", None)
+        bridge.now = 140
+
+        _, refreshed = self.connector(bridge, registration_scope="came-back").read_table(
+            "app.orders", {}, {}
+        )
+
+        self.assertEqual(refreshed["schema_fingerprint"], first["schema_fingerprint"])
+        self.assertNotEqual(refreshed["schema_id"], first["schema_id"])
+        # The next change steps from the refreshed node straight to the live layout.
+        bridge.tables[0]["columns"].append(
+            {"name": "other", "type_name": "INTEGER", "nullable": True}
+        )
+        for row in bridge.rows:
+            row["other"] = None
+        bridge.now = 160
+        bridge.changes = [{"op": "TIMEOUT", "lsn": 160}]
+        connector = self.connector(bridge, registration_scope="came-back")
+        _, stepped = connector.read_table("app.orders", refreshed, {})
+        live = Table.parse(bridge.tables[0], "demo")
+        self.assertEqual(stepped["schema_fingerprint"], informix_module._schema_fingerprint(live))
+        node = connector._read_immutable_head(
+            connector._immutable_namespace(live, "schema-nodes", stepped["schema_id"])
+        )
+        self.assertEqual(node["schema"]["predecessor"], refreshed["schema_id"])
+
     def test_schema_recovery_rejects_wrong_embedded_node_id(self):
         connector = self.connector(FakeBridge())
         table = Table.parse(_table(), "demo")

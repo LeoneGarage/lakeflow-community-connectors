@@ -431,6 +431,40 @@ class ConnectorContractTests(LakeflowContractCase):
         self.assertNotIn("dropped_mount_retry_count", offset)
         self.assertGreater(attempts["n"], 3)
 
+    def test_a_retried_reads_failed_release_is_raised_not_noted_on_the_mount_error(self):
+        # The retry reads again inside the mount failure's handler, and the release at its
+        # end took that failure for its own read's: the release error went into a note on
+        # it, which the retry's result then discarded.
+        bridge = FakeBridge()
+        connector = self.connector(bridge)
+        attempts = {"n": 0}
+        real_read_changes = bridge.read_changes
+        dropped = OSError(errno.ENOTCONN, "Transport endpoint is not connected")
+
+        def flaky(*args, **kwargs):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise dropped
+            return real_read_changes(*args, **kwargs)
+
+        releases = []
+
+        def release():
+            releases.append(True)
+            if len(releases) == 1:
+                raise InformixError("release refused")
+
+        with (
+            mock.patch.object(bridge, "read_changes", side_effect=flaky),
+            mock.patch.object(bridge, "release_connection", side_effect=release),
+            mock.patch.object(informix_module.time, "sleep"),
+            self.assertRaisesRegex(InformixError, "release refused"),
+        ):
+            rows, _ = connector.read_table("app.orders", _stream_offset(), {})
+            list(rows)
+
+        self.assertFalse(getattr(dropped, "__notes__", []))
+
     def test_in_process_retries_are_bounded_then_yield_for_a_normal_read(self):
         """A mount that never returns must still degrade, not fail the flow."""
 

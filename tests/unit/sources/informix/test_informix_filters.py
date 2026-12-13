@@ -817,6 +817,14 @@ class RowFilterTests(_TableOptionTestCase):
         )
         with self.assertRaisesRegex(InformixError, "more precise than DATETIME column seen"):
             self.filtered_table("seen = TIMESTAMP '2024-01-31 10:00:00.1234'", raw)
+        # The option checked is the one named: snapshot.filter takes the same grammar.
+        table = Table.parse(raw, "demo")
+        tree = informix_module._parse_row_filter("seen = TIMESTAMP '2024-01-31 10:00:00.1234'")
+        with self.assertRaisesRegex(InformixError, "Option 'snapshot.filter' value TIMESTAMP"):
+            informix_module._check_row_filter(tree, table, "snapshot.filter")
+        # A GC interval left to its default is named by its value, not by None.
+        with self.assertRaisesRegex(ValueError, r"'state.gc.interval.hours' \(24"):
+            informix_module._state_gc_settings({"state.gc.retention.days": "1"})
 
     def test_python_evaluation_follows_sql_three_valued_logic(self):
         table = self.filtered_table("value = 'a' OR extra > 5")

@@ -10,6 +10,7 @@ import itertools
 import json
 import logging
 import random
+import sys
 import threading
 import time
 from typing import Any, Callable, Iterable, Iterator
@@ -91,6 +92,7 @@ from databricks.labs.community_connector.sources.informix.informix_registration 
     Table,
     _driver_registration,
     _install_registration,
+    _marks_read_start,
     _resnapshot_range,
 )
 from databricks.labs.community_connector.sources.informix.informix_shards import (
@@ -166,7 +168,11 @@ class _ReaderMixin:
             self._retention_swept.clear()
             self._spill_runs.clear()
             self._spill_runs_listed.clear()
-            self._trigger_available_now = False
+            if self._registration_scope is not None:
+                # Another update's mode. Not a first scope's: outside a pipeline the first
+                # read takes its checkpoint's (_scope_from_checkpoint), after Spark selected
+                # AvailableNow, and the stream read on unbounded, never ending on a busy table.
+                self._trigger_available_now = False
             for name in _SCAN_CACHES:
                 self.__dict__.pop(name, None)
             # The staging client is the update's too: its token was minted for the update
@@ -332,11 +338,12 @@ class _ReaderMixin:
             context = self._call_state()
             previous = getattr(context, "bypass_capacity", False)
             context.bypass_capacity = True
+            handled = sys.exc_info()[1]
             try:
                 yield
             finally:
                 try:
-                    self._release_worker_connection()
+                    self._release_worker_connection(handled)
                 finally:
                     context.bypass_capacity = previous
 
@@ -649,6 +656,7 @@ class _ReaderMixin:
 
         return self._output_rows(rows, table_options, columns), offset
 
+    @_marks_read_start
     def _read_upserts(
         self, table_name: str, start_offset: dict, table_options: dict[str, str]
     ) -> tuple[Iterator[dict], dict]:
@@ -709,6 +717,7 @@ class _ReaderMixin:
                 batch=batch,
             )
 
+        handled = sys.exc_info()[1]
         try:
             try:
                 table = self._table(table_name, table_options)
@@ -901,7 +910,7 @@ class _ReaderMixin:
                     raise
                 return iter(()), self._capacity_retry_offset(start_offset)
         finally:
-            self._release_worker_connection()
+            self._release_worker_connection(handled)
 
     # ------------------------------------------------------------------
     # SupportsPartitionedStream -- partitioned snapshot-page reader
@@ -1161,11 +1170,7 @@ class _ReaderMixin:
         if "incremental" in end_offset or "staged_scope" in end_offset:
             return None
         table_options = _options_set(table_options)
-        if (
-            self._is_delete_flow()
-            or self._table_migration(table_options)
-            or self._table_snapshot_source(table_options)
-        ):
+        if self._is_delete_flow() or self._table_migration(table_options):
             return None
         try:
             end = _validated_offset(end_offset)
@@ -1177,6 +1182,15 @@ class _ReaderMixin:
         scope, schema_id = str(end["pipeline_scope"]), str(end["schema_id"])
         with self._metadata_access():
             table = self._table(table_name, table_options)
+            # A file snapshot's replay is its own (_replayed_unl_boundary). Told by the mode,
+            # as the read is: a connection's snapshot.source is the snapshot of the tables
+            # whose mode takes one from it, and any set sent another table's replay to a new
+            # snapshot, newer than the end Spark goes on from.
+            if (
+                self._table_snapshot_source(table_options)
+                and self._table_snapshot_mode(table, table_options) in _UNL_SNAPSHOT_MODES
+            ):
+                return None
             manifest = self._read_snapshot_stage_manifest(table, scope, schema_id)
         if manifest is None or int(manifest["snapshot_lsn"]) != lsn:
             return None
@@ -1241,6 +1255,7 @@ class _ReaderMixin:
                 # tables opened them all at once, past max.concurrent.connections: it takes a
                 # slot as a read does, and a continuous flow that gets none yields, as a read
                 # does.
+                handled = sys.exc_info()[1]
                 try:
                     with self._capacity_attempt(start_offset):
                         return serve(self._table(table_name, table_options))
@@ -1249,7 +1264,7 @@ class _ReaderMixin:
                         raise
                     return self._capacity_retry_offset(start_offset)
                 finally:
-                    self._release_worker_connection()
+                    self._release_worker_connection(handled)
             with self._metadata_access():
                 table = self._table(table_name, table_options)
                 expected = effective_start.get("schema_fingerprint") if effective_start else None

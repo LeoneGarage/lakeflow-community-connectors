@@ -147,6 +147,24 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
         )
         self.assertTrue(all(row[informix_module.COMMIT_TIME] is None for row in rows))
 
+    def test_a_manifest_boundary_time_is_whole_seconds_within_a_timestamps_range(self):
+        # int() took true for 1 and a float for its whole part, and milliseconds passed the
+        # driver to fail on the executors, row by row, past year 9999.
+        connector = self.connector(FakeBridge())
+        for value, message in (
+            (True, "non-integer"),
+            (1.9e9, "non-integer"),
+            (1_700_000_000_000, "past year 9999"),
+        ):
+            with self.subTest(value=value):
+                source = self._source("1|a|\n")
+                self._write_manifest(source, boundary_time=value)
+                with self.assertRaisesRegex(InformixError, message):
+                    connector._resolve_unl_commit_time(source)
+        source = self._source("1|a|\n")
+        self._write_manifest(source, boundary_time="1700000000")
+        self.assertEqual(connector._resolve_unl_commit_time(source), 1_700_000_000)
+
     def test_unl_manifest_boundary_time_rides_partitioned_descriptors(self):
         # The manifest boundary_time reaches the executor path via the unl_split descriptor,
         # so the partitioned fan-out stamps the same commit time as the serial serve.
@@ -1205,6 +1223,32 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
                     connector.latest_offset("app.orders", options, first)["snapshot"]["page_index"],
                     4,
                 )
+
+    def test_a_split_size_changed_inside_a_gzip_window_names_the_option(self):
+        # The plan was made before the option was checked: inside a gzip file's record
+        # window, the new plan put a plain file's split at the position, and the snapshot
+        # failed for an extract changed (270), where the files had not, instead of saying
+        # which option to set back (490).
+        source = self._source("1|a|\n2|b|\n3|c|\n4|d|\n5|e|\n")
+        with gzip.open(os.path.join(source, "part-001.unl.gz"), "wt") as handle:
+            handle.write("6|f|\n7|g|\n8|h|\n9|i|\n10|j|\n")
+        options = {
+            "snapshot.source": source,
+            "snapshot.split.bytes": "1",
+            "snapshot.gzip.records.per.batch": "2",
+        }
+        connector = self.connector(
+            FakeBridge(), **{"stream.partitioned.snapshot.pages.per.batch": "2"}
+        )
+        offset = connector.latest_offset("app.orders", options, {})
+        for _ in range(20):
+            if offset["phase"] != "snapshot" or self._position(offset)[2]:
+                break
+            offset = connector.latest_offset("app.orders", options, offset)
+        self.assertTrue(self._position(offset)[2], "the serve reached a gzip record window")
+        changed = {**options, "snapshot.split.bytes": "1000000"}
+        with self.assertRaisesRegex(InformixError, "Option 'snapshot.split.bytes'.*changed from"):
+            connector.latest_offset("app.orders", changed, offset)
 
     def test_a_replanned_unl_window_refuses_a_schema_changed_since(self):
         # A window re-planned after a restart had no latest_offset to check drift first:

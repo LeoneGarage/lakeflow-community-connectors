@@ -850,18 +850,25 @@ def _offset(
     return offset
 
 
-def _schema_node_id(table: Table, predecessor: str | None = None) -> str:
+def _schema_node_id(
+    table: Table, predecessor: str | None = None, start_lsn: int | None = None
+) -> str:
     # Docstring: Return the stable identity of one physical-table schema layout.
     #
     # A transition's node also hashes the node it follows. A layout can recur (a column
     # added, then dropped), and with the layout alone its return would reuse the first
     # node's id, whose recorded successor is the change it already undid: the history
-    # would cycle between the two and never reach a later schema. An initial node has no
-    # predecessor and keeps the layout-only id.
+    # would cycle between the two and never reach a later schema. An initial node keeps
+    # the layout-only id, which another initialization of the layout shares (a replayed
+    # first batch's delete floor is found by it), unless a step was already recorded from
+    # that node: then it hashes the LSN it starts at (see _initial_schema_id).
 
-    parts = (table.native_identity, _schema_fingerprint(table))
-    identity = "\0".join(parts if predecessor is None else (*parts, predecessor))
-    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+    parts: tuple[str, ...] = (table.native_identity, _schema_fingerprint(table))
+    if predecessor is not None:
+        parts += (predecessor,)
+    elif start_lsn is not None:
+        parts += ("initial", str(start_lsn))
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:32]
 
 
 def _schema_state(

@@ -119,6 +119,33 @@ def _session_ended() -> SqliTransportError:
     return SqliTransportError("Informix ended the SQLI session (SQ_EXIT)")
 
 
+_NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _public_destination(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    # Docstring: Whether a redirect may reach ``address`` without its own allow-list entry.
+    # Python takes multicast, IPv6 site-local and NAT64 addresses for global ones; a NAT64
+    # address is judged by the IPv4 address it carries (one of the instance metadata
+    # endpoint, say).
+
+    if address.version == 6 and address in _NAT64_PREFIX:
+        address = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+    return (
+        address.is_global
+        and not address.is_multicast
+        and not getattr(address, "is_site_local", False)
+    )
+
+
+def _check_fetched(batch: list, exhausted: bool) -> None:
+    # Docstring: Refuse a fetch reply that carried neither a tuple nor the cursor's end
+    # (SQ_DONE, SQLCODE 100, SQ_CLOSE): a client out of step with its server sent another
+    # fetch after each, for good, with its lock, the operation's and a slot held.
+
+    if not batch and not exhausted:
+        raise SqliProtocolError("fetch reply carried neither a row nor the cursor's end")
+
+
 def _set_keepalives(sock: socket.socket) -> None:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     for name, value in _KEEPALIVE_OPTIONS:
@@ -393,11 +420,13 @@ class InformixSqliClient:
             self._authenticate_pam(deadline)
         self._output.write(encode_secondary_info(properties, self._encoding))
         self._output.flush()
-        self._read_status_group()
+        if self._read_status_group():
+            raise _session_ended()
         self.state = ConnectionState.AUTHENTICATED
         self._output.write(encode_dbopen(self.database, self._encoding))
         self._output.flush()
-        self._read_status_group(require_done=True)
+        if self._read_status_group(require_done=True):
+            raise _session_ended()
         if isinstance(self._input, _DeadlineReader):
             self._input.finish()
         self.state = ConnectionState.DATABASE_OPEN
@@ -418,8 +447,12 @@ class InformixSqliClient:
                     raise SqliProtocolError("PAM accept is missing EOT")
                 return
             if code == SQ_EXIT:
-                self._output.write(struct.pack(">hh", SQ_EXIT, SQ_EOT))
-                self._output.flush()
+                # Best effort, as close's: on a socket the server closed already it failed
+                # with a broken pipe, which the readers retry as a lost connection, where a
+                # rejection is not retried.
+                with contextlib.suppress(OSError, ValueError):
+                    self._output.write(struct.pack(">hh", SQ_EXIT, SQ_EOT))
+                    self._output.flush()
                 raise SqliUnsupportedAuthentication("Informix rejected PAM authentication")
             if code != 129:
                 raise SqliProtocolError(f"unexpected PAM message {code}")
@@ -481,7 +514,10 @@ class InformixSqliClient:
         resolved = addresses if addresses is not None else self._resolved_addresses(host, port)
         for value in resolved:
             address = ipaddress.ip_address(value)
-            if not address.is_global and (address.compressed, port) not in self.redirect_allowlist:
+            if (
+                not _public_destination(address)
+                and (address.compressed, port) not in self.redirect_allowlist
+            ):
                 raise SqliUnsupportedAuthentication("redirect resolved to a non-public address")
 
     def _reset_connection_state(self) -> None:
@@ -576,7 +612,12 @@ class InformixSqliClient:
             raise SqliProtocolError("enhanced protocol response is missing EOT")
         return value
 
-    def _read_status_group(self, require_done: bool = False) -> None:
+    def _read_status_group(self, require_done: bool = False) -> bool:
+        # Docstring: Read a status reply; return whether the server ended the session at
+        # its end (SQ_EXIT after SQ_DONE). The statement completed, but the session is
+        # gone, and what the server sent after the SQ_EXIT (its SQ_EOT) is left unread:
+        # the next query took that for its own reply and returned no rows.
+
         if self._input is None:
             raise SqliProtocolError("SQLI input is unavailable")
         saw_done = False
@@ -589,7 +630,7 @@ class InformixSqliClient:
             if code in {SQ_EOT, SQ_EXIT}:
                 if require_done and not saw_done:
                     raise SqliProtocolError("status response reached EOT without SQ_DONE")
-                return
+                return code == SQ_EXIT
             if code == 55:  # SQ_COST
                 read_int32(self._input)
                 read_int32(self._input)
@@ -729,6 +770,7 @@ class InformixSqliClient:
                     output_stream.write(encode_fetch(description.statement_id))
                     output_stream.flush()
                     _, batch, exhausted = self._read_query_group(description)
+                    _check_fetched(batch, exhausted)
                     append_batch(batch)
                     if exhausted:
                         break
@@ -799,6 +841,7 @@ class InformixSqliClient:
                     output_stream.write(encode_fetch(description.statement_id))
                     output_stream.flush()
                     _, batch, exhausted = self._read_query_group(description)
+                    _check_fetched(batch, exhausted)
                     pages.take(batch)
                 output_stream.write(encode_close_release(description.statement_id))
                 output_stream.flush()
@@ -825,12 +868,16 @@ class InformixSqliClient:
                     encode_simple_command(sql, self._text_encoding, self.remove_64k_limit)
                 )
                 output_stream.flush()
-                self._read_status_group(require_done=True)
+                ended = self._read_status_group(require_done=True)
                 keyword = _statement_keyword(sql)
                 if keyword in ("COMMIT", "ROLLBACK"):
                     self.uncommitted = False
                 elif keyword not in ("SET", "BEGIN"):
                     self.uncommitted = True
+                if ended:
+                    # Completed, so it stands; the next operation finds the client closed
+                    # and connects again.
+                    self._poison()
             except Exception as error:
                 self._poison()
                 _raise_connection_loss(error)
@@ -1118,9 +1165,12 @@ class InformixSqliClient:
         # before anything is closed: the reader holds the buffered stream's lock while
         # it waits on the socket, so closing the stream first would wait for that read
         # to time out by itself, where the shutdown ends it at once.
-        if abrupt and self._socket is not None:
+        # Read once: an abrupt close runs on the heartbeat's thread, outside the client's
+        # lock, and the worker's own close could leave None between a check and a use.
+        sock = self._socket
+        if abrupt and sock is not None:
             with contextlib.suppress(OSError):
-                self._socket.shutdown(socket.SHUT_RDWR)
+                sock.shutdown(socket.SHUT_RDWR)
         elif self.state == ConnectionState.DATABASE_OPEN and self._output is not None:
             try:
                 self._output.write(struct.pack(">hh", SQ_EXIT, SQ_EOT))
@@ -1137,9 +1187,9 @@ class InformixSqliClient:
                     stream.close()
                 except (OSError, ValueError, RuntimeError):
                     pass
-        if self._socket is not None:
+        if sock is not None:
             try:
-                self._socket.close()
+                sock.close()
             except OSError:
                 pass
         self._input = self._output = None

@@ -570,8 +570,19 @@ class _FakeCursor:
                 return
             else:
                 stored = json.loads(stored)
-                done = {**(stored.get("done") or {}), **(candidate.get("done") or {})}
-                record = {**stored, **candidate, "done": done}
+                # A channel reset ``since`` seconds ago or less is not marked done again, and
+                # ``reset_at`` is the reset's alone, as in _MERGE_SPILL_RUN.
+                marks = candidate.get("done") or {}
+                since = args.get("since")
+                reset_at = stored.get("reset_at") or {}
+                if since is not None and any(
+                    channel in reset_at and reset_at[channel] >= self._database.now() - since
+                    for channel in marks
+                ):
+                    marks = {}
+                done = {**(stored.get("done") or {}), **marks}
+                fields = {k: v for k, v in candidate.items() if k not in ("done", "reset_at")}
+                record = {**stored, **fields, "done": done}
             raw = json.dumps(record)
             self._database.records[key] = raw
             self._result = [(raw,)]
@@ -629,7 +640,13 @@ class _FakeCursor:
                     for channel, mark in (record.get("done") or {}).items()
                     if channel not in args["channels"]
                 }
-                self._database.records[key] = json.dumps({**record, "done": done})
+                reset_at = {
+                    **(record.get("reset_at") or {}),
+                    **{channel: self._database.now() for channel in args["channels"]},
+                }
+                self._database.records[key] = json.dumps(
+                    {**record, "done": done, "reset_at": reset_at}
+                )
                 self._result.append((key[1],))
 
     def _delete_spill_run(self, args: dict) -> None:

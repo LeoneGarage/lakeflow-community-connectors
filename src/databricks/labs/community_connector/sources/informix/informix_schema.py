@@ -55,6 +55,7 @@ from databricks.labs.community_connector.sources.informix.informix_shards import
 )
 from databricks.labs.community_connector.sources.informix.informix_unload import (
     _refuse_float_key_mid_copy,
+    _schema_node_id,
     _schema_state,
     _table_from_schema_state,
 )
@@ -1283,7 +1284,9 @@ class _SchemaMixin:
                     {
                         "created_at": time.time(),
                         "initial_lsn": str(value),
-                        "schema": _schema_state(table, value),
+                        "schema": _schema_state(
+                            table, value, schema_id=self._initial_schema_id(table, value)
+                        ),
                         "scope": scope,
                         "table": table.native_identity,
                     },
@@ -1333,6 +1336,15 @@ class _SchemaMixin:
         ):
             # 317: Invalid immutable snapshot boundary for '{}'
             raise InformixError(_m(317, table.exposed_name))
+        # Never past the elected boundary. Another attempt at this snapshot that lost the
+        # election (a later one, its manifest refused, 229) published its own as the floor,
+        # the highest winning in an update, and a delete reader started there passed the
+        # deletes between, of rows the destination held from the winner. A retry that won
+        # the manifest after the first attempt died leaves a floor lagging its own boundary,
+        # which only reads some deletes again.
+        snapshot_lsn = min(
+            snapshot_lsn, self._immutable_lsn(winner, "snapshot_lsn", table.exposed_name)
+        )
         # Durable floor for a delete flow's bootstrap. The per-scope upsert channel-start
         # below is GC'd with its update scope and records the upsert *resume* position,
         # which drifts forward across restarts; this floor is keyed by schema id and
@@ -1340,13 +1352,15 @@ class _SchemaMixin:
         # per pipeline, and is forward-moving so a later resnapshot advances it. It is the
         # LSN the current destination rows were captured at -- the correct lower bound for
         # replaying deletes (see the bootstrap path in _read_table_deletes_attempt).
+        # The channels that start from this snapshot read again what committed after it: a
+        # full refresh from an older extract, transactions they had finished. Before the
+        # floor, which a delete reader takes at once: reading the runs above it while their
+        # marks still said finished, it wrote no pages for them, and then found none (221).
+        self._reset_spilled_runs(table, ["upsert", "delete"] if floor else ["upsert"], snapshot_lsn)
         if floor:
             self._publish_delete_snapshot_floor(
                 table, schema_id, snapshot_lsn, pipeline_scope, resnapshot=resnapshot
             )
-        # The channels that start from this snapshot read again what committed after it: a
-        # full refresh from an older extract, transactions they had finished.
-        self._reset_spilled_runs(table, ["upsert", "delete"] if floor else ["upsert"], snapshot_lsn)
         # The floor first: a delete reader that started at an earlier snapshot's floor takes
         # this update's start as the sign that the floor is settled (_confirmed_floor_seed).
         # Publish only once the strategy has finalized its safe handoff:
@@ -1415,6 +1429,23 @@ class _SchemaMixin:
         state = LakebaseState(self.options, identity)
         state.provision()
         return state
+
+    def _initial_schema_id(self, table: Table, start_lsn: int) -> str:
+        # Docstring: The id of the schema node an initialization at ``start_lsn`` starts.
+        #
+        # The layout's own, which every initialization of it shares, unless a step was
+        # already recorded from that node: schema records are the table's, not a
+        # pipeline's, so a layout that came back (a column added, then dropped) and was
+        # initialized again (a full refresh, another pipeline) took the node whose recorded
+        # successor is the step the table already undid. The next change then went through
+        # a layout the table no longer had, or failed once the log no longer held that step
+        # (301). Such an initialization's node hashes its start too. Every reader takes the
+        # id from the initialization record it elected, never from the layout.
+
+        layout = _schema_node_id(table)
+        if self._read_immutable_head(self._immutable_namespace(table, "schemas", layout)) is None:
+            return layout
+        return _schema_node_id(table, start_lsn=start_lsn)
 
     def _immutable_namespace(self, table: Table, *parts: str) -> str:
         # Docstring: Build the record key identifying one piece of per-table state.

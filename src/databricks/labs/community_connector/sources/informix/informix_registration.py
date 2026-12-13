@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import itertools
 import json
 import logging
@@ -473,6 +474,25 @@ def _snapshot_position(offset: Any) -> tuple | None:
     )
 
 
+def _marks_read_start(method):
+    # Docstring: Note on the thread's call state when the outermost read began, before it
+    # decides where to read from, for the spilled-run marks its stream reads write (see
+    # _settle_spilled_runs). A read within another keeps the outer one's.
+
+    @functools.wraps(method)
+    def marked(self, *args, **kwargs):
+        context = self._call_state()  # pylint: disable=protected-access
+        if getattr(context, "read_started", None) is not None:
+            return method(self, *args, **kwargs)
+        context.read_started = time.monotonic()
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            context.read_started = None
+
+    return marked
+
+
 def _replay_keeps_floor(options: Any) -> bool:
     # Docstring: Whether this read replays a batch that established a boundary: an initial
     # range, a first batch Spark logged, or auto_snapshot's resnapshot of an expired
@@ -531,6 +551,16 @@ def _range_emits_nothing(start: Any, end: Any) -> bool:
     # So is a floor-seeded delete position's wait, the floor replaced: it starts again with
     # no checkpoint (_confirmed_floor_seed), and its end had no position to replay to (1).
     positional = {"commit_lsn", "change_lsn", "begin_lsn", "tx_id", "incremental"}
+    # A retry's yield (capacity, a dropped mount, a trigger boundary, a schema step) ends
+    # where it starts but for its advisory fields. Replayed, it read from the start again,
+    # and with the log recycled past it since, auto_snapshot snapshotted the table again
+    # for a batch that held no rows; the next one then did so a second time.
+    if isinstance(start, dict) and isinstance(end, dict):
+        held = {key: value for key, value in start.items() if key not in _OFFSET_ADVISORY_FIELDS}
+        if held and held == {
+            key: value for key, value in end.items() if key not in _OFFSET_ADVISORY_FIELDS
+        }:
+            return True
     if (
         isinstance(end, dict)
         and end

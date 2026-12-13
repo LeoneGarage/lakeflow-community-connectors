@@ -211,6 +211,46 @@ class ReaderContractTests(LakeflowContractCase):
         self.assertEqual(end["commit_lsn"], "105")
         self.assertIsNone(end["trigger_generation"])
 
+    def test_a_stream_outside_a_pipeline_keeps_available_now_on_resuming(self):
+        # Spark selects AvailableNow before the first read, and that read takes the scope
+        # its checkpoint names. Taking a first scope cleared the mode as a new update's
+        # does: the stream read on unbounded, and on a busy table never ended.
+        bridge = FakeBridge()
+        _, checkpoint = self.connector(bridge).read_table("app.orders", {}, {})
+        standalone = self.connector(bridge)
+        standalone._registration_scope = None  # no registration: outside a pipeline
+        standalone.prepare_for_trigger_available_now()
+        bridge.changes = [
+            {"op": "BEGIN", "tx_id": 8, "lsn": 101},
+            {"op": "INSERT", "tx_id": 8, "lsn": 102, "row": {"id": 4, "value": "d"}},
+            {"op": "COMMIT", "tx_id": 8, "lsn": 105},
+        ]
+
+        _, end = standalone.read_table("app.orders", checkpoint, {})
+
+        self.assertTrue(standalone._trigger_available_now)
+        self.assertIsNotNone(end["trigger_generation"])
+
+    def test_a_connection_extract_leaves_another_modes_staged_first_batch_to_its_stage(self):
+        # A connection's snapshot.source is the snapshot of the tables whose mode takes one
+        # from it. Any source set, the replay of another table's one-page first batch took
+        # a new snapshot, newer than the end Spark goes on from, instead of serving the
+        # stage: the changes between came again on top of it.
+        connector = self.connector(
+            FakeBridge(), **{"snapshot.source": "/Volumes/main/informix_cdc/artifacts/x"}
+        )
+        end = _stream_offset(100)
+        manifest = {"snapshot_lsn": "100", "page_count": 1}
+        with mock.patch.object(connector, "_read_snapshot_stage_manifest", return_value=manifest):
+            start = connector._staged_first_batch_start(
+                "app.orders", end, {"snapshot.mode": "auto_snapshot"}
+            )
+            extract = connector._staged_first_batch_start(
+                "app.orders", end, {"snapshot.mode": "initial"}
+            )
+        self.assertEqual((start or {}).get("phase"), "snapshot")
+        self.assertIsNone(extract)
+
     def test_an_interval_column_streams_and_lands_as_a_string(self):
         bridge = FakeBridge()
         raw = _table()
@@ -940,7 +980,7 @@ class ReaderContractTests(LakeflowContractCase):
 
         self.assertEqual(seen, [True])
         self.assertFalse(getattr(connector._call_state(), "bypass_capacity", False))
-        release.assert_called_once_with()
+        release.assert_called_once_with(None)
         with (
             mock.patch.object(connector, "_registration_table", side_effect=InformixError("down")),
             self.assertLogs(informix_modules.LOGGER, level="WARNING"),

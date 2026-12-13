@@ -225,6 +225,84 @@ class StreamContractTests(LakeflowContractCase):
         _, written, _ = self._spilled_run(connector, table, changes, commit=110)
         self.assertTrue(os.path.isdir(written))
 
+    def test_a_read_begun_before_a_reset_does_not_mark_the_run_done_again(self):
+        # A new snapshot below the delete reader's checkpoint takes its finished marks off
+        # the runs above it. A delete read already under way from the old checkpoint settled
+        # after that and put its mark back: once the upsert channel finished the run too, its
+        # pages went, and the read that started again below the run found none (221).
+        connector = self.connector(
+            FakeBridge(), registration_scope="spill-straddle", **{"cdc.spill.records": "2"}
+        )
+        table = connector._table("app.orders", {})
+        _, key = self._polled_run(connector, table, {"op": "COMMIT", "tx_id": 7, "lsn": 400})
+        checkpoint = {"commit_lsn": "500", "begin_lsn": "500"}
+        context = connector._call_state()
+
+        context.read_started = time.monotonic()  # the delete read begins
+        connector._publish_snapshot_boundary(table, "7" * 32, 200, 200, connector._pipeline_scope())
+        with mock.patch.object(informix_module, "_CDC_SPILL_LIST_SECONDS", 0):
+            connector._settle_spilled_runs(table, checkpoint, {}, True)
+        self.assertNotIn("delete", self._spill_record(connector, key).get("done") or {})
+
+        # A read begun well after the reset marks it as before.
+        self._lakebase.database.advance(60.0)
+        context.read_started = time.monotonic()
+        with mock.patch.object(informix_module, "_CDC_SPILL_LIST_SECONDS", 0):
+            connector._settle_spilled_runs(table, checkpoint, {}, True)
+        context.read_started = None
+        self.assertEqual(self._spill_record(connector, key)["done"], {"delete": True})
+
+    def test_a_reads_start_is_noted_before_it_chooses_where_to_read_from(self):
+        # The delete reader's floor check and the upsert reader's resnapshot come after it,
+        # and a read within another keeps the outer one's start.
+        connector = self.connector(FakeBridge())
+        seen = []
+
+        def noting(original):
+            def attempt(*args, **kwargs):
+                seen.append(getattr(connector._call_state(), "read_started", None))
+                return original(*args, **kwargs)
+
+            return attempt
+
+        with (
+            mock.patch.object(
+                connector,
+                "_read_table_deletes_attempt",
+                side_effect=noting(connector._read_table_deletes_attempt),
+            ),
+            mock.patch.object(
+                connector, "_read_table_attempt", side_effect=noting(connector._read_table_attempt)
+            ),
+        ):
+            connector.read_table_deletes("app.orders", _stream_offset(), {})
+            connector.read_table("app.orders", _stream_offset(), {})
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(all(started is not None for started in seen))
+        self.assertIsNone(getattr(connector._call_state(), "read_started", None))
+
+    def test_a_snapshots_spilled_runs_are_read_again_before_its_floor_is_published(self):
+        # A delete reader takes a new floor as soon as it is published: reading the runs
+        # above it while their marks still said finished, it wrote no pages for them, and
+        # then found none (221).
+        connector = self.connector(FakeBridge(), registration_scope="spill-order")
+        table = connector._table("app.orders", {})
+        order = []
+        with (
+            mock.patch.object(
+                connector, "_reset_spilled_runs", side_effect=lambda *_: order.append("reset")
+            ),
+            mock.patch.object(
+                connector,
+                "_publish_delete_snapshot_floor",
+                side_effect=lambda *_, **__: order.append("floor"),
+            ),
+        ):
+            connector._publish_snapshot_boundary(
+                table, "6" * 32, 100, 100, connector._pipeline_scope()
+            )
+        self.assertEqual(order, ["reset", "floor"])
+
     def test_a_listed_spilled_run_is_finished_by_its_commit_not_its_begin(self):
         # Informix can hand a channel a transaction whose BEGIN lies below the channel's
         # restart LSN (its first captured change came later), so a run found in Lakebase
@@ -600,7 +678,9 @@ class StreamContractTests(LakeflowContractCase):
             ),
             self.assertRaises(ConnectionCapacityUnavailable),
         ):
-            list(reader.readBetweenOffsets(checkpoint, dict(checkpoint)))
+            # A range that moves: one that ends where it starts holds nothing to read.
+            end = dict(checkpoint, commit_lsn=str(int(checkpoint["commit_lsn"]) + 10))
+            list(reader.readBetweenOffsets(checkpoint, end))
 
     def test_continuous_stream_does_not_freeze_high_water(self):
         bridge = FakeBridge()
@@ -1545,9 +1625,9 @@ class SnapshotDaemonSeamTests(unittest.TestCase):
         released = []
         original_release = consumer._release_worker_connection
 
-        def spy_release():
+        def spy_release(handled=None):
             released.append(True)
-            return original_release()
+            return original_release(handled)
 
         consumer._release_worker_connection = spy_release
 

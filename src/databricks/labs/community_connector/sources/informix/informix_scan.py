@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import secrets
+import sys
 import time
 from typing import Any, Iterator, Sequence
 
@@ -81,6 +82,13 @@ from databricks.labs.community_connector.sources.informix.informix_unload import
 
 # No page 0 staged at a snapshot yet (_staged_page_commit_time).
 _NOT_STAGED = object()
+
+
+def _key_directions(value) -> tuple[bool, ...]:
+    # Docstring: A key's column directions, () where every column is ascending.
+
+    directions = tuple(bool(v) for v in value or ())
+    return directions if any(directions) else ()
 
 
 class _ScanMixin:
@@ -210,8 +218,10 @@ class _ScanMixin:
         # all-ascending checkpoint resumed under mixed-direction paging, or vice
         # versa -- the persisted cursor is not comparable in the new order, and
         # resuming would silently skip rows. Fail closed: the copy must restart.
-        seeded_descending = tuple(bool(v) for v in (incremental.get("key_descending") or ()))
-        if seeded_descending != tuple(table.key_descending):
+        # A key all ascending compares alike however it was written: as no directions where
+        # it is normalized, one False per column where it is carried (_carry_table_options).
+        seeded_descending = _key_directions(incremental.get("key_descending"))
+        if seeded_descending != _key_directions(table.key_descending):
             # 237: Incremental snapshot for '{}' was seeded with a different key ordering than the
             # table's current key index; the paged cursor cannot be compared across the change. Run
             # a full refresh.
@@ -411,15 +421,17 @@ class _ScanMixin:
                 "last_pk": result["last_pk"],
                 "done": result["done"],
             }
-            # In place of a page a read of this chunk staged for a batch never logged.
-            self._delete_snapshot_page(
-                os.path.join(
-                    self._snapshot_stage_namespace(table, scope, schema_id),
-                    "runs",
-                    str(lsn),
-                    f"page-{number:08d}",
+            # In place of a page a read of this chunk staged for a batch never logged. Over
+            # REST the page is overwritten in place, and the mount need not answer at all.
+            if self._staging_transport() is None:
+                self._delete_snapshot_page(
+                    os.path.join(
+                        self._snapshot_stage_namespace(table, scope, schema_id),
+                        "runs",
+                        str(lsn),
+                        f"page-{number:08d}",
+                    )
                 )
-            )
             self._publish_snapshot_stage_page(
                 table, scope, schema_id, lsn, number, rows, json.dumps(meta)
             )
@@ -701,7 +713,7 @@ class _ScanMixin:
                 # ``snapshot.reader.threads`` drains run at once in a process, so streaming
                 # readers keep the remaining slots. ``_initial_lsn`` above already established
                 # the durable boundary; the daemon reads it rather than redoing it.
-                self._release_worker_connection()
+                self._release_worker_connection(sys.exc_info()[1])
                 manifest = self._drain_via_snapshot_daemon(
                     table, options, pipeline_scope, schema_id, allow_keyless
                 )
@@ -738,6 +750,9 @@ class _ScanMixin:
             # staged page's `r` rows as their commit time -- so the whole snapshot shares one
             # as-of instant and the served (immutable) pages carry it without re-deriving.
             commit_time = self._source_utc_time()
+            # Whether an index-ordered scan took up what an earlier attempt recorded, its
+            # commit time with it (resume below).
+            resumed = False
 
             def stage_page(
                 snapshot_lsn: int,
@@ -748,11 +763,13 @@ class _ScanMixin:
                 nonlocal commit_time
                 if not page_rows:
                     return
-                if page_index == 0 and scan_index is None and self._staging_transport() is None:
+                if page_index == 0 and not resumed and self._staging_transport() is None:
                     # An earlier attempt of this update failed after staging at this snapshot
                     # (a quiet log gives a retry the same LSN): its rows' commit time, so the
                     # pages are equal. On FUSE a page found unequal fails (218), retry after
-                    # retry, until the log moves on. Over REST a page is written over.
+                    # retry, until the log moves on. Over REST a page is written over. An
+                    # index-ordered scan that did not resume (a byte limit, a scan that gave
+                    # way to the cursor) too: one that did has its commit time already.
                     earlier = self._staged_page_commit_time(
                         table, pipeline_scope, schema_id, snapshot_lsn
                     )
@@ -816,6 +833,7 @@ class _ScanMixin:
                         table, pipeline_scope, schema_id, high_water, scan_index
                     )
                     if resume:
+                        resumed = True
                         commit_time = resume["commit_time"]
                         page_count, row_count = resume["staged"], resume["rows"]
                         if page_count:
@@ -1301,7 +1319,14 @@ class _ScanMixin:
                     # That update's capture began there, and its changes are read again.
                     why = "the log it began in is no longer kept"
             except (KeyError, OSError, TypeError, ValueError) as error:
-                if _dropped_mount_error(error) is not None:
+                # A record gone or malformed. Not another OSError: the check also asks the
+                # source (its log minimum, the index) and stats the Volume, and a reset
+                # connection or a denied Volume, read as a record that cannot be read, threw
+                # the scan's progress away. Those go to the read's retry, as a dropped mount.
+                if isinstance(error, OSError) and (
+                    _dropped_mount_error(error) is not None
+                    or not isinstance(error, FileNotFoundError)
+                ):
                     raise
                 why = "its record cannot be read"
         if why is None:

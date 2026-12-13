@@ -68,6 +68,7 @@ from databricks.labs.community_connector.sources.informix.informix_transactions 
     _filter_column_names,
     _row_filter_matches,
     _row_filter_predicate,
+    _strict_int,
     _strict_lsn,
 )
 from databricks.labs.community_connector.sources.informix.informix_unload import (
@@ -91,6 +92,9 @@ from databricks.labs.community_connector.sources.informix.sqli_codec import (
     SqliProtocolError,
     reconnectable_error,
 )
+
+# 9999-12-31T23:59:59Z, the last second a commit-time timestamp holds.
+_LATEST_EPOCH_SECOND = 253_402_300_799
 
 
 class _UnlMixin:
@@ -136,13 +140,19 @@ class _UnlMixin:
         if manifest is None or manifest.get("boundary_time") is None:
             return None
         try:
-            value = int(manifest["boundary_time"])
+            # Whole seconds: int() took true for 1 and a float for its whole part.
+            value = _strict_int(manifest["boundary_time"], "boundary_time")
         except (TypeError, ValueError) as error:
             # 262: snapshot.source '{}' has a non-integer {} boundary_time
             raise InformixError(_m(262, source, _SNAPSHOT_MANIFEST_NAME)) from error
         if value < 0:
             # 263: snapshot.source '{}' has a negative {} boundary_time
             raise InformixError(_m(263, source, _SNAPSHOT_MANIFEST_NAME))
+        if value > _LATEST_EPOCH_SECOND:
+            # Milliseconds, say: passed here, it failed on the executors, row by row.
+            # 506: snapshot.source '{}' has a {} boundary_time {} past year 9999; it is UTC
+            # epoch seconds
+            raise InformixError(_m(506, source, _SNAPSHOT_MANIFEST_NAME, value))
         return value
 
     def _read_unl_manifest(self, source: str) -> dict | None:
@@ -201,7 +211,7 @@ class _UnlMixin:
             self._bridge.validate_initial_lsn(
                 _capture_descriptor(table, _database_encoding(self.options)), boundary
             )
-        node = _schema_state(table, boundary)
+        node = _schema_state(table, boundary, schema_id=self._initial_schema_id(table, boundary))
         winner = self._publish_immutable_head(
             self._immutable_namespace(table, "initialization", scope),
             {
@@ -502,6 +512,17 @@ class _UnlMixin:
                 # until the snapshot is done, or run a full refresh
                 raise InformixError(_m(490, name, table.exposed_name, pinned[name], value))
 
+    def _check_pinned_unl_layout(
+        self, table: Table, table_options: dict[str, str], pin_scope: str, schema_id: str
+    ) -> None:
+        # Docstring: _compare_unl_layout against the extract manifest pinned under
+        # ``pin_scope``, where there is one (_verify_unl_extract pins one that is missing).
+
+        record = self._read_immutable_head(self._unl_extract_namespace(table, pin_scope, schema_id))
+        if record is not None:
+            self._validate_immutable_record_header(record, "unl-extract", table.exposed_name)
+            self._compare_unl_layout(table, record, table_options)
+
     def _verify_unl_extract(
         self,
         table: Table,
@@ -627,6 +648,10 @@ class _UnlMixin:
             snapshot_lsn = int(checkpoint["snapshot_lsn"])
             start_split, start_record = _unl_position(checkpoint)
             expected_fingerprint = checkpoint.get("schema_fingerprint")
+            # The options the position is a place in, before the plan they give: made first,
+            # a changed split size put a plain file's split at a gzip window's position, and
+            # the snapshot failed for an extract changed (270) instead of naming the option.
+            self._check_pinned_unl_layout(table, table_options, pin_scope, schema_id)
         splits = self._unl_all_splits(table, table_options)
         total = len(splits)
         window_rows: list[dict[str, Any]] | None = None

@@ -12,6 +12,9 @@ from databricks.labs.community_connector.sources.informix.informix_filters impor
     _ROW_FILTER_OPTION,
     _TRANSFORM_COLUMNS_OPTION,
     _TRANSFORM_HASH_KEY_OPTION,
+    _expression_column,
+    _operand_functions,
+    _parse_row_filter,
     _snapshot_filter,
     _transform_spark_type,
     _unsupported_column,
@@ -49,6 +52,7 @@ from databricks.labs.community_connector.sources.informix.informix_unload import
     _selection_cleanup_only,
     _shortened,
     _spark_type_widened,
+    _string_capacity,
     _transforms_cleanup_only,
     _widened,
 )
@@ -67,6 +71,65 @@ _CHUNK_CAST_WIDTHS = frozenset(
 
 # More chunks than any copy pages: a count past it queued a page deletion for each.
 _MAX_COPY_CHUNKS = 10_000_000
+
+# What a widened CHAR's padding changes the result of (see _apply_function): its length, a
+# part of it, its blanks replaced, a width it is padded or cut to.
+_PADDING_FUNCTIONS = frozenset({"CHAR_LENGTH", "SUBSTR", "REPLACE", "LPAD", "RPAD"})
+
+
+def _filter_functions(table: Table) -> dict[str, set[str]]:
+    # Docstring: Each column ``table``'s row_filter reads, with the functions it reads it
+    # through.
+
+    found: dict[str, set[str]] = {}
+
+    def walk(node: tuple) -> None:
+        if node[0] in ("and", "or"):
+            for child in node[1]:
+                walk(child)
+        elif node[0] == "not":
+            walk(node[1])
+        else:
+            found.setdefault(_expression_column(node[1]), set()).update(_operand_functions(node[1]))
+
+    if table.row_filter is not None:
+        walk(_parse_row_filter(table.row_filter))
+    return found
+
+
+def _ensure_filtered_values_unchanged(survivors, current: Table) -> None:
+    # Docstring: Fail on a change to the values of a column row_filter reads that Informix
+    # makes without logging one: a shortened string's truncated, a widened CHAR's padded
+    # again where the filter reads its padding. A row the filter took in no longer passed it
+    # by the values a later DELETE or UPDATE carries, and that change was dropped: the row
+    # stayed in the destination. Rows it left out are not read either.
+
+    filtered = _filter_functions(current)
+    for old, new in zip(survivors, current.columns):
+        functions = filtered.get(old.name)
+        if functions is None or old == new:
+            continue
+        if _shortened(old, new):
+            # 503: Informix schema change for '{}' shortened column {}, which row_filter reads:
+            # Informix truncates its existing values without logging a change, so a row the
+            # filter took in may no longer pass it by the values its later changes carry, and
+            # those changes would be dropped; run a full refresh
+            raise InformixError(_m(503, current.exposed_name, old.name))
+        padding = functions & _PADDING_FUNCTIONS
+        if (
+            padding
+            and old.type_name in ("CHAR", "NCHAR")
+            and new.type_name == old.type_name
+            and _string_capacity(new) > _string_capacity(old)
+        ):
+            # 504: Informix schema change for '{}' widened {} column {}, whose padding
+            # row_filter reads through {}: Informix pads its existing values again without
+            # logging a change, so a row the filter took in may no longer pass it by the
+            # values its later changes carry, and those changes would be dropped; run a full
+            # refresh
+            raise InformixError(
+                _m(504, current.exposed_name, old.type_name, old.name, ", ".join(sorted(padding)))
+            )
 
 
 def _copy_window_written(window: Any) -> bool:
@@ -267,6 +330,7 @@ def _ensure_compatible_schema_change(
         # 378: Informix schema change for '{}' reordered existing columns or added one before them;
         # run a full refresh
         raise InformixError(_m(378, name))
+    _ensure_filtered_values_unchanged(survivors, current)
     # _widened accepts what Delta widens in the column's own landed type. A transform can
     # land it as another (ROUND(int_col, -3) as a BIGINT), whose change Delta may refuse:
     # INTEGER to DECIMAL(12,2) is an in-place widening, the BIGINT to the DECIMAL(13,2)

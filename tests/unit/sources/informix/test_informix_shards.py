@@ -1030,6 +1030,40 @@ class SharedCdcShardTests(unittest.TestCase):
         self.assertIs(shard.subscribe(self.id_a, self.table_a, capture, 0, 0), False)
         self.assertTrue(shard.subscribe(self.id_a, self.table_a, {"changed": True}, 0, 0))
 
+    def test_a_capture_taken_while_the_refused_read_was_in_flight_is_not_refused(self):
+        # The read failed on the capture it was given (32), and its consumer had already
+        # taken the new schema's: that one was refused instead, for good, and the table read
+        # directly until its capture changed again.
+        class Stop(BaseException):
+            pass
+
+        new_capture = {"changed": True}
+
+        class Reader:
+            _bridge = types.SimpleNamespace(minimum_lsn=lambda: 1, current_lsn=lambda: 500)
+
+            def _read_changes_with_reconnect(self, *_args, **_kwargs):
+                shard.subscribe(shard_self.id_a, shard_self.table_a, new_capture, 0, 0)
+                raise InformixError(informix_module._m(32, shard_self.id_a))
+
+            def close(self):
+                pass
+
+        shard_self = self
+        shard = self._shard_with_two_tables()
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.reader_factory = Reader
+        with (
+            mock.patch.object(
+                informix_module, "_shard_schema_map", return_value=(self._schema_map(), [])
+            ),
+            mock.patch.object(informix_module.time, "sleep", side_effect=Stop),
+            self.assertRaises(Stop),
+        ):
+            informix_module._run_shared_cdc_shard(shard, None)
+        self.assertNotIn(self.id_a, shard.refused)
+        self.assertTrue(shard.subscribe(self.id_a, self.table_a, new_capture, 0, 0))
+
     def test_the_shard_daemon_reads_past_what_it_offered(self):
         class Stop(BaseException):
             pass
@@ -1058,6 +1092,83 @@ class SharedCdcShardTests(unittest.TestCase):
         ):
             informix_module._run_shared_cdc_shard(shard, None)
         self.assertEqual(reads, [(100, 105)])
+
+    def _daemon_reads(self, shard, minimum, current=500):
+        # The restarts a daemon read is started at, against a log of these bounds.
+        class Stop(BaseException):
+            pass
+
+        reads = []
+
+        class Reader:
+            _bridge = types.SimpleNamespace(
+                minimum_lsn=lambda: minimum, current_lsn=lambda: current
+            )
+
+            def _read_changes_with_reconnect(self, captures, restart, *_args, table, after=None):
+                reads.append(restart)
+                raise Stop
+
+            def close(self):
+                pass
+
+        shard.reader_factory = Reader
+        with (
+            mock.patch.object(
+                informix_module, "_shard_schema_map", return_value=(self._schema_map(), [])
+            ),
+            mock.patch.object(shard.condition, "wait", side_effect=Stop),
+            self.assertRaises(Stop),
+        ):
+            informix_module._run_shared_cdc_shard(shard, None)
+        return reads
+
+    def test_a_floor_the_log_no_longer_holds_does_not_hold_the_shard_below_it(self):
+        # A consumer subscribes before its read checks its restart against the log's
+        # minimum (283): its floor held the shard there, and every read failed, for every
+        # table, while its flow retried. Its direct read reports it.
+        shard = self._shard_with_two_tables()
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        late = Table.parse(_table(name="late"), "demo")
+        shard.subscribe(late.native_identity, late, _capture_descriptor(late), 50, 40)
+        self.assertEqual(shard.shared_restart, 40)
+
+        self.assertEqual(self._daemon_reads(shard, minimum=100), [106])
+        self.assertNotIn(late.native_identity, shard.subscribers)
+
+    def test_a_shard_position_the_log_recycled_past_starts_its_tables_over(self):
+        # Throttled or idle, the shard left its position behind as the log recycled past it:
+        # every read was activated there and failed, for good.
+        shard = self._shard_with_two_tables()
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        for identity, table in self._schema_map().items():
+            shard.subscribe(identity, table, _capture_descriptor(table), 250, 250)
+        self.assertEqual(shard.shared_restart, 106)
+
+        self.assertEqual(self._daemon_reads(shard, minimum=200), [250])
+        # Started over, they read directly until a read covers them again.
+        self.assertIsNone(shard.snapshot(self.id_a, 250))
+        self.assertEqual(list(shard.buffers.get(self.id_a, ())), [])
+
+    def test_the_last_subscriber_leaving_takes_the_shards_position_with_it(self):
+        shard = self._shard_with_two_tables()
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.evict(self.id_a)
+        shard.evict(self.id_b)
+        late = Table.parse(_table(name="late"), "demo")
+        shard.subscribe(late.native_identity, late, _capture_descriptor(late), 300, 300)
+        self.assertEqual(shard.shared_restart, 300)
+
+    def test_a_read_that_brought_nothing_leaves_the_position_where_it_started(self):
+        # It took the restart, which a table subscribing meanwhile had lowered to its floor:
+        # that floor stayed the shard's position after the table went.
+        shard = self._shard_with_two_tables()
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        late = Table.parse(_table(name="late"), "demo")
+        shard.subscribe(late.native_identity, late, _capture_descriptor(late), 50, 40)
+        shard.ingest([], self._schema_map(), 1, 106, 106)
+        shard.evict(late.native_identity)
+        self.assertEqual(shard.shared_restart, 106)
 
     def test_a_read_offers_its_transactions_only_to_the_tables_it_captured(self):
         # A table subscribed while a read was in flight, which the read did not capture,
@@ -1105,6 +1216,44 @@ class SharedCdcShardTests(unittest.TestCase):
         self.assertEqual(shard.buffers[self.id_a].records, 0)
         with self.assertRaises(Read):
             informix_module._run_shared_cdc_shard(shard, None)
+
+    def test_a_throttled_shard_sends_tables_it_holds_nothing_for_to_direct_reads(self):
+        # One table's buffer at the cap stops the shard reading. The others' views, empty
+        # and taken as authoritative, held a continuous flow where it was for as long as the
+        # other did not take its own (a delete reader waiting on a schema change, say).
+        shard = self._shard_with_two_tables()
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.buffer_cap = 1
+
+        self.assertIsNone(shard.snapshot(self.id_b, 105))
+        # The table at the cap is served what it holds, and so drains it.
+        self.assertEqual([tx.tx_id for tx in shard.snapshot(self.id_a, 0).committed], [1])
+        shard.buffer_cap = 10
+        self.assertEqual(shard.snapshot(self.id_b, 105).committed, [])
+
+    def test_a_read_from_below_buffers_nothing_a_table_already_holds(self):
+        # A read started low for a lagging table offered the others every transaction past
+        # their cursors, those at or below their checkpoints too: a table nobody polled
+        # for, a finished AvailableNow flow's, kept them until its place expired, and its
+        # buffer could reach the cap and stop the shard.
+        shard = _SharedCdcShard()
+        shard.subscribe(self.id_a, self.table_a, _capture_descriptor(self.table_a), 0, 0)
+        shard.subscribe(self.id_b, self.table_b, _capture_descriptor(self.table_b), 105, 105)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        self.assertEqual([tx.tx_id for tx in shard.buffers[self.id_a]], [1])
+        self.assertEqual(list(shard.buffers.get(self.id_b, ())), [])
+
+    def test_a_shard_given_up_takes_no_subscriber_and_stops_reading(self):
+        # A poll takes its process's shard under the endpoints lock and subscribes after
+        # it. A lead given up in between left that subscriber on the shard given up, whose
+        # thread lived on and read for it: a second session beside the new leader's.
+        shard = self._shard_with_two_tables()
+        shard.close()
+        self.assertEqual(shard.subscribers, {})
+        late = Table.parse(_table(name="late"), "demo")
+        self.assertIsNone(shard.poll(late.native_identity, late, _capture_descriptor(late), 0, 0))
+        shard.reader_factory = mock.Mock(side_effect=AssertionError("read after it was closed"))
+        informix_module._run_shared_cdc_shard(shard, None)
 
     def _shard_with_two_tables(self):
         shard = _SharedCdcShard()

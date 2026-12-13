@@ -212,12 +212,29 @@ class _DeadlineReader:
         self._maximum = maximum
 
     def read(self, size: int = -1) -> bytes:
+        # Each receive under what is left of the deadline: a buffered read of n bytes
+        # receives until it has them, each receive waiting the whole timeout set once for
+        # the read, so a peer trickling bytes held a login for up to n times the deadline.
+        read1 = getattr(self._stream, "read1", None)
+        if self._deadline is None or size is None or size < 0 or read1 is None:
+            self._arm()
+            return self._stream.read(size)
+        chunks = []
+        while size > 0:
+            self._arm()
+            chunk = read1(size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size -= len(chunk)
+        return b"".join(chunks)
+
+    def _arm(self) -> None:
         if self._deadline is not None:
             remaining = self._deadline - time.monotonic()
             if remaining <= 0:
                 raise SqliUnsupportedAuthentication("Informix login deadline exceeded")
             self._connection.settimeout(min(self._maximum, remaining))
-        return self._stream.read(size)
 
     def finish(self) -> None:
         self._deadline = None

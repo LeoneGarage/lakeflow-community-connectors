@@ -886,6 +886,13 @@ default), its changes go to the staging Volume instead, in pages of up to 10,000
   pages. A poll that reads the transaction again afterwards finds it consumed and writes
   nothing, and a poll that was still writing pages when the run was finished deletes them
   at the `COMMIT`.
+  - **Flows started again below a run:** a new snapshot whose boundary is below runs the
+    flows had finished (a full refresh from an older extract), or a delete flow sent back
+    below a full refresh's own start, takes those flows' marks off the runs, so they read
+    the transactions again from the pages. The record keeps when each flow's mark was taken
+    off. A read that began before then, from a checkpoint above the run, can't put its mark
+    back: by Lakebase's clock, with a 10-second margin, its mark is refused and left to a
+    later read.
   - **Flows that read it in memory:** a flow whose shard kept the transaction in memory
     (capturing fewer of its tables) finds the record when it lists its tables' runs from
     Lakebase, at its first read and every 5 minutes after.

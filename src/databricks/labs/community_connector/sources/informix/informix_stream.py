@@ -80,6 +80,7 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
 from databricks.labs.community_connector.sources.informix.informix_registration import (
     ConnectionCapacityUnavailable,
     LogRetentionError,
+    SharedStateAccessUnavailable,
     Table,
 )
 from databricks.labs.community_connector.sources.informix.informix_shards import (
@@ -112,6 +113,10 @@ from databricks.labs.community_connector.sources.informix.sqli_codec import (
     SqliProtocolError,
     reconnectable_error,
 )
+
+# Added to how long ago a read began where its spilled-run marks are checked against a
+# reset (_settle_spilled_runs).
+_SPILL_RESET_MARGIN_SECONDS = 10.0
 
 
 class _StreamMixin:
@@ -187,7 +192,9 @@ class _StreamMixin:
             path = os.path.join(
                 self._snapshot_stage_namespace_for(native, scope, _CDC_SPILL_SCHEMA), "runs", run
             )
-            with contextlib.suppress(OSError):
+            # The removal's directory opens raise SharedStateAccessUnavailable once their
+            # retries of a denied or dropped Volume run out.
+            with contextlib.suppress(OSError, SharedStateAccessUnavailable):
                 PurePythonInformixBridge._remove_connection_slot_tree(path)
             key = self._spill_run_key(native, scope, run)
             self._spill_run_state(
@@ -420,6 +427,7 @@ class _StreamMixin:
             required = (
                 ["upsert"] if self._append_only_table(table, options) else ["upsert", "delete"]
             )
+            since = self._spill_mark_since()
             for run, (run_scope, _begin, commit_lsn, _first) in finished:
                 record = {
                     **self._spill_run_record(native, run_scope, run),
@@ -437,6 +445,7 @@ class _StreamMixin:
                     namespace,
                     key,
                     record,
+                    since,
                     operation="spilled-run settlement",
                 )
                 del pending[run]
@@ -453,6 +462,20 @@ class _StreamMixin:
             # 430: Cannot update the spilled CDC runs of '{}' in Lakebase; trying again on the
             # next batch
             logging.getLogger(__name__).warning(_m(430, table.exposed_name), exc_info=True)
+
+    def _spill_mark_since(self) -> float:
+        # Docstring: How many seconds ago this read began, before it chose where to read from
+        # (_marks_read_start), plus a margin for the statement's own way to Lakebase.
+        #
+        # A channel taken off a run since (_reset_spilled_runs, a new snapshot below this
+        # read's checkpoint) is not marked done again from that checkpoint (_MERGE_SPILL_RUN).
+        # Read on from it, it put the mark back; the run's pages went once the other channel
+        # finished, and the read that started again below the run found none (221). A mark
+        # refused waits for a later read.
+
+        started = getattr(self._call_state(), "read_started", None)
+        elapsed = time.monotonic() - started if started is not None else 0.0
+        return _SPILL_RESET_MARGIN_SECONDS + elapsed
 
     def _delete_spill_pages(self, path: str) -> None:
         # Docstring: Delete a consumed run's pages, then the run once nothing else is in it.

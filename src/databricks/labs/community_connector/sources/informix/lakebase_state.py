@@ -332,14 +332,24 @@ def delete_obsolete_scoped_state_records(
 # exactly one sees the set complete (Postgres serializes the conflicting update on the
 # row) and deletes the pages. The record has no ``scope`` field, so the obsolete-update
 # cleanup leaves it alone; the table-state GC removes it with the table.
+#
+# A channel's ``done`` mark is refused where ``reset_at`` (see _RESET_SPILL_RUNS) records that
+# channel taken off the run ``since`` seconds ago or less: the read marking it began before the
+# reset, from a checkpoint that predates it. Both times are Postgres's own, so no worker clock
+# is compared with another. No ``since``, or no ``reset_at`` (a record from before it existed),
+# refuses nothing.
 _MERGE_SPILL_RUN = _sql(
     """
 INSERT INTO state_records (namespace, record_key, record, record_type)
 VALUES (%(namespace)s, %(record_key)s, %(record)s::jsonb, 'cdc-spill-run')
 ON CONFLICT (namespace, record_key) DO UPDATE
-SET record = state_records.record || (EXCLUDED.record - 'done') || jsonb_build_object(
+SET record = state_records.record || (EXCLUDED.record - 'done' - 'reset_at') || jsonb_build_object(
   'done', COALESCE(state_records.record->'done', '{}'::jsonb)
-    || COALESCE(EXCLUDED.record->'done', '{}'::jsonb)
+    || CASE WHEN EXISTS (
+      SELECT 1 FROM jsonb_object_keys(COALESCE(EXCLUDED.record->'done', '{}'::jsonb)) AS channel
+      WHERE (state_records.record->'reset_at'->>channel)::double precision
+        >= extract(epoch FROM now()) - %(since)s::double precision
+    ) THEN '{}'::jsonb ELSE COALESCE(EXCLUDED.record->'done', '{}'::jsonb) END
 )
 WHERE state_records.record_type = 'cdc-spill-run'
 RETURNING record
@@ -376,11 +386,18 @@ WHERE namespace = %(namespace)s
 )
 
 
+# Each channel taken off is stamped with when, in ``reset_at``, for _MERGE_SPILL_RUN to refuse
+# the mark of a read that began before it.
 _RESET_SPILL_RUNS = _sql(
     """
 UPDATE state_records
 SET record = jsonb_set(
-  record, '{done}', COALESCE(record->'done', '{}'::jsonb) - %(channels)s::text[]
+  jsonb_set(record, '{done}', COALESCE(record->'done', '{}'::jsonb) - %(channels)s::text[]),
+  '{reset_at}',
+  COALESCE(record->'reset_at', '{}'::jsonb) || (
+    SELECT jsonb_object_agg(channel, extract(epoch FROM now()))
+    FROM unnest(%(channels)s::text[]) AS channel
+  )
 )
 WHERE namespace = %(namespace)s
   AND record_type = 'cdc-spill-run'
@@ -419,10 +436,15 @@ def reset_spill_runs(
 
 
 def merge_spill_run(
-    connection: Any, namespace: str, record_key: str, record: dict[str, Any]
+    connection: Any,
+    namespace: str,
+    record_key: str,
+    record: dict[str, Any],
+    since: float | None = None,
 ) -> dict[str, Any]:
     # Docstring: Merge ``record`` into a spilled run's record, ``done`` channel by channel;
-    # return the record as stored.
+    # return the record as stored. ``since``: how many seconds ago the read marking a channel
+    # done began, which refuses the mark of a channel reset since (see _MERGE_SPILL_RUN).
 
     with connection.cursor() as cursor:
         cursor.execute(
@@ -431,6 +453,7 @@ def merge_spill_run(
                 "namespace": namespace,
                 "record_key": record_key,
                 "record": json.dumps(record, sort_keys=True),
+                "since": since,
             },
         )
         row = cursor.fetchone()

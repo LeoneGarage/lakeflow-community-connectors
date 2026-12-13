@@ -582,6 +582,21 @@ class SchemaContractTests(LakeflowContractCase):
         with self.assertRaisesRegex(InformixError, "Invalid initial_lsn"):
             connector._publish_snapshot_boundary(table, schema_id, 90, 90, scope)
 
+    def test_a_snapshot_that_lost_the_boundary_leaves_the_floor_at_the_winners(self):
+        # Two attempts at one snapshot in an update: the second, later, lost the election,
+        # yet published its own boundary as the delete floor, the highest winning, before
+        # its manifest failed (229). The destination held the first's rows, and a delete
+        # reader started from the floor passed the deletes between.
+        connector = self.connector(FakeBridge())
+        table = Table.parse(_table(), "demo")
+        scope = connector._pipeline_scope()
+        schema_id = "1" * 32
+        connector._publish_snapshot_boundary(table, schema_id, 90, 100, scope)
+        connector._publish_snapshot_boundary(table, schema_id, 90, 150, scope)
+
+        self.assertEqual(connector._floor_record(table)["start_lsn"], "100")
+        self.assertEqual(connector._read_upsert_channel_start(table, scope)[0], 100)
+
     def test_a_recorded_refusal_names_its_scope_for_the_cleanup_that_finds_it(self):
         # The update's cleanup and the stale-pipeline sweep find a record by the scope in
         # it; a refusal had it in its key alone, and was kept forever.
@@ -1303,6 +1318,27 @@ class SchemaEvolutionTests(_TableOptionTestCase):
             InformixError, "shortened key column v \\(every column is in its primary.keys='\\*'"
         ):
             ensure(whole_row(20), whole_row(5))
+
+    def test_a_column_row_filter_reads_is_not_shortened_or_repadded_under_it(self):
+        # Informix truncates the values of a shortened string, and pads a widened CHAR's
+        # again, logging no change for either. A row the filter took in no longer passed it
+        # by the values a later DELETE or UPDATE carries, and that change was dropped: the
+        # row stayed in the destination.
+        ensure = informix_module._ensure_compatible_schema_change
+        apply = informix_module._apply_row_filter
+
+        def table(code, value, text):
+            columns = [self.ID, self.column("code", "CHAR", code), self.column("v", length=value)]
+            return apply(self.table(columns), text)
+
+        with self.assertRaisesRegex(InformixError, "shortened column v, which row_filter reads"):
+            ensure(table(10, 20, "v = 'abc'"), table(10, 5, "v = 'abc'"))
+        ensure(table(10, 20, "code = 'abc'"), table(10, 5, "code = 'abc'"))
+        padded = "CHAR_LENGTH(code) = 10"
+        with self.assertRaisesRegex(InformixError, "widened CHAR column code, whose padding"):
+            ensure(table(10, 20, padded), table(30, 20, padded))
+        # Compared as it is, a CHAR's padding counts for nothing.
+        ensure(table(10, 20, "code = 'abc'"), table(30, 20, "code = 'abc'"))
 
     def test_a_shortened_column_of_a_whole_row_key_fails_the_read(self):
         options = {"primary.keys": "*"}

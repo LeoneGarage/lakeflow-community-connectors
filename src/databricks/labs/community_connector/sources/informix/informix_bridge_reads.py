@@ -269,8 +269,13 @@ class _BridgeReadMixin:
     @_serialized_sqli_operation
     def minimum_lsn(self) -> int:
         self._ensure_connected()
-        row = self.transport.execute("SELECT MIN(uniqid) AS uniqid FROM sysmaster:syslogs")[0]
-        return int(_field(row, "uniqid", 0)) << 32
+        # A log file added (onparams -a, DYNAMIC_LOGS) or not yet used holds no record and
+        # shows uniqid 0 until the server switches to it: the minimum is the oldest file
+        # that has one, or every retention check against a minimum of 0 passed.
+        row = self.transport.execute(
+            "SELECT MIN(uniqid) AS uniqid FROM sysmaster:syslogs WHERE uniqid > 0"
+        )[0]
+        return int(_field(row, "uniqid", 0) or 0) << 32
 
     @_serialized_sqli_operation
     def current_utc_time(self) -> int | None:

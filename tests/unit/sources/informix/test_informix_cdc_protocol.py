@@ -538,6 +538,43 @@ class CdcProtocolContractTests(LakeflowContractCase):
                 bridge.reset_transport.assert_called_once_with()
                 self.assertIn("ending its session failed", logs.output[0])
 
+    def test_a_poll_retried_under_an_earlier_failure_still_resets_its_dropped_teardown(self):
+        # A Volume failure's retry reads again inside that failure's handler: the teardown
+        # took it for the poll's own failure, noted the cleanup's on it, and left the
+        # dropped connection standing for the next call.
+        class DroppedCleanupTransport(FakeCdcTransport):
+            def execute(self, sql, parameters=()):
+                if "cdc_endcapture" in sql:
+                    raise informix_module.SqliTransportError("truncated SQLI stream")
+                return super().execute(sql, parameters)
+
+        bridge = object.__new__(PurePythonInformixBridge)
+        bridge.options = {}
+        bridge.transport = DroppedCleanupTransport([[{"op": "TIMEOUT", "lsn": 100}]])
+        bridge.reset_transport = mock.Mock()
+        capture = {
+            "identity": "demo:app.orders",
+            "logical_identity": "demo.app.orders",
+            "columns": ["id"],
+            "descriptors": [{"name": "id", "type_name": "INTEGER"}],
+        }
+        earlier = OSError("Transport endpoint is not connected")
+        with (
+            mock.patch.object(informix_module, "CdcFrameParser", RecordParser),
+            mock.patch.object(
+                informix_module, "decode_frame", side_effect=lambda frame, labels, **_: dict(frame)
+            ),
+            self.assertLogs(informix_modules.LOGGER, "WARNING"),
+        ):
+            try:
+                raise earlier
+            except OSError:
+                records = bridge.read_changes([capture], 90, 1, 2)
+
+        self.assertEqual([record["op"] for record in records], ["TIMEOUT"])
+        bridge.reset_transport.assert_called_once_with()
+        self.assertFalse(getattr(earlier, "__notes__", []))
+
     def test_native_cdc_cleanup_is_attached_to_primary_error(self):
         class FailedCleanupTransport(FakeCdcTransport):
             def execute(self, sql, parameters=()):

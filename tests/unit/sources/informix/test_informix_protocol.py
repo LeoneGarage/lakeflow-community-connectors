@@ -1149,6 +1149,38 @@ class SqliPacketTests(unittest.TestCase):
         ):
             client.execute("SELECT value FROM t", max_result_bytes=1)
 
+    def test_a_fetch_reply_with_no_row_and_no_end_fails_rather_than_fetching_forever(self):
+        # Each reply that carried neither a tuple nor the cursor's end sent another fetch,
+        # for good, with the client's lock, the operation's and a slot held.
+        description = ResultDescription(2, 7, 4, (ResultColumn("value", 0, 2, 0, 4),))
+        replies = []
+
+        def empty(_description):
+            replies.append(True)
+            if len(replies) > 50:
+                raise AssertionError("still fetching")
+            return description, [], False
+
+        for name, call in (
+            ("execute", lambda client: client.execute("SELECT value FROM t")),
+            (
+                "execute_pages",
+                lambda client: client.execute_pages("SELECT value FROM t", (), 10, lambda _: None),
+            ),
+        ):
+            with self.subTest(name):
+                replies.clear()
+                client = InformixSqliClient("host", 9088, "db", "user", "password")
+                streams = (io.BytesIO(), io.BytesIO())
+                with (
+                    patch.object(client, "_require_open", return_value=streams),
+                    patch.object(client, "_read_query_group", side_effect=empty),
+                    patch.object(client, "_poison"),
+                    self.assertRaisesRegex(SqliProtocolError, "neither a row nor"),
+                ):
+                    call(client)
+                self.assertLess(len(replies), 5)
+
     def test_login_deadline_reader_recomputes_remaining_time_per_read(self):
         connection = Mock()
         reader = _DeadlineReader(io.BytesIO(b"ab"), connection, deadline=10.0, maximum=30.0)
@@ -1278,6 +1310,74 @@ class SqliPacketTests(unittest.TestCase):
         with self.assertRaises(SqliUnsupportedAuthentication):
             client._authenticate_pam(float("inf"))
 
+    def test_a_pam_rejection_stays_one_when_the_server_already_closed(self):
+        # The goodbye written after Informix rejected the login failed on a socket the
+        # server had closed: a broken pipe, which the readers retry as a lost connection,
+        # where a rejection is not retried.
+        client = InformixSqliClient(
+            "host",
+            9088,
+            "db",
+            "user",
+            "secret",
+            authentication_mode="pam",
+            authentication_provider=PasswordAuthenticationProvider("secret"),
+        )
+        client._input = io.BytesIO(struct.pack(">h", SQ_EXIT))
+        client._output = io.BytesIO()
+        writes = []
+
+        def first_then_closed(data):
+            writes.append(data)
+            if len(writes) > 1:
+                raise BrokenPipeError(32, "Broken pipe")
+            return len(data)
+
+        client._output.write = first_then_closed
+        with self.assertRaisesRegex(SqliUnsupportedAuthentication, "rejected PAM"):
+            client._authenticate_pam(float("inf"))
+
+    def test_an_abrupt_close_racing_the_workers_own_close_raises_nothing(self):
+        # The heartbeat's abrupt close checked the socket and read it again: the worker's
+        # close in between left None there, and the shutdown raised AttributeError.
+        class Client(InformixSqliClient):
+            # Open when checked, gone when read again: the worker's close in between.
+            looks = 0
+
+            @property
+            def _socket(self):
+                self.looks += 1
+                return Mock() if self.looks == 1 else None
+
+            @_socket.setter
+            def _socket(self, value):
+                pass
+
+        Client("host", 9088, "db", "user", "password").close(abrupt=True)
+
+    def test_the_login_deadline_bounds_each_receive_of_a_read(self):
+        # A buffered read of n bytes receives until it has them, each receive waiting the
+        # whole timeout set once for the read: a peer trickling bytes held a login for up
+        # to n times the deadline.
+        class Trickle(io.BytesIO):
+            def read(self, size=-1):
+                raise AssertionError("one receive per timeout")
+
+            def read1(self, size=-1):
+                return super().read(min(size, 1))
+
+        connection = Mock()
+        reader = _DeadlineReader(Trickle(b"abcd"), connection, deadline=10.0, maximum=30.0)
+        with patch(
+            "databricks.labs.community_connector.sources.informix.sqli.time.monotonic",
+            side_effect=(1.0, 2.0, 3.0, 4.0),
+        ):
+            self.assertEqual(reader.read(4), b"abcd")
+        self.assertEqual(
+            [call.args for call in connection.settimeout.call_args_list],
+            [(9.0,), (8.0,), (7.0,), (6.0,)],
+        )
+
     def test_redirect_allowlist(self):
         self.assertEqual(
             parse_redirect_detail("redirect:x:srv:db.example:9089", {("db.example", 9089)}),
@@ -1321,6 +1421,26 @@ class SqliPacketTests(unittest.TestCase):
         client.redirect_allowlist = frozenset({("target.example", 9088), ("fd00::1", 9088)})
         with patch("socket.getaddrinfo", return_value=resolved):
             client._validate_redirect_destination("Target.Example", 9088, True)
+
+    def test_a_redirect_to_a_multicast_or_embedded_private_address_is_refused(self):
+        # Python takes multicast, site-local and NAT64 addresses for global ones: a name
+        # allow-listed for its public address that resolved to one passed, NAT64 carrying a
+        # link-local or private IPv4 address (the instance metadata endpoint, say) too.
+        client = InformixSqliClient(
+            "origin",
+            9088,
+            "db",
+            "user",
+            "secret",
+            redirect_enabled=True,
+            redirect_allowlist=frozenset({("target.example", 9088)}),
+        )
+        for value in ("224.0.0.1", "ff0e::1", "fec0::1", "64:ff9b::a9fe:a9fe", "64:ff9b::a00:1"):
+            with self.subTest(value):
+                with self.assertRaisesRegex(SqliUnsupportedAuthentication, "non-public"):
+                    client._validate_redirect_destination("target.example", 9088, True, (value,))
+        for value in ("8.8.8.8", "64:ff9b::808:808", "2001:4860:4860::8888"):
+            client._validate_redirect_destination("target.example", 9088, True, (value,))
 
     def test_redirect_resolution_is_stable_and_private_requires_ip_allowlist(self):
         client = InformixSqliClient(
@@ -2164,6 +2284,23 @@ class SqliPacketTests(unittest.TestCase):
         with self.assertRaisesRegex(_sqli.SqliTransportError, "SQ_EXIT"):
             client._read_status_group()
         self.assertTrue(_sqli.reconnectable_error(_sqli.SqliTransportError("SQ_EXIT")))
+
+    def test_a_command_the_server_ends_the_session_after_leaves_no_reply_for_the_next(self):
+        # A status reply done and then SQ_EXIT, SQ_EOT: the command stands, but the SQ_EOT
+        # was left unread, and the next query took it for its own reply and returned no
+        # rows, which a snapshot page or a catalog read took for an answer.
+        done = struct.pack(">hhiii", 15, 0, 0, 0, 0)
+        client = InformixSqliClient("host", 9088, "db", "user", "password")
+        client._input = io.BytesIO(done + struct.pack(">hh", SQ_EXIT, SQ_EOT))
+        client._output = io.BytesIO()
+        client.state = _sqli.ConnectionState.DATABASE_OPEN
+
+        client.execute_command("COMMIT WORK")
+
+        self.assertEqual(client.state, _sqli.ConnectionState.POISONED)
+        with self.assertRaises(_sqli.SqliProtocolError):
+            client.execute("SELECT tabid FROM systables")
+        self.assertTrue(_sqli.reconnectable_error(_sqli.SqliProtocolError("not open")))
 
     def test_status_exit_terminates_completed_response_group(self):
         done = struct.pack(">hhiii", 15, 0, 0, 0, 0)

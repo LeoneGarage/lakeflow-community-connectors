@@ -56,6 +56,7 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
 )
 from databricks.labs.community_connector.sources.informix.informix_registration import (
     _SCAN_RESUME_SECONDS,
+    SharedStateAccessUnavailable,
     Table,
     _replay_keeps_floor,
 )
@@ -205,12 +206,11 @@ class _StagingMixin:
         # an identity of its own, as a digest: two connections with different ones shared
         # the first one's token. The runtime's own credential is not, as the driver
         # captures it afresh every 15 minutes; the provider takes each capture up, so that
-        # a rejected token is replaced through one that has not expired (refresh).
-        identity = (
-            hashlib.sha256(self.options["lakebase.workspace.token"].encode("utf-8")).hexdigest()
-            if explicit
-            else ""
-        )
+        # a rejected token is replaced through one that has not expired (refresh). A token
+        # given without a host is explicit too: taken for the runtime's own credential, it
+        # shared that provider, and one connection's token minted for the other.
+        given = self.options.get("lakebase.workspace.token")
+        identity = hashlib.sha256(given.encode("utf-8")).hexdigest() if given else ""
         key = (host, pipeline_id, update_id, lifetime, identity)
         with _STAGING_PROVIDERS.lock:
             provider = _STAGING_PROVIDERS.get(key)
@@ -330,7 +330,9 @@ class _StagingMixin:
                 PurePythonInformixBridge._remove_connection_slot_tree(candidate)
             except FileNotFoundError:
                 pass
-            except OSError:
+            except (OSError, SharedStateAccessUnavailable):
+                # The removal's directory opens retry a denied or dropped Volume, then raise
+                # SharedStateAccessUnavailable: it failed a page already published.
                 # 219: Cannot remove Informix snapshot-page candidate: {}
                 logging.getLogger(__name__).warning(
                     _m(219, candidate),
@@ -616,7 +618,7 @@ class _StagingMixin:
             PurePythonInformixBridge._remove_connection_slot_tree(path)
         except FileNotFoundError:
             pass
-        except OSError:
+        except (OSError, SharedStateAccessUnavailable):
             # 226: Cannot remove consumed Informix snapshot page: {}
             logging.getLogger(__name__).warning(
                 _m(226, path),
@@ -762,7 +764,7 @@ class _StagingMixin:
             PurePythonInformixBridge._remove_connection_slot_tree(run)
         except FileNotFoundError:
             pass
-        except OSError:
+        except (OSError, SharedStateAccessUnavailable):
             # 227: Cannot remove stale Informix snapshot run: {}
             logging.getLogger(__name__).warning(_m(227, run), exc_info=True)
 

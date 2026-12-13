@@ -16,6 +16,7 @@ from informix_test_support import (
     FakeBridge,
     LakeflowContractCase,
     _schema_fingerprint,
+    _stream_offset,
     _table,
     informix_module,
     informix_modules,
@@ -53,6 +54,32 @@ class LakebaseWorkspaceContractTests(LakeflowContractCase):
             again = self.connector(FakeBridge())._build_staging_credential_provider(required=True)
         self.assertIs(again, ambient)
         self.assertEqual(ambient._bootstrap_token, "captured-since")
+
+    def test_an_explicit_token_without_a_host_is_an_identity_of_its_own(self):
+        # A token is explicit with the host left to the runtime too: taken for the runtime's
+        # own credential, it shared that provider, and the first connection's token minted
+        # for the second.
+        def runtime(token):
+            return mock.patch.object(
+                informix_module, "_workspace_credentials", return_value=("https://ws", token)
+            )
+
+        with runtime("ambient"):
+            ambient = self.connector(FakeBridge())._build_staging_credential_provider(required=True)
+        with runtime("t1"):
+            explicit = self.connector(
+                FakeBridge(), **{"lakebase.workspace.token": "t1"}
+            )._build_staging_credential_provider(required=True)
+        self.assertIsNot(explicit, ambient)
+
+    def test_a_delete_streams_reads_keep_the_staging_token_chain_fresh(self):
+        # A delete reader stages its spilled transactions' pages through the same transport,
+        # but only an upsert read kept the chain going: begun after the starting credential
+        # had lapsed, its first mint was refused, and it staged over FUSE from then on.
+        connector = self.connector(FakeBridge())
+        with mock.patch.object(connector, "_keep_staging_credential") as keep:
+            connector.read_table_deletes("app.orders", _stream_offset(), {})
+        keep.assert_called_once_with()
 
     def test_a_staging_provider_asks_through_the_reader_that_last_took_it_up(self):
         # One provider a process and update outlives the reader that made it. What it

@@ -501,5 +501,9 @@ null,
 "Option 'authentication.provider' is ignored: it is for authentication.mode pam",
 "Informix CDC for '{}' consumed transaction {} (LSN {} to {}), whose {} change record(s) of the table each land a row, and shaped none of them; the read fails rather than move its checkpoint past them",
 "Informix incremental snapshot chunk_exprs holds {!r} for key column {!r}, not a cast the connector writes",
-"Informix incremental snapshot field {!r} is not as the connector writes it; run a full refresh"
+"Informix incremental snapshot field {!r} is not as the connector writes it; run a full refresh",
+"Informix schema change for '{}' shortened column {}, which row_filter reads: Informix truncates its existing values without logging a change, so a row the filter took in may no longer pass it by the values its later changes carry, and those changes would be dropped; run a full refresh",
+"Informix schema change for '{}' widened {} column {}, whose padding row_filter reads through {}: Informix pads its existing values again without logging a change, so a row the filter took in may no longer pass it by the values its later changes carry, and those changes would be dropped; run a full refresh",
+"Process {} could not lead host-shared CDC shard {}-{} ({}); its consumers read directly, and the next poll tries again",
+"snapshot.source '{}' has a {} boundary_time {} past year 9999; it is UTC epoch seconds"
 ]
