@@ -220,6 +220,29 @@ class TransactionsContractTests(LakeflowContractCase):
         with mock.patch.object(informix_module.os, "lstat", side_effect=dropped):
             self.assertTrue(informix_module._path_present("/Volumes/a/b/c/gone"))
 
+    def test_a_tree_removal_closes_each_directory_once(self):
+        # A directory's descriptor was closed before it left the stack: when the close
+        # raised (the number is released anyway), the cleanup closed it again, and by then
+        # the number could be another thread's file.
+        root = tempfile.mkdtemp(dir=self._shared_state.name)
+        os.makedirs(os.path.join(root, "doomed", "inner"))
+        real_close, closed = os.close, []
+
+        def failing_close(descriptor):
+            closed.append(descriptor)
+            real_close(descriptor)
+            if len(closed) == 1:
+                raise OSError(errno.EIO, "Input/output error")
+
+        parent = os.open(root, os.O_RDONLY)
+        try:
+            with mock.patch.object(informix_module.os, "close", side_effect=failing_close):
+                with self.assertRaises(OSError):
+                    informix_module._remove_candidate_tree_at(parent, "doomed")
+        finally:
+            real_close(parent)
+        self.assertEqual(len(closed), len(set(closed)), f"closed twice: {closed}")
+
     def test_an_index_scan_takes_a_poll_that_ended_short_again(self):
         # A poll can end with no timeout record and nothing new without being full: a read
         # that came back empty. That is not a transaction in the way; the follower polls

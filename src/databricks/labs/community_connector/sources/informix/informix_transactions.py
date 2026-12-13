@@ -386,6 +386,7 @@ def _apply_row_filter(table: Table, text: str | None) -> Table:
         # and then failed the refresh.
         # 115: Option '{}' cannot exceed 8192 characters, as given or written out in full
         raise ValueError(_m(115, _ROW_FILTER_OPTION))
+    _parse_row_filter(canonical)  # Written out, a filter within the depth cap can pass it.
     return table if table.row_filter == canonical else replace(table, row_filter=canonical)
 
 
@@ -742,9 +743,11 @@ def _remove_candidate_tree_at(parent_descriptor: int, name: str) -> None:
             try:
                 entry = next(entries)
             except StopIteration:
-                entries.close()
-                os.close(descriptor)
-                stack.pop()
+                stack.pop()  # First: a failed close frees the number, for another file.
+                try:
+                    entries.close()
+                finally:
+                    os.close(descriptor)
                 if stack and child_name is not None:
                     os.rmdir(child_name, dir_fd=stack[-1][0])
                 continue
@@ -755,10 +758,12 @@ def _remove_candidate_tree_at(parent_descriptor: int, name: str) -> None:
             else:
                 os.unlink(entry.name, dir_fd=descriptor)
     finally:
-        while stack:
+        while stack:  # Each closed, whatever another's close raised; the walk's error counts.
             descriptor, entries, _ = stack.pop()
-            entries.close()
-            os.close(descriptor)
+            with contextlib.suppress(OSError):
+                entries.close()
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
 
 
 def _path_present(path: str) -> bool:

@@ -1218,6 +1218,23 @@ class IncrementalSnapshotTests(unittest.TestCase):
             if row["_informix_op"] == "r"
         )
 
+    def test_a_copys_first_batch_replays_as_a_copy_after_the_scan_option_changed(self):
+        # snapshot.scan=cursor may be set while a copy runs: the copy goes on as it began.
+        # Its first batch replayed from no position took the option as for a new snapshot,
+        # read the blocking one instead, and the replay failed (428) on its pages; on one
+        # page it ended in the stream, and the copy Spark went on with read the rest again.
+        bridge = FakeBridge()
+        bridge.rows = [{"id": i, "value": f"v{i}"} for i in range(1, 4)]
+        options = {"snapshot.mode": "incremental", "snapshot.page.size": "1"}
+        connector = self.connector(bridge)
+        _rows, end = connector.read_table("app.orders", {}, dict(options))
+        self.assertFalse(end["incremental"]["done"])
+
+        later = self.connector(bridge)
+        replayed = self._replay_through(later, {**options, "snapshot.scan": "cursor"}, {}, end)
+
+        self.assertEqual(replayed, [1])
+
     def test_a_replayed_chunk_reaches_its_cursor_when_rows_at_its_end_are_gone(self):
         # An incremental chunk holds no lock across batches, so rows can be deleted between
         # a batch and its replay. A replay of (4, 8] whose row 8 is gone scans past 8 (or to
@@ -2219,6 +2236,29 @@ class IncrementalSnapshotTests(unittest.TestCase):
                 connector._drop_copied_changes(table, copy, {}, [tx])
             kept, _marks = connector._drop_copied_changes(table, {**copy, "done": True}, {}, [tx])
         self.assertEqual(kept, [tx])
+
+    def test_a_copy_judges_only_the_transactions_its_batch_can_take(self):
+        # The stream judged every transaction its poll returned, those past the batch's bound
+        # too, by the copy as the batch began: a spilled one committed after the end of the
+        # batch that finished the copy failed it (494), and its every replay.
+        connector = self.connector(FakeBridge())
+        table = Table.parse(_table(), "demo")
+        copy = {
+            "max_pk": [9],
+            "last_pk": [3],
+            "done": False,
+            "boundary_lsn": "100",
+            "exact": ["s" * 32, "t" * 32],
+            "windows": [],
+        }
+        part = {"op": "SPILLED", "identity": table.native_identity, "table": table.identity}
+        later = informix_module.CommittedTransaction(7, 260, 300, 260, (), spilled=(part,))
+        within = informix_module.CommittedTransaction(6, 140, 150, 140, ())
+        with mock.patch.object(informix_module, "_record_matches", return_value=True):
+            kept, marks = connector._judge_copied_changes(table, copy, {}, [within, later], 200)
+            self.assertEqual((kept, len(marks)), ([within, later], 2))
+            with self.assertRaisesRegex(informix_module.InformixError, "cdc.spill.records"):
+                connector._judge_copied_changes(table, copy, {}, [within, later], None)
 
     def test_a_copy_judges_a_staged_row_holding_a_nan_as_the_row_it_is(self):
         # NaN is not equal to itself in Python, so a staged row with a NaN fitted neither

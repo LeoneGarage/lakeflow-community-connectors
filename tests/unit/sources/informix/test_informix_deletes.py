@@ -420,6 +420,42 @@ class DeletesContractTests(LakeflowContractCase):
         self.assertEqual(list(delete_rows), [])
         self.assertEqual(delete_checkpoint["commit_lsn"], "125")
 
+    def test_a_delete_reader_started_again_below_its_checkpoint_reads_its_spilled_runs_again(self):
+        # auto_snapshot started an expired delete checkpoint again at the floor or the upsert
+        # reader's start, below its own commit; only a full refresh's own start (477) reset
+        # its spilled runs. Both channels had finished one committed between, so its pages
+        # were gone, the poll wrote none, and each read of it failed (221) for days.
+        connector = self.connector(FakeBridge())
+        checkpoint = {**_stream_offset(200), "begin_lsn": "80"}
+        options = {"snapshot.mode": "auto_snapshot"}
+        for end, replay, reset in (
+            ({**_stream_offset(150)}, None, [150]),
+            ({**_stream_offset(200)}, None, []),
+            ({**_stream_offset(150)}, "150", []),
+        ):
+            with self.subTest(end=end["commit_lsn"], replay=replay):
+                calls = []
+                replaying = (
+                    {} if replay is None else {informix_module._REPLAY_STOP_LSN_OPTION: replay}
+                )
+                with (
+                    mock.patch.object(
+                        connector, "_read_table_deletes_from", return_value=(iter(()), end)
+                    ),
+                    mock.patch.object(
+                        connector,
+                        "_reset_spilled_runs",
+                        side_effect=lambda _table, channels, lsn: calls.append((channels, lsn)),
+                    ),
+                ):
+                    connector._read_table_deletes(
+                        "app.orders",
+                        checkpoint,
+                        {**options, **replaying},
+                        snapshot_mode="auto_snapshot",
+                    )
+                self.assertEqual(calls, [(["delete"], lsn) for lsn in reset])
+
     def test_snapshot_mode_auto_snapshot_resnapshots_expired_checkpoint(self):
         bridge = FakeBridge()
         bridge.minimum = 91
@@ -444,6 +480,23 @@ class DeletesContractTests(LakeflowContractCase):
         self.assertEqual(list(delete_rows), [])
         self.assertEqual(delete_recovered["commit_lsn"], "150")
         self.assertEqual(delete_recovered["pipeline_scope"], recovered["pipeline_scope"])
+
+    def test_an_auto_snapshot_replay_whose_end_is_past_the_log_reads_nothing(self):
+        # A stream batch replayed from a start the log no longer holds resnapshots, its copy
+        # drained into the one batch for its logged end. With that end past the log too, the
+        # next batch resnapshots again from it: the drain was a full copy for nothing, and
+        # past 64 chunks it failed the replay for good (239).
+        bridge = FakeBridge()
+        bridge.minimum, bridge.now = 100, 150
+        start, end = _stream_offset(80), _stream_offset(90)
+        start["pipeline_scope"] = end["pipeline_scope"] = "f" * 32
+        options = {"snapshot.mode": "auto_snapshot", "snapshot.page.size": "1"}
+
+        self.assertEqual(self._replay_in_a_later_update(bridge, options, start, end), [])
+
+        # Its end still in the log, it drains the copy as before.
+        bridge.minimum = 85
+        self.assertEqual(self._replay_in_a_later_update(bridge, options, start, end), [1, 2])
 
     def test_an_auto_snapshot_delete_reader_ahead_of_the_resnapshot_waits_without_ending(self):
         # The delete reader of an expired checkpoint reads before the upsert reader has

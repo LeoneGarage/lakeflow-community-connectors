@@ -939,6 +939,14 @@ class _IndexScanMixin:
                 (recorded.get("moved") or {}).get("rows") or {},
             )
         live = self.__dict__.setdefault("_index_scan_live", {})
+        if not cache[cached] and checkpoint.get("scan_scope"):
+            # The offset names the scan (_naming_scan stamps it only from a manifest that
+            # records one). Taken for no scan, the changes its pages hold were replayed.
+            cache.pop(cached, None)
+            # 509: The index-ordered snapshot of '{}' that the stream is still within has no
+            # manifest left (update scope {}), so the changes its pages hold can't be told
+            # from later ones; run a full refresh
+            raise InformixError(_m(509, table.exposed_name, scope))
         if not cache[cached]:
             live[table.identity] = None
             return transactions
@@ -1090,6 +1098,20 @@ class _IndexScanMixin:
             whole = len(records) == len(tx.records) and not halved
             kept.append(tx if whole else replace(tx, records=records))
         return kept
+
+    def _judge_copied_changes(self, table, copy, options, transactions, bound):
+        # Docstring: _drop_copied_changes over the transactions a batch can take, those that
+        # committed at or below its ``bound``; the rest follow unjudged, for the batch to stop
+        # at. Judged by the copy as the batch began, a spilled one committed past the end of
+        # the batch that finished the copy failed it (494), and its every replay.
+
+        within = len(transactions)
+        if bound is not None:
+            within = next(
+                (index for index, tx in enumerate(transactions) if tx.commit_lsn > bound), within
+            )
+        kept, marks = self._drop_copied_changes(table, copy, options, transactions[:within])
+        return [*kept, *transactions[within:]], marks
 
     # pylint: disable-next=too-many-locals,too-many-statements
     def _drop_copied_changes(self, table, copy, options, transactions):

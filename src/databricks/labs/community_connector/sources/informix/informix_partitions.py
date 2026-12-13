@@ -132,6 +132,19 @@ class _PartitionMixin:
             # A batch re-planned after a restart has had no latest_offset to check drift
             # (_served_offset): checked here, a first window by the fingerprint its end pinned.
             table = self._served_snapshot_table(table, effective_start, end_offset)
+            # A batch re-planned after a restart reaches here without its latest_offset, so
+            # the extract is checked against its pinned manifest here as well.
+            end_checkpoint = _validated_offset(end_offset or {})
+            # Where the serve pinned the extract: the start's scopes, or for the first window
+            # the end's, written by the latest_offset that pinned it.
+            pin_scope = self._offset_scopes(effective_start or end_checkpoint)[1]
+            # The options the position is a place in, before the plan they give: planned
+            # first, a changed split size put the last window of a gzip file at a plain
+            # file's split, and the re-plan failed for an extract changed (270) instead of
+            # naming the option (490).
+            self._check_pinned_unl_layout(
+                table, table_options, pin_scope, str(end_checkpoint["schema_id"])
+            )
             start_split, start_record = _unl_position(effective_start)
             splits = self._unl_all_splits(table, table_options)
             end_split, end_record = _unl_position(end_offset or {}, terminal=len(splits))
@@ -142,9 +155,6 @@ class _PartitionMixin:
                 self._unl_gzip_driver_window(table_options, splits, start_split, start_record)
                 and end_split <= start_split + 1
             )
-            # A batch re-planned after a restart reaches here without its latest_offset, so
-            # the extract is checked against its pinned manifest here as well.
-            end_checkpoint = _validated_offset(end_offset or {})
             window_paths = (
                 # Within the splits: files removed since make the check below fail (269).
                 {splits[start_split][0]}
@@ -154,9 +164,7 @@ class _PartitionMixin:
             self._verify_unl_extract(
                 table,
                 table_options,
-                # Where the serve pinned the extract: the start's scopes, or for the first
-                # window the end's, written by the latest_offset that pinned it.
-                self._offset_scopes(effective_start or end_checkpoint)[1],
+                pin_scope,
                 str(end_checkpoint["schema_id"]),
                 snapshot_lsn,
                 window_paths,
@@ -1174,6 +1182,10 @@ class _PartitionMixin:
         self, result: tuple[Iterator[dict], dict], start_offset: dict
     ) -> tuple[Iterator[dict], dict]:
         rows, end_offset = result
+        # A snapshot-only read ends with no offset: there is nothing to clear, and dict(None)
+        # raised, so the same retry offset was replayed on every trigger.
+        if not isinstance(end_offset, dict):
+            return rows, end_offset
         if {
             "shared_state_retry_count",
             "dropped_mount_retry_count",

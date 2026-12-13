@@ -710,7 +710,14 @@ class _BridgeSessionMixin:
                     )
                     self._connection_slot_heartbeat_stop = stop
                     self._connection_slot_heartbeat = heartbeat
-                    heartbeat.start()
+                    try:
+                        heartbeat.start()
+                    except BaseException:
+                        # Not started (out of threads or memory): the slot goes back now,
+                        # not with a lease no one renews while the bridge takes itself for
+                        # its holder and connects outside the limit.
+                        self._release_connection_slot()
+                        raise
                     return
                 if liveness:
                     # Poll the turnover token: if any slot was claimed, or a drain holding one
@@ -866,10 +873,15 @@ class _BridgeSessionMixin:
             # Under the lock a heartbeat reports a lost lease with: once set, it reports none.
             with getattr(self, "_lease_signal_lock", None) or contextlib.nullcontext():
                 stop.set()
-        if heartbeat is not None and heartbeat is not threading.current_thread():
+        if (
+            heartbeat is not None
+            and heartbeat is not threading.current_thread()
+            and heartbeat.ident is not None
+        ):
             # Returns as soon as the thread exits, so an ordinary release pays
             # nothing. The bound matters only if a renewal is mid-flight, and the
-            # epoch guard makes a late renewal harmless anyway.
+            # epoch guard makes a late renewal harmless anyway. One never started is
+            # not joined: that raised, before the slot was let go.
             heartbeat.join(timeout=_CONNECTION_SLOT_JOIN_SECONDS)
         if slot is None:
             return
@@ -1042,9 +1054,11 @@ class _BridgeSessionMixin:
                 # is exactly the position a waiter cannot reach. Advisory, so it
                 # must never turn a completed read into a failed one. Not with the lease
                 # lost: the slot is another reader's, and the hint's read of the current
-                # LSN was a query outside max.concurrent.connections.
+                # LSN was a query outside max.concurrent.connections. Nor on a client that
+                # closed itself: the read reconnected it, a login to close at once, holding
+                # the slot and both locks, on every failed read of an outage.
                 slot = getattr(self, "_connection_slot", None)
-                if slot is not None and not lost:
+                if slot is not None and not lost and not _transport_closed(self.transport):
                     self._publish_connection_backlog_hint()
                 try:
                     close = getattr(self.transport, "close", None)
@@ -1478,7 +1492,7 @@ class _BridgeSessionMixin:
         if tabid <= 0:
             # 34: Informix catalog metadata for {}.{} has invalid tabid {}
             raise InformixError(_m(34, owner, name, tabid))
-        return {
+        table = {
             "database": self.config["database"],
             "owner": owner,
             "name": name,
@@ -1492,6 +1506,8 @@ class _BridgeSessionMixin:
             "nullable_index_key": [[name, is_desc] for name, is_desc in nullable_index_key],
             "incarnation": str(tabid),
         }
+        self._refresh_paging_facts(owner, name, table)
+        return table
 
     @_serialized_sqli_operation
     def column_defaults(self, identity, columns):

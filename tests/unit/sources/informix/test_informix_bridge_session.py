@@ -220,6 +220,25 @@ class BridgeSessionContractTests(LakeflowContractCase):
         self.assertFalse(bridge._connection_lease_lost.is_set())
         self.assertFalse(bridge._connected)
 
+    def test_a_release_on_a_client_the_server_closed_asks_the_server_nothing(self):
+        # A client that closed itself (poisoned, or the server's SQ_EXIT) left the bridge
+        # connected: the release's backlog hint reconnected it to read the current LSN, then
+        # closed it, holding the slot and the locks through a login on every failed read.
+        bridge = object.__new__(PurePythonInformixBridge)
+        bridge._operation_lock = threading.RLock()
+        bridge._connect_lock = threading.RLock()
+        bridge._connection_lease_lost = threading.Event()
+        bridge._lease_loss_unseen = False
+        bridge._connected = True
+        bridge._connection_slot = "slot-0001"
+        bridge.transport = mock.Mock(spec=["close", "state"])
+        bridge.transport.state.name = "POISONED"
+        bridge._release_connection_slot = lambda **_: None
+        with mock.patch.object(bridge, "_publish_connection_backlog_hint") as hint:
+            bridge.release_connection()
+        hint.assert_not_called()
+        self.assertFalse(bridge._connected)
+
     def test_the_bridge_reads_the_rows_with_a_null_in_an_index_column(self):
         bridge = object.__new__(PurePythonInformixBridge)
         bridge.options = {}
@@ -894,6 +913,26 @@ class BridgeSessionContractTests(LakeflowContractCase):
         self.assertIn("x.tabid=i.tabid", bridge.transport.sql[1])
         self.assertIn("t.tabtype = 'T'", bridge.transport.sql[0])
         self.assertIn("t.tabtype='T'", bridge.transport.sql[1])
+
+    def test_a_fresh_catalog_read_brings_the_paging_facts_up_to_date(self):
+        # A bridge described a table's DATETIME and nullable columns once, for keyset pages,
+        # and kept that for good: a key column altered to allow NULL, then snapshotted again on
+        # the same bridge, paged descending without "OR IS NULL" and dropped every NULL row.
+        class CatalogTransport:
+            def execute(self, sql, parameters=(), max_result_bytes=None):
+                if "syscolumns" in sql:
+                    return [{"colname": "k", "coltype": 2, "collength": 4, "colno": 1, "tabid": 42}]
+                return []
+
+        bridge = object.__new__(PurePythonInformixBridge)
+        bridge.options = {}
+        bridge.config = {"database": "demo"}
+        bridge.transport = CatalogTransport()
+        bridge._paging_column_cache = {("app", "orders"): ({}, frozenset())}
+
+        bridge._describe_table("app", "orders")
+
+        self.assertEqual(bridge._paging_column_facts("app", "orders"), ({}, frozenset({"k"})))
 
     def test_live_catalog_requires_positive_table_incarnation(self):
         class CatalogTransport:
@@ -2433,6 +2472,29 @@ class FairSlotQueueWiringTests(unittest.TestCase):
             bridge._acquire_connection_slot()
         self.addCleanup(self._stop_heartbeat, bridge)
         self.assertIsNotNone(captured["ticket_id"])
+
+    def test_a_slot_whose_heartbeat_cannot_start_is_given_back(self):
+        # The heartbeat was recorded before it started. Its start failing (out of threads),
+        # the release joined a thread never started, raised before it let the slot go, and
+        # the bridge took itself for a holder: every later read connected outside the limit.
+        bridge = self._bridge()
+        start = threading.Thread.start
+
+        def refuse_heartbeat(thread):
+            if thread.name == "informix-lakebase-slot-heartbeat":
+                raise RuntimeError("can't start new thread")
+            return start(thread)
+
+        with (
+            mock.patch.object(threading.Thread, "start", refuse_heartbeat),
+            self.assertRaisesRegex(RuntimeError, "can't start new thread"),
+        ):
+            bridge._acquire_connection_slot()
+
+        self.assertIsNone(bridge._lakebase_slot)
+        self.assertIsNone(bridge._connection_slot_heartbeat)
+        self.assertTrue(all(row["owner"] is None for row in self._lakebase.database.slots.values()))
+        bridge._release_connection_slot()
 
     def test_reaped_ticket_is_re_enqueued(self):
         # A ticket reaped during a stall can never win, so the sweep takes a fresh one and

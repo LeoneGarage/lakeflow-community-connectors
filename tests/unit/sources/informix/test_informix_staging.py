@@ -18,7 +18,7 @@ import random as random_module
 import tempfile
 import threading
 import time
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from unittest import mock
 
@@ -568,6 +568,47 @@ class StagingContractTests(LakeflowContractCase):
         with self.assertRaises(OSError) as closed:
             os.fstat(opened[0])
         self.assertEqual(closed.exception.errno, errno.EBADF)
+
+    def test_a_staged_page_with_corrupt_compressed_data_names_the_page(self):
+        # Deflate data that cannot be decoded raised zlib.error, which is not an OSError:
+        # it left the read with no page or table named, as a bare decompression error.
+        connector = self.connector()
+        table = connector._table("app.orders", {})
+        scope = connector._pipeline_scope()
+        rows = [{"id": 1, "value": "a"}]
+        connector._publish_snapshot_stage_page(table, scope, "schema-zlib", 100, 0, rows, None)
+        page = os.path.join(
+            connector._snapshot_stage_namespace_for(table.native_identity, scope, "schema-zlib"),
+            "runs",
+            "100",
+            "page-00000000",
+            "data.json.gz",
+        )
+        os.chmod(page, 0o644)
+        with open(page, "wb") as handle:
+            handle.write(gzip.compress(b"{}", mtime=0)[:10] + b"\xff" * 4 + b"\x00" * 8)
+        with self.assertRaisesRegex(InformixError, "Cannot read staged snapshot page 0"):
+            connector._read_staged_page_payload_for(
+                table.native_identity, table.exposed_name, scope, "schema-zlib", 100, 0
+            )
+
+    def test_a_staged_pages_commit_time_is_read_from_its_first_row_alone(self):
+        # The commit time of page 0 an earlier attempt staged is its first row's: the whole
+        # page was parsed, written out again to check its digest, and every row decoded,
+        # for that one value, up to 256 MiB of page on a worker with 1 GB.
+        connector = self.connector()
+        table = connector._table("app.orders", {})
+        scope = connector._pipeline_scope()
+        when = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+        rows = [{"id": i, "value": "v", informix_module.COMMIT_TIME: when} for i in range(3)]
+        connector._publish_snapshot_stage_page(table, scope, "schema-time", 100, 0, rows, None)
+
+        with mock.patch.object(
+            connector, "_read_snapshot_stage_page_record", side_effect=AssertionError("whole")
+        ):
+            found = connector._staged_page_commit_time(table, scope, "schema-time", 100)
+
+        self.assertEqual(found, int(when.timestamp()))
 
     def test_staged_page_rejects_a_row_count_mismatch(self):
         # The pre-decode row_count guard still fires after the in-place refactor.

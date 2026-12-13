@@ -524,7 +524,18 @@ class _ScanMixin:
         if effective_start and effective_start.get("phase") not in (None, "snapshot"):
             return table
         expected = (effective_start or end_offset or {}).get("schema_fingerprint")
-        return self._snapshot_schema_held(table, expected) if expected else table
+        if not expected or not self._snapshot_schema_due(table):
+            return self._snapshot_schema_held(table, expected) if expected else table
+        # A catalog lookup, as get_partitions' own: outside one it waited for a slot, then kept
+        # the slot and its session for the stage, and after a last batch for good.
+        with self._metadata_access():
+            return self._snapshot_schema_held(table, expected)
+
+    def _snapshot_schema_due(self, table: Table) -> bool:
+        # Docstring: Whether _snapshot_schema_held reads the live schema now, not its cache.
+
+        last = self._snapshot_schema_refreshed_at.get(table.identity)
+        return last is None or time.monotonic() - last >= self._snapshot_schema_refresh_interval
 
     def _snapshot_schema_held(self, table: Table, expected: str | None) -> Table:
         # Docstring: ``table`` for a snapshot read on from its checkpoint, failing 243 where the
@@ -539,11 +550,9 @@ class _ScanMixin:
         # served the rest of a snapshot under changed options (initial_only, whose stream
         # never reads, to its end).
 
-        now = time.monotonic()
-        last = self._snapshot_schema_refreshed_at.get(table.identity)
-        if last is None or now - last >= self._snapshot_schema_refresh_interval:
+        if self._snapshot_schema_due(table):
             table = self._refresh_table_schema(table, expected)
-            self._snapshot_schema_refreshed_at[table.identity] = now
+            self._snapshot_schema_refreshed_at[table.identity] = time.monotonic()
         elif expected != _schema_fingerprint(table):
             # 243: Informix schema changed for '{}' during ingestion; run a full refresh before
             # reading additional snapshot or CDC records
@@ -1446,11 +1455,11 @@ class _ScanMixin:
         )
         if not _is_path(page):
             return _NOT_STAGED
-        record = self._read_snapshot_stage_page_record(
-            table, pipeline_scope, schema_id, snapshot_lsn, 0
-        )
-        rows = _decode_snapshot_stage_value(record["rows"])
-        value = rows[0].get(COMMIT_TIME) if rows else None
+        # The first row alone: read whole, the page was parsed, written out again for its
+        # digest and every row decoded, for one value, up to 256 MiB on a 1 GB worker.
+        _header, rows = self._stream_staged_page(table, pipeline_scope, schema_id, snapshot_lsn, 0)
+        first = next(iter(rows), None)
+        value = first.get(COMMIT_TIME) if first else None
         return None if value is None else int(value.timestamp())
 
     def _scan_progress_writer(self, table, scope, schema_id, index, commit_time, initial):

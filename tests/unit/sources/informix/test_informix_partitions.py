@@ -402,6 +402,15 @@ class PartitionsContractTests(LakeflowContractCase):
         # pages 1..3, which hold ids 2, 3, 4.
         self.assertEqual([row["id"] for row in served], [2, 3, 4])
 
+    def test_a_snapshot_only_read_after_a_retry_keeps_its_end(self):
+        # A snapshot-only table's read ends with no offset. After a capacity or mount retry
+        # its start carries the retry's count, and the reset of those counts took dict(None):
+        # TypeError, the same offset replayed, and the flow stuck.
+        connector = self._partitioned_connector()
+        rows = iter([{"id": 1}])
+        result = connector._reset_retry_counts((rows, None), {"capacity_retry_count": 1})
+        self.assertEqual(result, (rows, None))
+
     def test_partition_planning_looks_the_table_up_without_waiting_for_capacity(self):
         # A re-plan after a restart reaches get_partitions with no table cached. Its catalog
         # lookup must not queue behind running reads for a slot, and the session it opened
@@ -419,6 +428,32 @@ class PartitionsContractTests(LakeflowContractCase):
             self.assertRaises(ValueError),
         ):
             connector.get_partitions("app.orders", {}, _stream_offset(90), _stream_offset(95))
+
+        self.assertEqual(bypass, [True])
+        release.assert_called_once()
+
+    def test_a_served_snapshots_schema_check_gives_its_session_back(self):
+        # A staged snapshot's batch planned again (no refresh since the driver restarted, or a
+        # minute on) checks the live schema. Outside a metadata lookup it waited for a slot,
+        # then kept the slot and its session for the stage, and after a last batch for good.
+        connector = self._partitioned_connector()
+        table = connector._table("app.orders", {})
+        start = {
+            "phase": "snapshot",
+            "schema_fingerprint": informix_module._schema_fingerprint(table),
+        }
+        bypass = []
+
+        def refresh(checked, _expected):
+            bypass.append(getattr(connector._call_state(), "bypass_capacity", False))
+            return checked
+
+        connector._snapshot_schema_refreshed_at.clear()
+        with (
+            mock.patch.object(connector, "_refresh_table_schema", side_effect=refresh),
+            mock.patch.object(connector, "_release_worker_connection") as release,
+        ):
+            connector._served_snapshot_table(table, start, None)
 
         self.assertEqual(bypass, [True])
         release.assert_called_once()

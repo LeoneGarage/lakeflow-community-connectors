@@ -608,10 +608,17 @@ class HostShardRetireRaceTests(unittest.TestCase):
             mock.patch.object(informix_module, "_HOST_SHARD_ENDPOINTS", endpoints),
             mock.patch.object(informix_module, "_run_shared_cdc_shard", lambda *_: None),
             mock.patch.object(threading.Thread, "start", refuse_accept),
-            self.assertRaisesRegex(RuntimeError, "can't start new thread"),
+            self.assertLogs(informix_modules.LOGGER, "WARNING") as logs,
         ):
-            informix_module._host_shard_try_lead(endpoints, self.KEY, lambda: None, self.CONFIG)
+            led = informix_module._host_shard_try_lead(
+                endpoints, self.KEY, lambda: None, self.CONFIG
+            )
 
+        # Raised, it failed the read instead of sending it direct, and the shard it had made
+        # stayed in the registry with no lead.
+        self.assertFalse(led)
+        self.assertIn("could not lead host-shared CDC shard", logs.output[-1])
+        self.assertNotIn(self.KEY, informix_module._SHARED_CDC_SHARDS)
         self.assertNotIn(self.KEY, endpoints.leading)
         lock_path, socket_path, _ = endpoints.paths(self.KEY)
         self.assertFalse(os.path.lexists(socket_path))
@@ -1388,6 +1395,44 @@ class HostSharedCdcTests(unittest.TestCase):
                 # Merely idle between polls: the connection is kept.
                 self.assertTrue(serve(b"").is_alive())
 
+    def test_a_leader_that_cannot_start_serve_threads_gives_the_shard_up(self):
+        # A serve thread's start was outside the accept's handling: out of threads, it ended
+        # the accept thread while the lead and its listener stayed, and each follower's poll
+        # waited out its reply timeout for the life of the leader.
+        leader = self.process()
+        self.poll(leader)
+        accepted = [mock.Mock() for _ in range(informix_module._HOST_SHARD_ACCEPT_FAILURES)]
+        listener = mock.Mock()
+        listener.accept.side_effect = accepted
+        real = leader.leading[self.KEY]["listener"]
+
+        def close_real():
+            # Its socket file went with the lead.
+            with contextlib.suppress(OSError):
+                real.close()
+
+        self.addCleanup(close_real)
+        leader.leading[self.KEY]["listener"] = listener
+        start = threading.Thread.start
+
+        def refuse_serve(thread):
+            if thread.name.startswith("informix-host-shard-serve-"):
+                raise RuntimeError("can't start new thread")
+            return start(thread)
+
+        with (
+            mock.patch.dict(informix_module._SHARED_CDC_SHARDS, {self.KEY: self.shard}),
+            mock.patch.object(informix_module.time, "sleep"),
+            mock.patch.object(threading.Thread, "start", refuse_serve),
+            self.assertLogs(informix_modules.LOGGER, level="WARNING") as logs,
+        ):
+            informix_module._host_shard_accept(leader, self.KEY, listener, b"k")
+
+        self.assertIn("gave up", logs.output[-1])
+        for connection in accepted:
+            connection.close.assert_called()
+        self.assertNotIn(self.KEY, leader.leading)
+
     def test_a_leader_that_keeps_failing_to_accept_gives_the_shard_up(self):
         leader, follower = self.process(), self.process()
         self.poll(leader)
@@ -1853,6 +1898,18 @@ class AsyncStagePipelineTests(unittest.TestCase):
     def test_close_without_any_submit_is_a_noop(self):
         pipeline = informix_module._AsyncStagePipeline(lambda *_a: None)
         pipeline.close()  # worker never started; nothing to join or raise
+
+    def test_a_worker_that_cannot_start_leaves_the_error_that_stopped_it(self):
+        # Marked started before its thread was: when the start raised, the caller's
+        # shutdown joined a thread never started and its RuntimeError replaced the real one.
+        pipeline = informix_module._AsyncStagePipeline(lambda *_a: None)
+        refused = RuntimeError("can't start new thread")
+        with mock.patch.object(pipeline._thread, "start", side_effect=refused):
+            with self.assertRaises(RuntimeError) as raised:
+                pipeline.submit(90, 0, [])
+        self.assertIs(raised.exception, refused)
+        pipeline.shutdown()
+        pipeline.close()
 
     def test_backpressure_bounds_resident_pages(self):
         # With a depth-1 queue and a slow worker, submit must block rather than let

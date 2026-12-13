@@ -745,6 +745,31 @@ class IndexScanContractTests(LakeflowContractCase):
         self.assertEqual(list(rows), [])
         self.assertEqual(offset["scan_scope"], scope)
 
+    def test_a_stream_naming_a_scan_whose_manifest_is_gone_fails(self):
+        # An offset names the scan until the stream is past its end. With the manifest gone
+        # (staging swept while the flow was stopped, the state project made again), it was
+        # taken for no scan, and the changes the pages hold were replayed into the target.
+        bridge = _KeylessIndexBridge()
+        bridge.changes = [
+            {"op": "BEGIN", "tx_id": 1, "lsn": 91},
+            {"op": "INSERT", "tx_id": 1, "lsn": 92, "row": {"id": 2, "value": "x"}},
+            {"op": "COMMIT", "tx_id": 1, "lsn": 93, "timestamp": 1_700_000_000},
+        ]
+        options = {"snapshot.mode": "initial"}
+        first = self.connector(bridge, registration_scope="update-a")
+        with mock.patch.object(informix_module, "_INDEX_SCAN_PROOF_SECONDS", 0):
+            _rows, offset = first.read_table("app.orders", {}, options)
+        while offset.get("phase") != "stream":
+            _, offset = first.read_table("app.orders", offset, options)
+        self.assertIn("scan_scope", offset)
+
+        later = self.connector(bridge, registration_scope="update-b")
+        with (
+            mock.patch.object(later, "_read_snapshot_stage_manifest", return_value=None),
+            self.assertRaisesRegex(InformixError, "index-ordered snapshot .* has no manifest"),
+        ):
+            later.read_table("app.orders", offset, options)
+
     def test_an_index_scan_fails_on_keys_that_do_not_come_in_the_order_it_assumes(self):
         # A change's key is looked up among the pages by order, so the keys must sort for
         # the connector as they do for Informix. A collation that disagrees shows as a page

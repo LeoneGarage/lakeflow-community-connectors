@@ -326,6 +326,7 @@ class _DeleteChannelMixin:
         # update until the upsert reader's start shows which snapshot the target holds.
         seeded = (start_offset or {}).get("floor_seed")
         seed_floor = (start_offset or {}).get(_SEED_FLOOR_FIELD)
+        incoming = (start_offset or {}).get("commit_lsn")
         restart_from = table = stamp = None
         if seeded is not None:
             # Validated first: the check takes the seed apart (469 on an invalid one).
@@ -367,6 +368,19 @@ class _DeleteChannelMixin:
             # It reads again what committed above that start, spilled transactions it had
             # finished included.
             self._reset_spilled_runs(table, ["delete"], int(end["commit_lsn"]))
+        elif (
+            incoming is not None
+            and end.get("commit_lsn") is not None
+            and int(end["commit_lsn"]) < int(incoming)
+            and self._replay_stop_lsn(table_options) is None
+        ):
+            # Started again below its checkpoint by any other way (auto_snapshot's expired
+            # checkpoint at the floor or the upsert reader's start, another floor's seed): a
+            # spilled run both channels had finished in between had no pages, and each read
+            # of it failed (221) until its record expired.
+            self._reset_spilled_runs(
+                table or self._table(table_name, table_options), ["delete"], int(end["commit_lsn"])
+            )
         if seeded is not None and end.get("commit_lsn") is not None:
             end = {**end, "floor_seed": seeded}
             if seed_floor is not None:

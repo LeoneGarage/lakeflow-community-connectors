@@ -985,6 +985,20 @@ class RowFilterTests(_TableOptionTestCase):
         table = self.filtered_table("(" * 60 + "value = 'a'" + ")" * 60)
         self.assertEqual(table.row_filter, "value = 'a'")
 
+    def test_a_filter_whose_written_out_form_nests_too_deep_fails_when_given(self):
+        # Within the cap as given, the canonical form parenthesizes each operand of NOT, AND and
+        # OR and nests deeper: accepted, it failed each later parse of it, the snapshot's and
+        # the stream's, and a snapshot.filter's failure named row_filter.
+        for text in (
+            "NOT " * 33 + "value = 'a'",
+            "id = 1 AND " + "UPPER(" * 64 + "value" + ")" * 64 + " = 'A'",
+        ):
+            with self.subTest(text=text[:20]):
+                with self.assertRaisesRegex(ValueError, "row_filter.*nests deeper than 64"):
+                    self.filtered_table(text)
+                with self.assertRaisesRegex(ValueError, "snapshot.filter.*nests deeper than 64"):
+                    informix_module._snapshot_filter({"snapshot.filter": text})
+
     def test_like_takes_time_linear_in_the_value_for_any_number_of_percent_signs(self):
         # A LIKE pattern became one regex, each % a ``.*``, and a value it does not match
         # backtracked in time growing as the value's length to the count of them:

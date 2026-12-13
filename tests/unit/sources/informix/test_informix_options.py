@@ -95,11 +95,15 @@ class OptionsContractTests(LakeflowContractCase):
         bridge = FakeBridge()
         bridge.tables = [{**_table(primary_keys=()), "nullable_index_key": [["id", False]]}]
         connector = self.connector(bridge)
-        options = {"allow.nullable.index": "true", "snapshot.scan": "keyset(id)"}
-        with self.assertRaisesRegex(InformixError, "the table has a key and pages by that"):
-            connector.read_table_metadata("app.orders", options)
-        with self.assertRaisesRegex(InformixError, "the table has a key and pages by that"):
-            connector._upsert_channel_start_exists("app.orders", options)
+        promoted = {"allow.nullable.index": "true", "snapshot.scan": "keyset(id)"}
+        # And under primary.keys too: the read promotes the index before the option keys it,
+        # and the check took the key for the option's alone.
+        for options in (promoted, {**promoted, "primary.keys": "id"}):
+            with self.subTest(options=options):
+                with self.assertRaisesRegex(InformixError, "the table has a key and pages by that"):
+                    connector.read_table_metadata("app.orders", options)
+                with self.assertRaisesRegex(InformixError, "the table has a key and pages by that"):
+                    connector._upsert_channel_start_exists("app.orders", options)
 
     def test_a_replay_of_staged_snapshot_pages_deletes_none_of_them(self):
         # A replay's start is not committed: one of a batch of several pages deleted each

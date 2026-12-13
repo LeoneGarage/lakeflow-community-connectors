@@ -1204,7 +1204,7 @@ class _StreamMixin:
         # had judged before each transaction, and after the last.
         copy, marks = checkpoint.get("incremental"), None
         if not deletes and isinstance(copy, dict) and copy.get("exact"):
-            recovered, marks = self._drop_copied_changes(table, copy, options, recovered)
+            recovered, marks = self._judge_copied_changes(table, copy, options, recovered, stop_lsn)
         output: list[dict[str, Any]] = []
         end = dict(start)
         end["pipeline_scope"] = pipeline_scope

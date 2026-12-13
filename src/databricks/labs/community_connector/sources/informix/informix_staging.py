@@ -14,6 +14,7 @@ import secrets
 import threading
 import time
 import weakref
+import zlib
 from typing import Any, Iterator
 
 from databricks.labs.community_connector.sources.informix.informix_bridge import (
@@ -398,6 +399,11 @@ class _StagingMixin:
         except (OSError, EOFError) as error:
             if _dropped_mount_error(error) is not None:
                 raise  # unwrapped, so a read's dropped-mount retry sees it
+            # 221: Cannot read staged snapshot page {} for '{}'
+            raise InformixError(_m(221, page_index, exposed_name)) from error
+        except zlib.error as error:
+            # Deflate data that cannot be decoded: not an OSError, so it left the read with
+            # no page or table named.
             # 221: Cannot read staged snapshot page {} for '{}'
             raise InformixError(_m(221, page_index, exposed_name)) from error
         if len(payload) > _MAX_SNAPSHOT_STAGE_PAGE_BYTES:
@@ -1148,10 +1154,16 @@ class _StagingMixin:
         # key of the table's own that the index-ordered snapshot pages by too, so that each
         # change has one row to compare with. Any other takes the snapshot initial takes.
         exact = self._append_only_table(table, options)
+        # A replay of the copy's first batch copies as that batch did, whatever the options say
+        # now: snapshot.scan=cursor, set while a copy runs, sent it to the blocking snapshot,
+        # which failed the replay (428), or on one page served the whole table while Spark went
+        # on copying from the cursor it logged.
+        logged = json.loads(options.get(_REPLAY_INITIAL_END_OPTION) or "{}")
+        copy = logged.get("incremental") if isinstance(logged, dict) else None
         if exact:
             index = self._scan_index(table, options)
             keys = list(table.primary_keys)
-            if (
+            if not (isinstance(copy, dict) and copy.get("exact")) and (
                 table.key_only_from_option
                 or index is None
                 or index[0] != keys
@@ -1162,8 +1174,6 @@ class _StagingMixin:
                 )
             # A replay of the copy's first batch serves the chunk that batch staged, after the
             # stream from its boundary: Spark goes on from the end it logged.
-            logged = json.loads(options.get(_REPLAY_INITIAL_END_OPTION) or "{}")
-            copy = logged.get("incremental")
             if isinstance(copy, dict) and copy.get("exact"):
                 lsn = copy["boundary_lsn"]
                 logged.update(
@@ -1185,7 +1195,10 @@ class _StagingMixin:
         # So does a table keyed by primary.keys alone whose snapshot pages by an index: the
         # chunks follow a unique key, and an index value has many rows.
         by_index = table.key_only_from_option and self._scan_index(table, options) is not None
-        if by_index or self._snapshot_cursor_scan(options):
+        if isinstance(copy, dict):
+            # The replayed batch's own chunking, as it logged it.
+            chunk_exprs, viable = dict(copy.get("chunk_exprs") or {}), True
+        elif by_index or self._snapshot_cursor_scan(options):
             # 235: Informix incremental snapshot for '{}' using the blocking consistent snapshot
             # because {}={} reads without key order
             logging.getLogger(__name__).info(
@@ -1199,11 +1212,12 @@ class _StagingMixin:
             return self._read_snapshot(
                 table, None, options, pipeline_scope_override=pipeline_scope_override
             )
-        # DATETIME primary keys cannot use native keyset (WHERE pk > ?)
-        # pagination reliably. When every DATETIME key column has an
-        # order-preserving string cast we chunk by that string instead;
-        # otherwise fall back to the blocking consistent snapshot.
-        chunk_exprs, viable = self._incremental_datetime_chunk_exprs(table, options)
+        else:
+            # DATETIME primary keys cannot use native keyset (WHERE pk > ?)
+            # pagination reliably. When every DATETIME key column has an
+            # order-preserving string cast we chunk by that string instead;
+            # otherwise fall back to the blocking consistent snapshot.
+            chunk_exprs, viable = self._incremental_datetime_chunk_exprs(table, options)
         if not viable:
             # 236: Informix incremental snapshot for '{}' falling back to the blocking consistent
             # snapshot because a DATETIME, INTERVAL or floating-point primary-key column cannot be

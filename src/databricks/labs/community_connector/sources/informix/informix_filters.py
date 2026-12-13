@@ -351,18 +351,22 @@ def _snapshot_filter(options: dict[str, str]) -> str | None:
     if max(len(predicate), len(canonical)) > 8192:
         # 73: Option 'snapshot.filter' cannot exceed 8192 characters
         raise ValueError(_m(73))
+    # As it is kept and read again: written out, each operand of NOT, AND and OR in its own
+    # parentheses, a filter within the depth cap as given can nest past it.
+    _parse_row_filter(canonical, "snapshot.filter")
     return canonical
 
 
 _ROW_FILTER_CACHE: dict[str, tuple] = {}
 
 
-def _parse_row_filter(text: str) -> tuple:
-    # Docstring: Parse ``text`` with :class:`_RowFilterParser`, caching the tree by text.
+def _parse_row_filter(text: str, option: str = "row_filter") -> tuple:
+    # Docstring: Parse ``text`` with :class:`_RowFilterParser`, caching the tree by text;
+    # ``option`` names the option its errors are about.
 
     tree = _ROW_FILTER_CACHE.get(text)
     if tree is None:
-        tree = _RowFilterParser(text).parse()
+        tree = _RowFilterParser(text, option).parse()
         if len(_ROW_FILTER_CACHE) >= 64:
             _ROW_FILTER_CACHE.clear()
         _ROW_FILTER_CACHE[text] = tree
@@ -954,7 +958,9 @@ def _snapshot_predicate(snapshot_filter: str | None, table: Table) -> str | None
 
     row_filter = _row_filter_sql(table)
     if snapshot_filter:
-        _check_row_filter(_parse_row_filter(snapshot_filter), table, "snapshot.filter")
+        _check_row_filter(
+            _parse_row_filter(snapshot_filter, "snapshot.filter"), table, "snapshot.filter"
+        )
         snapshot_filter = _row_filter_sql(table, snapshot_filter)
     if snapshot_filter and row_filter:
         return f"({snapshot_filter}) AND ({row_filter})"

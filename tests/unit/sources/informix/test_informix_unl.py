@@ -290,6 +290,26 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
         self.assertEqual([(row["id"], row["value"]) for row in rows], [(1, "alpha"), (2, "beta")])
         self.assertIsNone(connector._staging_files_api)
 
+    def test_an_extract_not_there_yet_publishes_no_start(self):
+        # The boundary, the delete floor and the upsert start were published before the
+        # extract was found missing: the delete flow took that start and checkpointed past it,
+        # and the extract uploaded next with an earlier boundary_lsn lost every delete between.
+        for manifest in (False, True):
+            with self.subTest(manifest=manifest):
+                source = self._source()
+                if manifest:
+                    with open(os.path.join(source, "_manifest.json"), "w") as handle:
+                        json.dump({"boundary_lsn": "80"}, handle)
+                connector = self.connector(FakeBridge(), registration_scope=f"empty-{manifest}")
+                with self.assertRaisesRegex(InformixError, "no .unl files"):
+                    connector.read_table("app.orders", {}, {"snapshot.source": source})
+                table = connector._table("app.orders", {})
+
+                self.assertIsNone(
+                    connector._read_upsert_channel_start(table, connector._pipeline_scope())
+                )
+                self.assertFalse(connector._delete_floor_recorded("app.orders", {}))
+
     def test_unl_source_reads_files_in_name_order(self):
         source = self._source("1|alpha|\n", "2|beta|\n")
         rows, _ = self.connector(FakeBridge()).read_table(
@@ -463,6 +483,37 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
                     rows = list(connector.read_table("app.orders", {}, options)[0])
 
                 self.assertEqual([row["id"] for row in rows], [3, 5])
+
+    def test_a_snapshot_filter_an_extract_takes_is_checked_against_the_table(self):
+        # The SQL snapshot checks snapshot.filter against the table's columns and types; a
+        # .unl serve took it as parsed: id = 'abc' compared an integer with text in Python and
+        # landed no row, and a column the table leaves out failed executors with KeyError.
+        source = self._source(self._FIVE_RECORDS)
+        for snapshot_filter, message in (
+            ("id = 'abc'", "snapshot.filter"),
+            ("missing = 1", "does not have or does not select"),
+        ):
+            with self.subTest(snapshot_filter=snapshot_filter):
+                connector = self.connector(FakeBridge(), registration_scope=snapshot_filter)
+                options = {"snapshot.source": source, "snapshot.filter": snapshot_filter}
+                with self.assertRaisesRegex((InformixError, ValueError), message):
+                    list(connector.read_table("app.orders", {}, options)[0])
+
+    def test_a_snapshot_filter_changed_while_an_extract_is_served_fails(self):
+        # Each batch of an extract applies snapshot.filter as the options name it then: one
+        # changed while the extract was served landed its rows partly under each, silently.
+        source = self._gzip_source(self._FIVE_RECORDS)
+        options = {
+            "snapshot.source": source,
+            "snapshot.gzip.records.per.batch": "2",
+            "snapshot.filter": "id > 1",
+        }
+        connector = self.connector(FakeBridge(), registration_scope="filter-changed")
+        end = connector.latest_offset("app.orders", options, {})
+        self.assertEqual(end["phase"], "snapshot")
+
+        with self.assertRaisesRegex(InformixError, "snapshot.filter.*changed from"):
+            connector.latest_offset("app.orders", {**options, "snapshot.filter": "id > 2"}, end)
 
     def test_a_replayed_gzip_window_counts_the_records_a_filter_dropped(self):
         # Replaying records [0, 2) under a filter that drops one returns the one row left;
@@ -896,7 +947,9 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
             end = connector.latest_offset("app.orders", options, {})
             self.assertEqual(release.call_count, 1)
             connector.get_partitions("app.orders", options, {}, end)
-        self.assertEqual(release.call_count, 2)
+        # Its table lookup's, and its served snapshot's schema check's, which kept its
+        # session when it was no lookup of its own.
+        self.assertEqual(release.call_count, 3)
 
     def test_a_range_that_emitted_nothing_plans_no_partitions(self):
         # A re-plan of an advisory-only yield from no position, or of a table.migration
@@ -1262,15 +1315,30 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
         connector = self.connector(
             FakeBridge(), **{"stream.partitioned.snapshot.pages.per.batch": "2"}
         )
-        offset = connector.latest_offset("app.orders", options, {})
+        previous, offset = {}, connector.latest_offset("app.orders", options, {})
         for _ in range(20):
             if offset["phase"] != "snapshot" or self._position(offset)[2]:
                 break
-            offset = connector.latest_offset("app.orders", options, offset)
+            previous, offset = offset, connector.latest_offset("app.orders", options, offset)
         self.assertTrue(self._position(offset)[2], "the serve reached a gzip record window")
         changed = {**options, "snapshot.split.bytes": "1000000"}
         with self.assertRaisesRegex(InformixError, "Option 'snapshot.split.bytes'.*changed from"):
             connector.latest_offset("app.orders", changed, offset)
+        # A batch re-planned after a restart planned the splits first in the same way, and
+        # the window that finishes the gzip file failed there (270).
+        batches = [(previous, offset)]
+        while batches[-1][1]["phase"] == "snapshot":
+            start = batches[-1][1]
+            batches.append((start, connector.latest_offset("app.orders", options, start)))
+        for start, end in batches:
+            restarted = self.connector(
+                FakeBridge(), **{"stream.partitioned.snapshot.pages.per.batch": "2"}
+            )
+            with self.subTest(start=self._position(start) if start else None):
+                with self.assertRaisesRegex(
+                    InformixError, "Option 'snapshot.split.bytes'.*changed from"
+                ):
+                    restarted.get_partitions("app.orders", changed, start, end)
 
     def test_a_replanned_unl_window_refuses_a_schema_changed_since(self):
         # A window re-planned after a restart had no latest_offset to check drift first:

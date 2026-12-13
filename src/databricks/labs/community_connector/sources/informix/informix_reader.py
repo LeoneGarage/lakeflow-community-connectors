@@ -853,7 +853,32 @@ class _ReaderMixin:
                     and effective_start.get("phase") == "stream"
                     and self._checkpoint_requires_snapshot(effective_start)
                 ):
-                    replaying = self._replay_stop_lsn(table_options) is not None
+                    replay_stop = self._replay_stop_lsn(table_options)
+                    replaying = replay_stop is not None
+                    if (
+                        replaying
+                        and _REPLAY_STOP_PK_OPTION not in table_options
+                        and replay_stop < self._bridge.minimum_lsn()
+                    ):
+                        # Its logged end is past the log too, and holds no copy cursor: the next
+                        # batch resnapshots from it. Drained here as well, the copy was a whole
+                        # one for nothing, and past _REPLAY_MAX_CHUNK_FETCHES it failed the
+                        # replay for good (239).
+                        # 510: Informix upsert channel for '{}' replays a batch from expired
+                        # checkpoint LSN {} by landing on its logged end {} without reading: that
+                        # end is past the log too, and the next batch resnapshots the table
+                        logging.getLogger(__name__).warning(
+                            _m(510, table.exposed_name, effective_start["commit_lsn"], replay_stop)
+                        )
+                        position = str(replay_stop)
+                        return iter(()), {
+                            **effective_start,
+                            "commit_lsn": position,
+                            "change_lsn": position,
+                            "begin_lsn": position,
+                            "tx_id": None,
+                            _REPLAY_REESTABLISHED: True,
+                        }
                     result = self._read_incremental(
                         table,
                         None,

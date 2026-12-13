@@ -741,18 +741,29 @@ class _BridgeReadMixin:
         if cache is None:
             cache = self._paging_column_cache = {}
         if (owner, name) not in cache:
-            table = self._describe_table(owner, name)
-            cache[(owner, name)] = (
-                {
-                    str(column["name"]): int(column["length"])
-                    for column in table["columns"]
-                    if column["type_name"] == "DATETIME"
-                },
-                frozenset(
-                    str(column["name"]) for column in table["columns"] if column.get("nullable")
-                ),
-            )
+            cache[(owner, name)] = self._paging_facts_of(self._describe_table(owner, name))
         return cache[(owner, name)]
+
+    @staticmethod
+    def _paging_facts_of(table: dict[str, Any]) -> tuple[dict[str, int], frozenset]:
+        return (
+            {
+                str(column["name"]): int(column["length"])
+                for column in table["columns"]
+                if column["type_name"] == "DATETIME"
+            },
+            frozenset(str(column["name"]) for column in table["columns"] if column.get("nullable")),
+        )
+
+    def _refresh_paging_facts(self, owner: str, name: str, table: dict[str, Any]) -> None:
+        # Docstring: Bring the paging facts this bridge keeps for a table up to date with a
+        # fresh read of its catalog. Kept as first read, a key column altered to allow NULL
+        # and snapshotted again on the same bridge paged descending without "OR IS NULL" and
+        # dropped every NULL row; a DATETIME qualifier changed failed each page.
+
+        cache = getattr(self, "_paging_column_cache", None)
+        if cache is not None and (owner, name) in cache:
+            cache[(owner, name)] = self._paging_facts_of(table)
 
     def _unaltered(self, keys, identity) -> None:
         # Docstring: Refuse the last read's rows when string.null.byte changed a value of the

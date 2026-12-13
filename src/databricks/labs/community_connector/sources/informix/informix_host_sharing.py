@@ -181,39 +181,45 @@ def _host_shard_accept(
         return (endpoints.leading.get(key) or {}).get("listener") is listener
 
     failures = 0
+
+    def failed(error: BaseException) -> bool:
+        # Docstring: Count a follower not taken; True once the shard has been given up.
+
+        nonlocal failures
+        failures += 1
+        # 144: Host-shared CDC shard {}-{} could not accept a follower ({})
+        logging.getLogger(__name__).warning(
+            _m(144, key[-2], key[-1], error),
+        )
+        if failures < _HOST_SHARD_ACCEPT_FAILURES:
+            time.sleep(min(5.0, 0.05 * 2**failures))
+            return False
+        # The shard goes with the lead, as an idle one retires: no poll of this
+        # process reads a shard it does not lead (_host_shard_own_poll), its own
+        # included. Kept, it read on for its own subscriber, a second session beside
+        # the successor's, until the TTL; its socket and key files outlived the lock.
+        with endpoints.lock, _shared_cdc_registry_lock():
+            shard = None
+            if own_lead():
+                shard = _SHARED_CDC_SHARDS.pop(key, None)
+                _SHARED_CDC_THREADS.pop(key, None)
+                _host_shard_stop_leading(endpoints, key, locked=True)
+                # 145: Process {} gave up host-shared CDC shard {}-{}
+                logging.getLogger(__name__).warning(_m(145, os.getpid(), key[-2], key[-1]))
+        if shard is not None:
+            # Its thread then ends and lets its session go, and a poll that took the
+            # shard before the lead went subscribes to it no more. Each subscriber
+            # takes up from its checkpoint, as after a restart.
+            shard.close()
+        return True
+
     while True:
         try:
             connection = listener.accept()
         except Exception as error:  # noqa: BLE001 - retried, then the shard is given up
-            if not own_lead():
+            if not own_lead() or failed(error):
                 return
-            failures += 1
-            # 144: Host-shared CDC shard {}-{} could not accept a follower ({})
-            logging.getLogger(__name__).warning(
-                _m(144, key[-2], key[-1], error),
-            )
-            if failures < _HOST_SHARD_ACCEPT_FAILURES:
-                time.sleep(min(5.0, 0.05 * 2**failures))
-                continue
-            # The shard goes with the lead, as an idle one retires: no poll of this
-            # process reads a shard it does not lead (_host_shard_own_poll), its own
-            # included. Kept, it read on for its own subscriber, a second session beside
-            # the successor's, until the TTL; its socket and key files outlived the lock.
-            with endpoints.lock, _shared_cdc_registry_lock():
-                shard = None
-                if own_lead():
-                    shard = _SHARED_CDC_SHARDS.pop(key, None)
-                    _SHARED_CDC_THREADS.pop(key, None)
-                    _host_shard_stop_leading(endpoints, key, locked=True)
-                    # 145: Process {} gave up host-shared CDC shard {}-{}
-                    logging.getLogger(__name__).warning(_m(145, os.getpid(), key[-2], key[-1]))
-            if shard is not None:
-                # Its thread then ends and lets its session go, and a poll that took the
-                # shard before the lead went subscribes to it no more. Each subscriber
-                # takes up from its checkpoint, as after a restart.
-                shard.close()
-            return
-        failures = 0
+            continue
         with endpoints.lock:
             leading = endpoints.leading.get(key) if own_lead() else None
             if leading is not None:
@@ -222,12 +228,24 @@ def _host_shard_accept(
         if leading is None:
             connection.close()
             return
-        threading.Thread(
-            target=_host_shard_serve,
-            args=(endpoints, key, connection, authkey),
-            daemon=True,
-            name=f"informix-host-shard-serve-{key[-2]}-{key[-1]}",
-        ).start()
+        try:
+            threading.Thread(
+                target=_host_shard_serve,
+                args=(endpoints, key, connection, authkey),
+                daemon=True,
+                name=f"informix-host-shard-serve-{key[-2]}-{key[-1]}",
+            ).start()
+        except Exception as error:  # noqa: BLE001 - out of threads: as an accept that failed
+            # Raised, it ended this thread while the lead and its listener stayed, and each
+            # follower's poll waited out its reply timeout for the life of the leader.
+            with endpoints.lock:
+                leading.get("connections", set()).discard(connection)
+            with contextlib.suppress(Exception):
+                connection.close()
+            if failed(error):
+                return
+            continue
+        failures = 0
 
 
 # What leading a shard fails with only for a while: out of descriptors, memory or space, or
@@ -317,6 +335,7 @@ def _host_shard_try_lead(
             "listener": listener,
             "reader_factory": reader_factory,
         }
+    made = key not in _SHARED_CDC_SHARDS
     try:
         _shared_cdc_shard(key, reader_factory=reader_factory, **config)
         threading.Thread(
@@ -325,12 +344,25 @@ def _host_shard_try_lead(
             daemon=True,
             name=f"informix-host-shard-{key[-2]}-{key[-1]}",
         ).start()
-    except BaseException:
-        # A thread that could not start (out of threads or memory) left the lock and a
-        # listener nobody accepted on: this process took itself for the leader at every
-        # later poll, and each follower waited out its timeout each poll.
-        _host_shard_stop_leading(endpoints, key)
-        raise
+    except Exception as error:  # noqa: BLE001 - out of threads or memory: not leading
+        # A thread that could not start left the lock and a listener nobody accepted on:
+        # this process took itself for the leader at every later poll, and each follower
+        # waited out its timeout each poll. Raised, it failed the read; the shard made for
+        # the lead stayed in the registry with none. The consumers read directly, as when
+        # leading fails for a while.
+        with endpoints.lock, _shared_cdc_registry_lock():
+            _host_shard_stop_leading(endpoints, key, locked=True)
+            shard = _SHARED_CDC_SHARDS.pop(key, None) if made else None
+            if made:
+                _SHARED_CDC_THREADS.pop(key, None)
+        if shard is not None:
+            shard.close()
+        # 505: Process {} could not lead host-shared CDC shard {}-{} ({}); its consumers read
+        # directly, and the next poll tries again
+        logging.getLogger(__name__).warning(
+            _m(505, os.getpid(), key[-2], key[-1], f"{type(error).__name__}: {error}")
+        )
+        return False
     # 147: Process {} leads host-shared CDC shard {}-{}
     logging.getLogger(__name__).info(_m(147, os.getpid(), key[-2], key[-1]))
     return True
@@ -892,8 +924,10 @@ class _AsyncStagePipeline:
 
     def submit(self, snapshot_lsn: int, page_index: int, page_rows: list) -> None:
         if not self._started:
-            self._started = True
+            # Marked once it runs: a start that raised left it marked, and the caller's
+            # shutdown then joined a thread never started, its error replacing this one.
             self._thread.start()
+            self._started = True
         if self._error is not None:
             raise self._error
         self._queue.put((snapshot_lsn, page_index, page_rows))

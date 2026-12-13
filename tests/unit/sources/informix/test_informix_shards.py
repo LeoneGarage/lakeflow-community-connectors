@@ -1374,6 +1374,40 @@ class SharedCdcShardTests(unittest.TestCase):
                 self.assertEqual([tx.commit_lsn for tx in view.committed], [150])
                 self.assertEqual((view.open_begin, view.open_floor), (120, 120))
 
+    def test_a_table_started_over_keeps_nothing_it_saw_open_before(self):
+        # A table started over (its capture changed, or its checkpoint went back) dropped its
+        # buffer and cursor but kept what the reads before had seen open for it, for its
+        # views until a read with a position replaced it.
+        shard = _SharedCdcShard()
+        capture = _capture_descriptor(self.table_a)
+        shard.subscribe(self.id_a, self.table_a, capture, 0, 0)
+        shard.ingest(
+            [
+                {"op": "BEGIN", "tx_id": 9, "lsn": 120},
+                {
+                    "op": "INSERT",
+                    "tx_id": 9,
+                    "lsn": 130,
+                    "table": self.table_a.identity,
+                    "row": {"id": 1, "value": "a"},
+                },
+            ],
+            {self.id_a: self.table_a},
+            1,
+            200,
+            0,
+        )
+        self.assertEqual(shard.open_begins[self.id_a], 120)
+        for restart in ("checkpoint", "capture"):
+            with self.subTest(restart=restart):
+                shard.open_begins[self.id_a] = shard.open_floors[self.id_a] = 120
+                if restart == "checkpoint":
+                    shard.subscribe(self.id_a, self.table_a, capture, -1, 0)
+                else:
+                    shard.subscribe(self.id_a, self.table_a, {**capture, "columns": ["id"]}, 0, 0)
+                self.assertNotIn(self.id_a, shard.open_begins)
+                self.assertNotIn(self.id_a, shard.open_floors)
+
     def _shard_with_two_tables(self):
         shard = _SharedCdcShard()
         shard.subscribe(self.id_a, self.table_a, _capture_descriptor(self.table_a), 0, 0)

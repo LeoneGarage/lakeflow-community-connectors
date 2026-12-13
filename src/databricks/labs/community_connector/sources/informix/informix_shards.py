@@ -692,9 +692,7 @@ class _SharedCdcShard:
                 # commit, or an open transaction older than its floor): the buffer may lack
                 # what lies above the new floor and the cursor would skip re-reading it, so
                 # start the table over from its floor, on direct reads until covered again.
-                self.buffers.pop(identity, None)
-                self.cursors.pop(identity, None)
-                self.examined.pop(identity, None)
+                self._restart_table_locked(identity, check=False)
                 existing = None
             entry = {
                 "table": table,
@@ -741,15 +739,23 @@ class _SharedCdcShard:
             candidates.append(self.read_position)
         self.shared_restart = min(candidates) if candidates else None
 
-    def _restart_table_locked(self, identity) -> None:
+    def _restart_table_locked(self, identity, *, check: bool = True) -> None:
         # Docstring: Drop a table's buffer and cursor, so it is re-read from its floor as a
         # new one, and read its catalog entry at the daemon's next cycle, not the next
-        # scheduled check. The caller makes its subscriber entry anew.
+        # scheduled check (``check``). The caller makes its subscriber entry anew. What the
+        # reads before saw open for it goes too: kept, its views carried it until a read
+        # with a position replaced it.
 
-        self.buffers.pop(identity, None)
-        self.cursors.pop(identity, None)
-        self.examined.pop(identity, None)
-        self.catalog.force_check()
+        for state in (
+            self.buffers,
+            self.cursors,
+            self.examined,
+            self.open_begins,
+            self.open_floors,
+        ):
+            state.pop(identity, None)
+        if check:
+            self.catalog.force_check()
 
     def poll(self, identity, table, capture, checkpoint_commit_lsn, floor_lsn, owner=None):
         # Docstring: Subscribe and take the view in one hold of the lock, so no other flow's

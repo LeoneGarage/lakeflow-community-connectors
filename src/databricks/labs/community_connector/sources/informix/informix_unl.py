@@ -97,6 +97,18 @@ from databricks.labs.community_connector.sources.informix.sqli_codec import (
 _LATEST_EPOCH_SECOND = 253_402_300_799
 
 
+def _unl_snapshot_filter(table: Table, options: dict[str, str]) -> str | None:
+    # Docstring: snapshot.filter for a .unl serve, checked against the table as an SQL
+    # snapshot's is (_snapshot_predicate). Taken as parsed, a literal of another type compared
+    # in Python and dropped or kept rows by Python's rules (id = 'abc' landed none), and a
+    # column the table leaves out failed the executors with KeyError.
+
+    text = _snapshot_filter(options)
+    if text is not None:
+        _snapshot_predicate(text, table)
+    return text
+
+
 class _UnlMixin:
     # Docstring: Snapshots from .unl extracts (boundaries, layouts, gzip windows, splits), and
     # append-only and snapshot-only reads.
@@ -303,6 +315,11 @@ class _UnlMixin:
             # 274: Append-only table '{}' supports only snapshot.mode=initial or
             # snapshot.mode=cdc_only, or snapshot.mode=incremental when it has a key
             raise ValueError(_m(274, table.exposed_name))
+        # The extract is there before anything is published: the boundary, the delete floor
+        # and the upsert start were, and the read then failed for want of files. Its delete
+        # flow took that start and checkpointed past it, and the extract uploaded next, with
+        # an earlier boundary_lsn, lost every delete between the two.
+        self._unl_extract_files(table, options)
         boundary = self._resolve_unl_boundary_lsn(options, self._table_snapshot_source(options))
         if boundary is None:
             high_water = self._initial_lsn(table, scope=pipeline_scope)
@@ -482,10 +499,13 @@ class _UnlMixin:
         self._compare_unl_layout(table, winner, table_options)
 
     def _unl_layout(self, table_options: dict[str, str]) -> dict[str, Any]:
-        # Docstring: The options a file snapshot's position depends on, as the serve takes them.
+        # Docstring: The options a file snapshot's position depends on, as the serve takes them,
+        # and the snapshot.filter its rows are served under.
         #
         # A position is a split index into the plan snapshot.split.bytes and the escape give,
-        # and a record index counted by the delimiter and escape. Pinned with the manifest.
+        # and a record index counted by the delimiter and escape. Pinned with the manifest. The
+        # filter is applied batch by batch: changed while the extract was served, its rows
+        # landed partly under each filter.
 
         delimiter, escape = self._unl_field_format(table_options)
         split_bytes = self._table_int_option(
@@ -495,6 +515,7 @@ class _UnlMixin:
             _UNL_SPLIT_BYTES_OPTION: split_bytes,
             _UNL_DELIMITER_OPTION: delimiter,
             _UNL_ESCAPE_OPTION: escape,
+            "snapshot.filter": _snapshot_filter(table_options),
         }
 
     def _compare_unl_layout(self, table: Table, record: dict, table_options: dict[str, str]):
@@ -505,6 +526,11 @@ class _UnlMixin:
         if not isinstance(pinned, dict):
             return
         for name, value in self._unl_layout(table_options).items():
+            if name in pinned and pinned[name] != value and name == "snapshot.filter":
+                # 511: Option 'snapshot.filter' for '{}' changed from {!r} to {!r} after its file
+                # snapshot started, which served the rows before under the old one: set it back
+                # until the snapshot is done, or run a full refresh
+                raise InformixError(_m(511, table.exposed_name, pinned[name], value))
             if name in pinned and pinned[name] != value:
                 # 490: Option '{}' for '{}' changed from {!r} to {!r} after its file snapshot
                 # started, and the snapshot's position is a place in the split plan or the
@@ -891,7 +917,7 @@ class _UnlMixin:
             self._table_snapshot_source(table_options) or ""
         )
         predicate = _row_filter_predicate(
-            table, self._source_encoding(table_options), _snapshot_filter(table_options)
+            table, self._source_encoding(table_options), _unl_snapshot_filter(table, table_options)
         )
         shaped = (
             _shape_unl_record(
@@ -929,7 +955,7 @@ class _UnlMixin:
         escape_byte = _unl_escape_byte(escape, encoding)
         commit_time = self._resolve_unl_commit_time(source)
         predicate = _row_filter_predicate(
-            table, self._source_encoding(options), _snapshot_filter(options)
+            table, self._source_encoding(options), _unl_snapshot_filter(table, options)
         )
         for path in files:
             size = os.path.getsize(path)
@@ -1120,7 +1146,7 @@ class _UnlMixin:
         files_api = self._staging_transport()
         token = files_api._credential.bearer() if files_api is not None else None
         host = files_api._host if files_api is not None else None
-        snapshot_filter = _snapshot_filter(table_options)
+        snapshot_filter = _unl_snapshot_filter(table, table_options)
         descriptors: list[dict] = []
         for path, start_byte, end_byte, is_gzip in all_splits[start_split:end_split]:
             descriptor = {

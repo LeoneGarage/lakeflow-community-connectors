@@ -1092,6 +1092,9 @@ class _SchemaMixin:
             # a delete channel, and must wait here for its upsert reader like any keyed one.
             override = _key_override(table_options)
             cached = self._ingested_columns(cached, table_options, override)
+            # The nullable index the read promotes before primary.keys keys it: the table's
+            # own key then, which the read pages by, refusing keyset(...) (432).
+            cached = self._apply_nullable_index_promotion(cached, table_options)
             key = self._requested_key(cached, table_options, override)
             # A key the options name but the table does not ingest fails here as the read
             # path would, instead of waiting on an upsert reader that fails the same way.
