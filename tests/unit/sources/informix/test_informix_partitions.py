@@ -1328,6 +1328,7 @@ class PartitionsContractTests(LakeflowContractCase):
                         {"op": "BEGIN", "tx_id": 7, "lsn": 161},
                         {"op": "INSERT", "tx_id": 7, "lsn": 162, "row": {"id": 9, "value": "i"}},
                         {"op": "COMMIT", "tx_id": 7, "lsn": 165},
+                        {"op": "TIMEOUT", "lsn": 165},
                     ]
                     _, upsert = reader(3).read_table("app.orders", upsert, dict(options))
                     self.assertEqual(upsert["commit_lsn"], "165")

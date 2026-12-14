@@ -1277,13 +1277,15 @@ class _CopySource(FakeBridge):
         self._tick()
         begins = {r["tx_id"]: r["lsn"] for r in self.log if r["op"] == "BEGIN"}
         records = [dict(record) for record in self.log if begins[record["tx_id"]] >= start]
+        after = getattr(self, "cdc_read_after", None)
         take, open_now = self.random.randint(1, 4), set()
         for at, record in enumerate(records[:-1]):
             if record["op"] == "BEGIN":
                 open_now.add(record["tx_id"])
             elif record["op"] == "COMMIT":
                 open_now.discard(record["tx_id"])
-                take -= 1
+                if after is None or record["lsn"] > after:
+                    take -= 1
                 if take <= 0 and not open_now and not self.pending:
                     return records[: at + 1]
         # An idle session reports the last checkpoint's position; one happens here.

@@ -89,6 +89,7 @@ from databricks.labs.community_connector.sources.informix.informix_shards import
     _shared_cdc_mode,
     _shared_cdc_shard,
     _SpilledRows,
+    _unseen_begin_floor,
 )
 from databricks.labs.community_connector.sources.informix.informix_table_rows import (
     _landing_records,
@@ -1163,6 +1164,9 @@ class _StreamMixin:
             )
             # A shard's open BEGIN is this table's; its restart floor is every table's.
             open_floor = shared_view.open_floor
+            restart_floor = (
+                open_floor if shared_view.restart_floor is None else shared_view.restart_floor
+            )
         elif (past_step and replay_stop is None) or (
             replay_stop is not None and replay_stop <= int(checkpoint["commit_lsn"])
         ):
@@ -1175,7 +1179,7 @@ class _StreamMixin:
             # schema) has no transaction to read either: none commits after its start and
             # at or before its stop.
             committed, caught_up, open_begin, reached = [], False, None, None
-            open_floor = None
+            open_floor = restart_floor = None
         else:
             # A replay of a step that read changes reads its committed range, every change
             # of which was committed while the step's generation was live. It captures with
@@ -1197,8 +1201,10 @@ class _StreamMixin:
             )
             table = self._refresh_table_schema(table, fingerprint)
             committed, caught_up, open_begin, reached = _transaction_batch(raw_records)
-            # A direct read captures this table alone: its open transactions are its own.
+            # Without TIMEOUT, cap restart at the highest BEGIN seen (see _unseen_begin_floor).
             open_floor = open_begin
+            horizon = _unseen_begin_floor(raw_records, restart, reached is not None)
+            restart_floor = min((v for v in (open_floor, horizon) if v is not None), default=None)
         recovered = self._drop_scanned_changes(
             table, checkpoint, options, _recover(committed, checkpoint), reached
         )
@@ -1360,8 +1366,8 @@ class _StreamMixin:
             # On a shard, a transaction left open may not have shown this table its changes
             # yet: the floor counts every open one.
             unprocessed = [tx.begin_lsn for tx in recovered[consumed:]]
-            if open_floor is not None:
-                unprocessed.append(open_floor)
+            if restart_floor is not None:
+                unprocessed.append(restart_floor)
             oldest = min(unprocessed, default=None)
             if oldest is not None and oldest < int(end["begin_lsn"]):
                 end = {**end, "begin_lsn": str(oldest)}

@@ -71,6 +71,7 @@ from databricks.labs.community_connector.sources.informix.informix_registration 
     ConnectionCapacityUnavailable,
     Table,
 )
+from databricks.labs.community_connector.sources.informix.informix_shards import _unseen_begin_floor
 from databricks.labs.community_connector.sources.informix.informix_transactions import (
     _before_lsn,
     _dropped_mount_error,
@@ -338,18 +339,17 @@ class _IndexScanMixin:
                                 )
                                 if key not in doubt and key not in raw:
                                     raw[key] = [row[name] for name in keys] if key else None
-                # As the stream restarts: at the oldest open BEGIN, else the last commit.
+                # As the stream restarts: at the oldest open BEGIN, else capped by seen BEGINs.
+                horizon = _unseen_begin_floor(records, start, idle)
                 start = open_begin if open_begin is not None else max(start, last_commit)
+                start = min(start, horizon) if horizon is not None else start
                 if last_commit > target or (idle and (not proof or reached >= target)):
                     break
-                # The short wait is for proof alone, from the first idle poll: a backlog is
-                # read to its end first.
+                # The short wait is for proof alone, from the first idle poll: a backlog runs first.
                 now = time.monotonic()
                 if idle and (quiet or now - began > _INDEX_SCAN_FOLLOW_SECONDS):
                     break
-                # From the first idle poll since one that brought changes (late ones, on a
-                # log that hasn't moved, may have more behind them); the log moved, asked
-                # again a proof interval on.
+                # From the first idle poll since one with changes; a moved log re-asks after proof.
                 idle_since = (
                     None
                     if not idle

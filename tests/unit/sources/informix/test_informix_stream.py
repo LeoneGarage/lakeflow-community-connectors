@@ -1196,6 +1196,172 @@ class StreamRestartContractTests(LakeflowContractCase):
         self.assertEqual(bridge.read_after[-1], 135)
         self.assertIsNone(getattr(bridge, "cdc_read_after", None))
 
+    def test_a_poll_ended_at_cdc_max_records_without_timeout_keeps_unseen_interleaved_txs(self):
+        # Production backlog loss (tw221): cdc.max.records ends a poll on COMMIT without
+        # TIMEOUT while concurrent transactions with BEGIN and INSERT below that COMMIT have
+        # not yet been delivered by Informix. Without capping restart at the highest BEGIN
+        # seen, both direct reads and multi-poll shared shards advance to COMMIT and skip
+        # those concurrent rows permanently.
+        class _BudgetedLogReaderBridge(_LogReaderBridge):
+            def read_changes(self, tables, start_lsn, timeout_seconds, max_records):
+                self.change_reads.append((tables, start_lsn))
+                after = getattr(self, "cdc_read_after", None)
+                self.read_after.append(after)
+                later = {
+                    r["tx_id"]
+                    for r in self.stream
+                    if r["op"] in _DATA_OPS and r["lsn"] >= start_lsn
+                }
+                records = [
+                    dict(r)
+                    for r in self.stream
+                    if r["tx_id"] in later and (r["op"] not in _DATA_OPS or r["lsn"] >= start_lsn)
+                ]
+                out, open_txs, budget_used = [], set(), 0
+                passed = after is None
+                for record in records:
+                    out.append(record)
+                    op = record["op"]
+                    if op == "BEGIN":
+                        open_txs.add(record["tx_id"])
+                    elif op == "COMMIT":
+                        open_txs.discard(record["tx_id"])
+                        passed = passed or record["lsn"] > after
+                    if passed:
+                        budget_used += 1
+                    if budget_used >= max_records and not open_txs and passed:
+                        return out
+                return out + [{"op": "TIMEOUT", "lsn": self.now}]
+
+        # T1..T6: T1 & T2 arrive first; T3, T4, T5 began and logged INSERTs below T2's COMMIT
+        # (180), but Informix delivers them after T2's COMMIT (matching IBM CDC ordering).
+        stream = [
+            {"op": "BEGIN", "tx_id": 1, "lsn": 100},
+            {"op": "INSERT", "tx_id": 1, "lsn": 102, "row": {"id": 1, "value": "a"}},
+            {"op": "COMMIT", "tx_id": 1, "lsn": 140},
+            {"op": "BEGIN", "tx_id": 2, "lsn": 110},
+            {"op": "INSERT", "tx_id": 2, "lsn": 115, "row": {"id": 2, "value": "b"}},
+            {"op": "COMMIT", "tx_id": 2, "lsn": 180},
+            {"op": "BEGIN", "tx_id": 3, "lsn": 120},
+            {"op": "INSERT", "tx_id": 3, "lsn": 125, "row": {"id": 3, "value": "c"}},
+            {"op": "COMMIT", "tx_id": 3, "lsn": 185},
+            {"op": "BEGIN", "tx_id": 4, "lsn": 130},
+            {"op": "INSERT", "tx_id": 4, "lsn": 135, "row": {"id": 4, "value": "d"}},
+            {"op": "COMMIT", "tx_id": 4, "lsn": 190},
+            {"op": "BEGIN", "tx_id": 5, "lsn": 150},
+            {"op": "INSERT", "tx_id": 5, "lsn": 155, "row": {"id": 5, "value": "e"}},
+            {"op": "COMMIT", "tx_id": 5, "lsn": 195},
+            {"op": "BEGIN", "tx_id": 6, "lsn": 182},
+            {"op": "INSERT", "tx_id": 6, "lsn": 184, "row": {"id": 6, "value": "f"}},
+            {"op": "COMMIT", "tx_id": 6, "lsn": 200},
+        ]
+        options = {
+            "append.only.ingestion": "true",
+            "max.records.per.batch": "1000",
+            "cdc.max.records": "4",
+        }
+
+        # Direct path: poll budget cuts after T2 (commit 180) without TIMEOUT.
+        bridge = _BudgetedLogReaderBridge(stream)
+        connector = self.connector(bridge)
+        _, checkpoint = connector.read_table("app.tw214", {}, dict(options))
+        bridge.now = 250
+        direct_rows, ends = [], []
+        current = checkpoint
+        for _ in range(10):
+            rows, nxt = connector.read_table("app.tw214", current, dict(options))
+            rows = list(rows)
+            if nxt == current:
+                break
+            direct_rows.extend(r["id"] for r in rows)
+            ends.append(nxt)
+            current = nxt
+        self.assertEqual(direct_rows, [1, 2, 3, 4, 5, 6])
+        self.assertEqual((ends[0]["commit_lsn"], ends[0]["begin_lsn"]), ("180", "110"))
+
+        # Shared shard path: multiple internal daemon polls before Spark consumes one batch
+        # (reproducing non-boundary losses inside a single Spark micro-batch).
+        shard_bridge = _BudgetedLogReaderBridge(stream)
+        shard_connector = self.connector(
+            shard_bridge, shared_cdc=True, **{"cdc.shared.session": "process"}
+        )
+        _, shard_cp = shard_connector.read_table("app.tw214", {}, dict(options))
+        shard_bridge.now = 250
+        table = shard_connector._table("app.tw214", dict(options))
+        capture = informix_module._capture_descriptor(
+            table, informix_module._database_encoding(shard_connector.options)
+        )
+        identity = table.native_identity
+        shard = informix_module._SharedCdcShard()
+        shard.subscribe(
+            identity,
+            table,
+            capture,
+            int(shard_cp["commit_lsn"]),
+            int(shard_cp["begin_lsn"]),
+            shard_connector._shard_owner,
+        )
+        for _ in range(10):
+            read_start = shard.shared_restart
+            shard_bridge.cdc_read_after = shard.read_after([identity])
+            raw = shard_bridge.read_changes([capture], read_start, 5, 4)
+            shard_bridge.cdc_read_after = None
+            tagged = [
+                {"table": table.identity, **r} if r["op"] in _DATA_OPS else dict(r) for r in raw
+            ]
+            caught_up = shard.ingest(
+                tagged,
+                {identity: table},
+                1,
+                shard_bridge.now,
+                read_start,
+                {identity: capture},
+                after=shard.read_after([identity]),
+            )
+            if caught_up:
+                break
+        with mock.patch.object(informix_module, "_shared_cdc_shard", lambda *a, **k: shard):
+            rows, _ = shard_connector.read_table("app.tw214", shard_cp, dict(options))
+        self.assertEqual([r["id"] for r in rows], [1, 2, 3, 4, 5, 6])
+
+    def test_a_replay_of_an_idle_end_lands_when_crossing_tx_began_below_replay_stop(self):
+        # Original read went idle at TIMEOUT 200 (tx_id=None). Later, a transaction whose
+        # BEGIN was 195 (< 200) wrote its first captured DML at 202 and committed at 205.
+        # A replay halted at until=200 sees no open transaction, so unseen-begin horizon
+        # (195 < 200) must not block the idle landing on 200.
+        class _HaltedReplayBridge(_LogReaderBridge):
+            def read_changes(self, tables, start_lsn, timeout_seconds, max_records):
+                self.change_reads.append((tables, start_lsn))
+                return [
+                    {"op": "BEGIN", "tx_id": 1, "lsn": 180},
+                    {"op": "INSERT", "tx_id": 1, "lsn": 185, "row": {"id": 1, "value": "a"}},
+                    {"op": "COMMIT", "tx_id": 1, "lsn": 190},
+                    {"op": "BEGIN", "tx_id": 2, "lsn": 195},
+                    {"op": "INSERT", "tx_id": 2, "lsn": 202, "row": {"id": 2, "value": "b"}},
+                    {"op": "COMMIT", "tx_id": 2, "lsn": 205},
+                ]
+
+        bridge = _HaltedReplayBridge([])
+        connector = self.connector(bridge)
+        options = {"append.only.ingestion": "true"}
+        _, start = connector.read_table("app.tw214", {}, dict(options))
+        bridge.now = 250
+        idle_end = {
+            **start,
+            "begin_lsn": "200",
+            "change_lsn": "200",
+            "commit_lsn": "200",
+            "tx_id": None,
+        }
+        replayed = informix_module._replay_between_offsets(
+            start,
+            idle_end,
+            lambda replay_start: connector.read_table("app.tw214", replay_start, dict(options)),
+            options,
+            connector.options,
+        )
+        self.assertEqual([r["id"] for r in replayed], [1])
+
 
 class StreamZeroRowGuardTests(LakeflowContractCase):
     """A batch that consumes a transaction holding the table's changes, each of which lands
@@ -1290,7 +1456,7 @@ class StreamPollPastCheckpointTests(unittest.TestCase):
     """The bridge's poll: told the commit it must read past, it does not stop short of it."""
 
     @staticmethod
-    def _poll(records, max_records, after=None):
+    def _poll(records, max_records, after=None, start_lsn=90):
         bridge = object.__new__(PurePythonInformixBridge)
         bridge.options = {}
         # One record per read, so the poll checks its stop rule between every two.
@@ -1303,7 +1469,7 @@ class StreamPollPastCheckpointTests(unittest.TestCase):
                 informix_module, "decode_frame", side_effect=lambda frame, labels, **_: dict(frame)
             ),
         ):
-            return bridge.read_changes([], 90, 1, max_records)
+            return bridge.read_changes([], start_lsn, 1, max_records)
 
     def test_a_poll_from_an_old_begin_reads_on_past_what_its_checkpoint_served(self):
         # From the BEGIN of a transaction not yet processed (100) to the checkpoint's commit
@@ -1323,6 +1489,60 @@ class StreamPollPastCheckpointTests(unittest.TestCase):
 
         self.assertEqual([r["lsn"] for r in short if r["op"] == "COMMIT"], [102])
         self.assertEqual([r["lsn"] for r in past if r["op"] == "COMMIT"], [102, 105, 108])
+
+    def test_replayed_prefix_before_after_does_not_burn_record_budget(self):
+        # Already-served records before ``after`` do not count toward cdc.max.records so a
+        # restart from an earlier BEGIN still reads a full budget of new records.
+        records = []
+        for tx_id, lsn in ((1, 100), (2, 103), (3, 106), (4, 109), (5, 112), (6, 115)):
+            records += [
+                {"op": "BEGIN", "tx_id": tx_id, "lsn": lsn},
+                {"op": "INSERT", "tx_id": tx_id, "lsn": lsn + 1, "row": {"id": tx_id}},
+                {"op": "COMMIT", "tx_id": tx_id, "lsn": lsn + 2},
+            ]
+
+        out = self._poll(records, max_records=4, after=108)
+
+        # tx 1..3 (commits 102, 105, 108) were replayed; tx 4 flips passed on COMMIT 111
+        # (budget_records=1) and tx 5 adds 3 more records (budget_records=4), stopping
+        # cleanly before tx 6.
+        self.assertEqual(
+            [r["lsn"] for r in out if r["op"] == "COMMIT"],
+            [102, 105, 108, 111, 114],
+        )
+
+    def test_single_large_tx_at_start_lsn_reads_ahead_past_start_lsn(self):
+        # A single transaction starting at start_lsn=100 exceeds cdc.max.records=3. Without
+        # lookahead, closing at its COMMIT would pin unseen_begin_floor at 100 and force the
+        # next poll to re-read the entire transaction. Lookahead reads just to the next
+        # BEGIN > 100 (on a busy stream) or TIMEOUT (on an idle stream).
+        big_tx = [
+            {"op": "BEGIN", "tx_id": 1, "lsn": 100},
+            {"op": "INSERT", "tx_id": 1, "lsn": 101, "row": {"id": 1}},
+            {"op": "INSERT", "tx_id": 1, "lsn": 102, "row": {"id": 2}},
+            {"op": "INSERT", "tx_id": 1, "lsn": 103, "row": {"id": 3}},
+            {"op": "COMMIT", "tx_id": 1, "lsn": 110},
+        ]
+        busy = big_tx + [
+            {"op": "BEGIN", "tx_id": 2, "lsn": 120},
+            {"op": "INSERT", "tx_id": 2, "lsn": 121, "row": {"id": 4}},
+            {"op": "COMMIT", "tx_id": 2, "lsn": 125},
+        ]
+        idle = big_tx + [{"op": "TIMEOUT", "lsn": 150}]
+
+        busy_out = self._poll(busy, max_records=3, start_lsn=100)
+        idle_out = self._poll(idle, max_records=3, start_lsn=100)
+
+        self.assertEqual(
+            [(r["op"], r["lsn"]) for r in busy_out][-2:],
+            [("COMMIT", 110), ("BEGIN", 120)],
+        )
+        self.assertEqual(informix_module._unseen_begin_floor(busy_out, 100, False), 120)
+        self.assertEqual(
+            [(r["op"], r["lsn"]) for r in idle_out][-2:],
+            [("COMMIT", 110), ("TIMEOUT", 150)],
+        )
+        self.assertIsNone(informix_module._unseen_begin_floor(idle_out, 100, True))
 
 
 class SnapshotReconnectTests(unittest.TestCase):

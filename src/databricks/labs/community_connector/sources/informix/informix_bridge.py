@@ -291,6 +291,9 @@ class PurePythonInformixBridge(
             records = []
             budget_records = 0
             halted = False
+            max_seen_begin = start_lsn
+            lookahead = False
+            horizon_reached = False
             open_transactions = OpenTransactionRecords()
             max_transaction_records = int(self.options.get("cdc.max.transaction.records", "100000"))
             max_poll_records = int(self.options.get("cdc.max.poll.records", "200000"))
@@ -438,8 +441,9 @@ class PurePythonInformixBridge(
             # native boundary can make progress. An idle open transaction is
             # still bounded by Informix's TIMEOUT control frame.
             while (
-                (budget_records < budget or open_transactions or not passed)
+                (budget_records < budget or open_transactions or not passed or lookahead)
                 and not halted
+                and not horizon_reached
                 and empty_reads < 1
                 and not timed_out
                 and not truncated
@@ -553,8 +557,6 @@ class PurePythonInformixBridge(
                         if "tx_id" in record:
                             tx_records[tx_id] = tx_records.get(tx_id, 0) + 1
                             tx_bytes[tx_id] = tx_bytes.get(tx_id, 0) + size
-                    if record["op"] not in {"METADATA", "TIMEOUT"}:
-                        budget_records += 1
                     if record["op"] == "COMMIT":
                         # Progress is a commit past the one the poll must read past: those
                         # at or below it were served, and the stream drops them. Counted,
@@ -565,12 +567,27 @@ class PurePythonInformixBridge(
                         passed = passed or int(record["lsn"]) > after
                         if until is not None and int(record["lsn"]) > until:
                             halted = True
+                    # Count only work past ``after`` toward the soft record budget so a
+                    # restart from an earlier BEGIN does not burn the budget on already-
+                    # served records and stop after a single new transaction.
+                    if passed and record["op"] not in {"METADATA", "TIMEOUT"}:
+                        budget_records += 1
                     if record["op"] == "BEGIN":
+                        begin_lsn_value = int(record["lsn"])
+                        max_seen_begin = max(max_seen_begin, begin_lsn_value)
                         open_transactions.begin(tx_id)
                         held_bytes.pop(tx_id, None)
-                        begins[tx_id] = int(record["lsn"])
+                        begins[tx_id] = begin_lsn_value
                         # A new transaction under a reused ID: only its BEGIN so far.
                         tx_records[tx_id], tx_bytes[tx_id] = 1, size
+                        if lookahead and begin_lsn_value > start_lsn:
+                            # We already finished at least one transaction past ``after``
+                            # and stayed open only so the restart horizon could advance
+                            # past ``start_lsn``. Recording this BEGIN puts it into
+                            # buffer.open (bounding restart safely) without reading the
+                            # new transaction's body in this poll.
+                            horizon_reached = True
+                            break
                     elif record["op"] in _DATA_OPS and not spilling:
                         open_transactions.append(tx_id, int(record["lsn"]))
                         if spill is not None and open_transactions.held(tx_id) > spill.threshold:
@@ -622,11 +639,26 @@ class PurePythonInformixBridge(
                 halted = halted or (
                     seconds is not None and time.monotonic() - poll_started > seconds
                 )
+                if (
+                    budget_records >= budget
+                    and passed
+                    and not open_transactions
+                    and not (halted or timed_out or truncated or horizon_reached)
+                    and max_seen_begin <= start_lsn
+                ):
+                    # Every committed transaction in this poll began at or below start_lsn
+                    # (e.g. a single large transaction starting at start_lsn), so closing
+                    # without TIMEOUT would pin the restart horizon back at start_lsn and
+                    # re-read it whole on the next poll. Read ahead to the next BEGIN past
+                    # start_lsn (or TIMEOUT).
+                    lookahead = True
             # A poll that reached cdc.max.records with every transaction complete stops on
             # purpose, so its last cdc.read.bytes read can end inside the next record. Like a
             # truncated poll, it leaves that partial frame for the next poll, which
             # replays from the last complete transaction.
-            stopped_at_budget = budget_records >= budget and not open_transactions and passed
+            stopped_at_budget = horizon_reached or (
+                budget_records >= budget and not open_transactions and passed
+            )
             if parser.buffered_bytes and not (
                 timed_out or truncated or stopped_at_budget or halted
             ):

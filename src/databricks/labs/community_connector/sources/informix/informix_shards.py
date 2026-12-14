@@ -112,6 +112,8 @@ class _SharedCdcSnapshot:
     # shown so far, or None: one can still hold changes to this table it hasn't read yet,
     # so a checkpoint's restart stays at or below it (see _read_stream_batch).
     open_floor: int | None = None
+    # Lower bound on a safe restart position: min(open_floor, unseen_begin_floor).
+    restart_floor: int | None = None
 
 
 def _table_id(table: Table) -> int | None:
@@ -269,6 +271,21 @@ def _schema_fingerprint(table: Table) -> str:
     return hashlib.sha256(repr(parts).encode("utf-8")).hexdigest()
 
 
+def _unseen_begin_floor(records, read_start: int, timed_out: bool) -> int | None:
+    # Docstring: Lower bound on the BEGIN LSN of any transaction Informix has not yet
+    # delivered when a poll ends without TIMEOUT, or None once TIMEOUT proved none is left.
+    #
+    # Informix orders BEGINTX and COMMTX only among themselves: a poll ended mid-backlog
+    # (cdc.max.records or a poll bound) after COMMIT C can still have an unseen transaction
+    # whose BEGIN and early DML lie between the highest BEGIN seen and C. Never advance a
+    # restart position past that horizon without a TIMEOUT.
+
+    if timed_out:
+        return None
+    seen = max((_lsn(record) for record in records if _operation(record) == "BEGIN"), default=None)
+    return read_start if seen is None else max(read_start, seen)
+
+
 class _ShardBuffer(deque):
     # Docstring: A table's buffered transactions, with the change records they hold counted
     # (at least one each), for cdc.shared.buffer.max.records.
@@ -343,6 +360,7 @@ class _SharedCdcShard:
         # Each table's open floor: that of the last read that took it at least as far as
         # the commits its buffer holds (see ingest).
         self.open_floors: dict[str, int | None] = {}
+        self.restart_floors: dict[str, int | None] = {}
         self.ready = False
         # daemon configuration, set by the first subscriber
         self.reader_factory: Callable[[], Any] | None = None
@@ -526,6 +544,7 @@ class _SharedCdcShard:
             self.examined,
             self.open_begins,
             self.open_floors,
+            self.restart_floors,
         ):
             state.pop(identity, None)
         self.generations[identity] = self.generations.get(identity, 0) + 1
@@ -607,6 +626,7 @@ class _SharedCdcShard:
                 reached_lsn=self.reached_lsn if caught_up else None,
                 read_start_lsn=self.read_start_lsn if caught_up else None,
                 open_floor=self.open_floors.get(identity),
+                restart_floor=self.restart_floors.get(identity),
             )
 
     def throttled_locked(self) -> bool:
@@ -656,6 +676,7 @@ class _SharedCdcShard:
             self.schema,
             self.open_begins,
             self.open_floors,
+            self.restart_floors,
         ):
             store.pop(identity, None)
         if not self.subscribers:
@@ -692,7 +713,9 @@ class _SharedCdcShard:
                     self._evict_locked(identity)  # recomputes the restart
             return self.shared_restart
 
-    def _note_open_state(self, raw, buffer, schema_map, stale, global_open) -> None:
+    def _note_open_state(
+        self, raw, buffer, schema_map, stale, global_open, restart_floor=None
+    ) -> None:
         # Docstring: Record, for each table the read took to its commits, the transactions
         # it saw open: the BEGIN of each that showed the table a change, and the read's
         # floor (see ingest). Called under the shard's condition.
@@ -732,6 +755,7 @@ class _SharedCdcShard:
             # change; one cut off by the poll can hold more, of any table, past where the
             # read stopped. The restart a table checkpoints stays below all of them.
             self.open_floors[identity] = global_open
+            self.restart_floors[identity] = restart_floor
         self.open_floor = global_open
 
     def ingest(
@@ -806,8 +830,13 @@ class _SharedCdcShard:
                     read_start if previous is None else min(previous, read_start)
                 )
             # Resume the next read from the oldest open BEGIN so open transactions are
-            # recaptured; per-table cursors above dedup the resulting re-delivery.
+            # recaptured; per-table cursors above dedup the resulting re-delivery. Without
+            # TIMEOUT, also never advance past the highest BEGIN seen (clamped at
+            # read_start), since an unseen concurrent transaction can still hold changes
+            # below the last COMMIT and down to that BEGIN.
             global_open = min((item.begin_lsn for item in buffer.open.values()), default=None)
+            horizon = _unseen_begin_floor(raw, read_start, timed_out)
+            restart_floor = min((v for v in (global_open, horizon) if v is not None), default=None)
             if global_open is not None:
                 advanced = global_open
             elif timed_out and reached is not None:
@@ -826,6 +855,8 @@ class _SharedCdcShard:
                 # Nothing read: on from where the read started. The restart, which a table
                 # subscribing meanwhile lowered to its floor, stayed the position after it.
                 advanced = read_start
+            if horizon is not None:
+                advanced = min(advanced, horizon)
             # Never advance past the floor of a table this read did not cover. A
             # subscriber that joined (or re-joined after TTL eviction) while the read
             # was in flight lowered shared_restart to its floor; overwriting that here
@@ -841,7 +872,7 @@ class _SharedCdcShard:
             self.read_reach = max(
                 read_start, reached or 0, last_lsn, committed[-1].commit_lsn if committed else 0
             )
-            self._note_open_state(raw, buffer, schema_map, stale, global_open)
+            self._note_open_state(raw, buffer, schema_map, stale, global_open, restart_floor)
             self.schema = dict(schema_map)
             self.min_lsn = min_lsn
             # current_lsn was sampled before the read, which can then reach further, into the
@@ -1385,6 +1416,7 @@ def _wire_view(view: "_SharedCdcSnapshot") -> dict[str, Any]:
         "reached_lsn": view.reached_lsn,
         "read_start_lsn": view.read_start_lsn,
         "open_floor": view.open_floor,
+        "restart_floor": view.restart_floor,
     }
 
 
@@ -1400,6 +1432,7 @@ def _unwire_view(data: dict[str, Any]) -> "_SharedCdcSnapshot":
         reached_lsn=data["reached_lsn"],
         read_start_lsn=data.get("read_start_lsn"),
         open_floor=data.get("open_floor", data["open_begin"]),
+        restart_floor=data.get("restart_floor", data.get("open_floor", data["open_begin"])),
     )
 
 

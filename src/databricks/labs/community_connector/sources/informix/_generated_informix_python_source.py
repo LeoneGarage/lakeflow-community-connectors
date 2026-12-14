@@ -13403,6 +13403,8 @@ def register_lakeflow_source(spark):
         # shown so far, or None: one can still hold changes to this table it hasn't read yet,
         # so a checkpoint's restart stays at or below it (see _read_stream_batch).
         open_floor: int | None = None
+        # Lower bound on a safe restart position: min(open_floor, unseen_begin_floor).
+        restart_floor: int | None = None
 
 
     def _table_id(table: Table) -> int | None:
@@ -13560,6 +13562,21 @@ def register_lakeflow_source(spark):
         return hashlib.sha256(repr(parts).encode("utf-8")).hexdigest()
 
 
+    def _unseen_begin_floor(records, read_start: int, timed_out: bool) -> int | None:
+        # Docstring: Lower bound on the BEGIN LSN of any transaction Informix has not yet
+        # delivered when a poll ends without TIMEOUT, or None once TIMEOUT proved none is left.
+        #
+        # Informix orders BEGINTX and COMMTX only among themselves: a poll ended mid-backlog
+        # (cdc.max.records or a poll bound) after COMMIT C can still have an unseen transaction
+        # whose BEGIN and early DML lie between the highest BEGIN seen and C. Never advance a
+        # restart position past that horizon without a TIMEOUT.
+
+        if timed_out:
+            return None
+        seen = max((_lsn(record) for record in records if _operation(record) == "BEGIN"), default=None)
+        return read_start if seen is None else max(read_start, seen)
+
+
     class _ShardBuffer(deque):
         # Docstring: A table's buffered transactions, with the change records they hold counted
         # (at least one each), for cdc.shared.buffer.max.records.
@@ -13634,6 +13651,7 @@ def register_lakeflow_source(spark):
             # Each table's open floor: that of the last read that took it at least as far as
             # the commits its buffer holds (see ingest).
             self.open_floors: dict[str, int | None] = {}
+            self.restart_floors: dict[str, int | None] = {}
             self.ready = False
             # daemon configuration, set by the first subscriber
             self.reader_factory: Callable[[], Any] | None = None
@@ -13817,6 +13835,7 @@ def register_lakeflow_source(spark):
                 self.examined,
                 self.open_begins,
                 self.open_floors,
+                self.restart_floors,
             ):
                 state.pop(identity, None)
             self.generations[identity] = self.generations.get(identity, 0) + 1
@@ -13898,6 +13917,7 @@ def register_lakeflow_source(spark):
                     reached_lsn=self.reached_lsn if caught_up else None,
                     read_start_lsn=self.read_start_lsn if caught_up else None,
                     open_floor=self.open_floors.get(identity),
+                    restart_floor=self.restart_floors.get(identity),
                 )
 
         def throttled_locked(self) -> bool:
@@ -13947,6 +13967,7 @@ def register_lakeflow_source(spark):
                 self.schema,
                 self.open_begins,
                 self.open_floors,
+                self.restart_floors,
             ):
                 store.pop(identity, None)
             if not self.subscribers:
@@ -13983,7 +14004,9 @@ def register_lakeflow_source(spark):
                         self._evict_locked(identity)  # recomputes the restart
                 return self.shared_restart
 
-        def _note_open_state(self, raw, buffer, schema_map, stale, global_open) -> None:
+        def _note_open_state(
+            self, raw, buffer, schema_map, stale, global_open, restart_floor=None
+        ) -> None:
             # Docstring: Record, for each table the read took to its commits, the transactions
             # it saw open: the BEGIN of each that showed the table a change, and the read's
             # floor (see ingest). Called under the shard's condition.
@@ -14023,6 +14046,7 @@ def register_lakeflow_source(spark):
                 # change; one cut off by the poll can hold more, of any table, past where the
                 # read stopped. The restart a table checkpoints stays below all of them.
                 self.open_floors[identity] = global_open
+                self.restart_floors[identity] = restart_floor
             self.open_floor = global_open
 
         def ingest(
@@ -14097,8 +14121,13 @@ def register_lakeflow_source(spark):
                         read_start if previous is None else min(previous, read_start)
                     )
                 # Resume the next read from the oldest open BEGIN so open transactions are
-                # recaptured; per-table cursors above dedup the resulting re-delivery.
+                # recaptured; per-table cursors above dedup the resulting re-delivery. Without
+                # TIMEOUT, also never advance past the highest BEGIN seen (clamped at
+                # read_start), since an unseen concurrent transaction can still hold changes
+                # below the last COMMIT and down to that BEGIN.
                 global_open = min((item.begin_lsn for item in buffer.open.values()), default=None)
+                horizon = _unseen_begin_floor(raw, read_start, timed_out)
+                restart_floor = min((v for v in (global_open, horizon) if v is not None), default=None)
                 if global_open is not None:
                     advanced = global_open
                 elif timed_out and reached is not None:
@@ -14117,6 +14146,8 @@ def register_lakeflow_source(spark):
                     # Nothing read: on from where the read started. The restart, which a table
                     # subscribing meanwhile lowered to its floor, stayed the position after it.
                     advanced = read_start
+                if horizon is not None:
+                    advanced = min(advanced, horizon)
                 # Never advance past the floor of a table this read did not cover. A
                 # subscriber that joined (or re-joined after TTL eviction) while the read
                 # was in flight lowered shared_restart to its floor; overwriting that here
@@ -14132,7 +14163,7 @@ def register_lakeflow_source(spark):
                 self.read_reach = max(
                     read_start, reached or 0, last_lsn, committed[-1].commit_lsn if committed else 0
                 )
-                self._note_open_state(raw, buffer, schema_map, stale, global_open)
+                self._note_open_state(raw, buffer, schema_map, stale, global_open, restart_floor)
                 self.schema = dict(schema_map)
                 self.min_lsn = min_lsn
                 # current_lsn was sampled before the read, which can then reach further, into the
@@ -14676,6 +14707,7 @@ def register_lakeflow_source(spark):
             "reached_lsn": view.reached_lsn,
             "read_start_lsn": view.read_start_lsn,
             "open_floor": view.open_floor,
+            "restart_floor": view.restart_floor,
         }
 
 
@@ -14691,6 +14723,7 @@ def register_lakeflow_source(spark):
             reached_lsn=data["reached_lsn"],
             read_start_lsn=data.get("read_start_lsn"),
             open_floor=data.get("open_floor", data["open_begin"]),
+            restart_floor=data.get("restart_floor", data.get("open_floor", data["open_begin"])),
         )
 
 
@@ -21259,18 +21292,17 @@ def register_lakeflow_source(spark):
                                     )
                                     if key not in doubt and key not in raw:
                                         raw[key] = [row[name] for name in keys] if key else None
-                    # As the stream restarts: at the oldest open BEGIN, else the last commit.
+                    # As the stream restarts: at the oldest open BEGIN, else capped by seen BEGINs.
+                    horizon = _unseen_begin_floor(records, start, idle)
                     start = open_begin if open_begin is not None else max(start, last_commit)
+                    start = min(start, horizon) if horizon is not None else start
                     if last_commit > target or (idle and (not proof or reached >= target)):
                         break
-                    # The short wait is for proof alone, from the first idle poll: a backlog is
-                    # read to its end first.
+                    # The short wait is for proof alone, from the first idle poll: a backlog runs first.
                     now = time.monotonic()
                     if idle and (quiet or now - began > _INDEX_SCAN_FOLLOW_SECONDS):
                         break
-                    # From the first idle poll since one that brought changes (late ones, on a
-                    # log that hasn't moved, may have more behind them); the log moved, asked
-                    # again a proof interval on.
+                    # From the first idle poll since one with changes; a moved log re-asks after proof.
                     idle_since = (
                         None
                         if not idle
@@ -27865,6 +27897,9 @@ def register_lakeflow_source(spark):
                 records = []
                 budget_records = 0
                 halted = False
+                max_seen_begin = start_lsn
+                lookahead = False
+                horizon_reached = False
                 open_transactions = OpenTransactionRecords()
                 max_transaction_records = int(self.options.get("cdc.max.transaction.records", "100000"))
                 max_poll_records = int(self.options.get("cdc.max.poll.records", "200000"))
@@ -28012,8 +28047,9 @@ def register_lakeflow_source(spark):
                 # native boundary can make progress. An idle open transaction is
                 # still bounded by Informix's TIMEOUT control frame.
                 while (
-                    (budget_records < budget or open_transactions or not passed)
+                    (budget_records < budget or open_transactions or not passed or lookahead)
                     and not halted
+                    and not horizon_reached
                     and empty_reads < 1
                     and not timed_out
                     and not truncated
@@ -28127,8 +28163,6 @@ def register_lakeflow_source(spark):
                             if "tx_id" in record:
                                 tx_records[tx_id] = tx_records.get(tx_id, 0) + 1
                                 tx_bytes[tx_id] = tx_bytes.get(tx_id, 0) + size
-                        if record["op"] not in {"METADATA", "TIMEOUT"}:
-                            budget_records += 1
                         if record["op"] == "COMMIT":
                             # Progress is a commit past the one the poll must read past: those
                             # at or below it were served, and the stream drops them. Counted,
@@ -28139,12 +28173,27 @@ def register_lakeflow_source(spark):
                             passed = passed or int(record["lsn"]) > after
                             if until is not None and int(record["lsn"]) > until:
                                 halted = True
+                        # Count only work past ``after`` toward the soft record budget so a
+                        # restart from an earlier BEGIN does not burn the budget on already-
+                        # served records and stop after a single new transaction.
+                        if passed and record["op"] not in {"METADATA", "TIMEOUT"}:
+                            budget_records += 1
                         if record["op"] == "BEGIN":
+                            begin_lsn_value = int(record["lsn"])
+                            max_seen_begin = max(max_seen_begin, begin_lsn_value)
                             open_transactions.begin(tx_id)
                             held_bytes.pop(tx_id, None)
-                            begins[tx_id] = int(record["lsn"])
+                            begins[tx_id] = begin_lsn_value
                             # A new transaction under a reused ID: only its BEGIN so far.
                             tx_records[tx_id], tx_bytes[tx_id] = 1, size
+                            if lookahead and begin_lsn_value > start_lsn:
+                                # We already finished at least one transaction past ``after``
+                                # and stayed open only so the restart horizon could advance
+                                # past ``start_lsn``. Recording this BEGIN puts it into
+                                # buffer.open (bounding restart safely) without reading the
+                                # new transaction's body in this poll.
+                                horizon_reached = True
+                                break
                         elif record["op"] in _DATA_OPS and not spilling:
                             open_transactions.append(tx_id, int(record["lsn"]))
                             if spill is not None and open_transactions.held(tx_id) > spill.threshold:
@@ -28196,11 +28245,26 @@ def register_lakeflow_source(spark):
                     halted = halted or (
                         seconds is not None and time.monotonic() - poll_started > seconds
                     )
+                    if (
+                        budget_records >= budget
+                        and passed
+                        and not open_transactions
+                        and not (halted or timed_out or truncated or horizon_reached)
+                        and max_seen_begin <= start_lsn
+                    ):
+                        # Every committed transaction in this poll began at or below start_lsn
+                        # (e.g. a single large transaction starting at start_lsn), so closing
+                        # without TIMEOUT would pin the restart horizon back at start_lsn and
+                        # re-read it whole on the next poll. Read ahead to the next BEGIN past
+                        # start_lsn (or TIMEOUT).
+                        lookahead = True
                 # A poll that reached cdc.max.records with every transaction complete stops on
                 # purpose, so its last cdc.read.bytes read can end inside the next record. Like a
                 # truncated poll, it leaves that partial frame for the next poll, which
                 # replays from the last complete transaction.
-                stopped_at_budget = budget_records >= budget and not open_transactions and passed
+                stopped_at_budget = horizon_reached or (
+                    budget_records >= budget and not open_transactions and passed
+                )
                 if parser.buffered_bytes and not (
                     timed_out or truncated or stopped_at_budget or halted
                 ):
@@ -35294,6 +35358,9 @@ def register_lakeflow_source(spark):
                 )
                 # A shard's open BEGIN is this table's; its restart floor is every table's.
                 open_floor = shared_view.open_floor
+                restart_floor = (
+                    open_floor if shared_view.restart_floor is None else shared_view.restart_floor
+                )
             elif (past_step and replay_stop is None) or (
                 replay_stop is not None and replay_stop <= int(checkpoint["commit_lsn"])
             ):
@@ -35306,7 +35373,7 @@ def register_lakeflow_source(spark):
                 # schema) has no transaction to read either: none commits after its start and
                 # at or before its stop.
                 committed, caught_up, open_begin, reached = [], False, None, None
-                open_floor = None
+                open_floor = restart_floor = None
             else:
                 # A replay of a step that read changes reads its committed range, every change
                 # of which was committed while the step's generation was live. It captures with
@@ -35328,8 +35395,10 @@ def register_lakeflow_source(spark):
                 )
                 table = self._refresh_table_schema(table, fingerprint)
                 committed, caught_up, open_begin, reached = _transaction_batch(raw_records)
-                # A direct read captures this table alone: its open transactions are its own.
+                # Without TIMEOUT, cap restart at the highest BEGIN seen (see _unseen_begin_floor).
                 open_floor = open_begin
+                horizon = _unseen_begin_floor(raw_records, restart, reached is not None)
+                restart_floor = min((v for v in (open_floor, horizon) if v is not None), default=None)
             recovered = self._drop_scanned_changes(
                 table, checkpoint, options, _recover(committed, checkpoint), reached
             )
@@ -35491,8 +35560,8 @@ def register_lakeflow_source(spark):
                 # On a shard, a transaction left open may not have shown this table its changes
                 # yet: the floor counts every open one.
                 unprocessed = [tx.begin_lsn for tx in recovered[consumed:]]
-                if open_floor is not None:
-                    unprocessed.append(open_floor)
+                if restart_floor is not None:
+                    unprocessed.append(restart_floor)
                 oldest = min(unprocessed, default=None)
                 if oldest is not None and oldest < int(end["begin_lsn"]):
                     end = {**end, "begin_lsn": str(oldest)}
