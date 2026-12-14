@@ -2753,6 +2753,64 @@ class DatetimeChunkCastTests(unittest.TestCase):
             with self.subTest(end=end):
                 self.assertIsNone(datetime_order_preserving_cast("c", end))
 
+    def test_a_partial_datetime_takes_only_a_qualifier_a_datetime_has(self):
+        # The SQL literal built for a keyset bound took any qualifier the catalog gave:
+        # YEAR TO an odd code dropped a field, and a FRACTION start rendered SQL Informix
+        # refuses.
+        from databricks.labs.community_connector.sources.informix.sqli_codec import (
+            _partial_datetime_sql,
+        )
+
+        for value, qualifier in (
+            ("YEAR=2024:MONTH=05:DAY=15", 0x0005),
+            ("FRACTION(3)=123", 0x0C0D),
+            ("DAY=15", 0x0402),
+        ):
+            with self.subTest(qualifier=hex(qualifier)), self.assertRaises(ValueError):
+                _partial_datetime_sql(value, qualifier)
+        self.assertEqual(
+            _partial_datetime_sql("YEAR=2024:MONTH=05:DAY=15", 0x0004),
+            "DATETIME(2024-05-15) YEAR TO DAY",
+        )
+
+    def test_a_tuple_with_an_impossible_datetime_qualifier_is_a_protocol_error(self):
+        # Its width came from the CDC decoder's sizing, whose ValueError left the read
+        # unretried, where every other malformed descriptor is a SqliProtocolError.
+        varchar = ResultColumn("v", 0, 13, 0, 10)
+        malformed = ResultColumn("t", 11, 10, 0x0203, 0)  # MONTH TO an odd code
+        for variable, columns in ((True, (varchar, malformed)), (False, (malformed,))):
+            with self.subTest(variable=variable):
+                client = InformixSqliClient("host", 9088, "db", "user", "password")
+                payload = (b"\x01a" if variable else b"") + b"\x00" * 8
+                client._input = io.BytesIO(
+                    struct.pack(">hi", 0, len(payload)) + payload + b"\x00" * (len(payload) & 1)
+                )
+                description = ResultDescription(0, 1, len(payload), columns)
+                with self.assertRaises(SqliProtocolError):
+                    client._read_tuple(description, variable_layout=variable)
+
+    def test_a_padded_varchar_shorter_than_its_width_is_a_protocol_error(self):
+        # Under padVarchar a fixed-layout VARCHAR has its full width: a row cut inside its
+        # padding decoded as the characters there were.
+        client = InformixSqliClient("host", 9088, "db", "user", "password")
+        client.pad_varchar = True
+        payload = b"\x02ab\x00"
+        client._input = io.BytesIO(struct.pack(">hi", 0, len(payload)) + payload)
+        description = ResultDescription(0, 1, 11, (ResultColumn("v", 0, 13, 0, 10),))
+        with self.assertRaises(SqliProtocolError):
+            client._read_tuple(description, variable_layout=False)
+
+    def test_a_session_ended_during_a_large_object_read_is_a_lost_connection(self):
+        # SQ_EXIT is the server ending the session: elsewhere a SqliTransportError, during
+        # LODATA an unexpected message.
+        client = InformixSqliClient("host", 9088, "db", "user", "password")
+        client._input = io.BytesIO(struct.pack(">h", SQ_EXIT))
+        client._output = io.BytesIO()
+        client._socket = Mock()
+        client.state = ConnectionState.DATABASE_OPEN
+        with self.assertRaises(SqliTransportError):
+            client.read_lodata(1, 10)
+
     def test_contiguous_qualifiers_produce_fixed_width_casts(self):
         # (packed qualifier, expected CHAR width) for the column's own range.
         # Widths are the canonical zero-padded text length: YEAR..SECOND ->

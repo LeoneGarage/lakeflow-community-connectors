@@ -15,6 +15,7 @@ import random
 import re
 import tempfile
 import time
+import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from unittest import mock
@@ -405,6 +406,27 @@ class UnsupportedColumnTests(_TableOptionTestCase):
         self.assertEqual(bridge.change_reads[-1][0][0]["columns"], ["id", "value"])
         self.assertEqual([(row["id"], "extra" in row) for row in rows], [(3, False)])
 
+    def test_a_retyped_column_excluded_as_well_still_needs_a_full_refresh(self):
+        # exclude_columns runs before unsupported columns are left out, so a column
+        # retyped to one the connector can't read and excluded as well was taken for a
+        # dropped one (376 without the exclusion), and a wildcard key shrank without it.
+        bridge = _ProjectingBridge()
+        base = {"primary.keys": "*"}
+        _connector, checkpoint = self.stream(bridge, base)
+        bridge.tables[0]["columns"][2] = {
+            "name": "extra",
+            "type_name": "TEXT",
+            "nullable": True,
+            "cdc_supported": False,
+        }
+        bridge.now = 200
+        bridge.changes = [{"op": "TIMEOUT", "lsn": 200}]
+        later = self.connector(bridge)  # a new update, which may shrink a wildcard key
+        later.set_registration_scope(f"{uuid.UUID(int=77)}_@_{uuid.UUID(int=78)}")
+        with self.assertRaisesRegex(InformixError, "can't read: extra"):
+            options = {**base, "exclude_columns": "extra"}
+            list(later.read_table("app.orders", checkpoint, options)[0])
+
     def test_every_unsupported_type_is_left_out(self):
         for type_name, length in (
             ("BYTE", None),
@@ -584,6 +606,16 @@ class RowFilterTests(_TableOptionTestCase):
             "(extra >= 8) AND ((value = 'it''s') OR (value IS NOT NULL)) AND (NOT (id <> 1.5))",
         )
         self.assertEqual(self.filtered_table(table.row_filter).row_filter, table.row_filter)
+
+    def test_a_float_literal_goes_to_informix_in_its_shortest_exponent_form(self):
+        # From the filter's canonical text, 1e125 is a 126-digit whole number: sent with a
+        # 126-digit mantissa, where 1e+125 says the same.
+        raw = _wide_table()
+        raw["columns"][2]["type_name"] = "FLOAT"
+        for text, literal in (("extra > 1e125", "1e+125"), ("extra = 2000", "2e+3")):
+            with self.subTest(text=text):
+                sql = informix_module._row_filter_sql(self.filtered_table(text, raw))
+                self.assertTrue(sql.rstrip(")").endswith(" " + literal), sql)
 
     def test_invalid_filters_fail(self):
         float_table = _wide_table()

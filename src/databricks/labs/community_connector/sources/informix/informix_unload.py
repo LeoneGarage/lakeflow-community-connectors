@@ -1260,10 +1260,12 @@ def _selection_cleanup_only(previous: Table, current: Table) -> bool:
 
     before, after = previous.column_selection, current.column_selection
     catalog = {column.name: column for column in current.catalog_columns or current.columns}
+    ingested = {column.name for column in previous.columns if not _unsupported_column(column)}
 
     def needless(name: str) -> bool:
+        # A column it ingested and can't read now is no such name: excluding it is a retype.
         column = catalog.get(name)
-        return column is None or _unsupported_column(column)
+        return column is None or (_unsupported_column(column) and name not in ingested)
 
     if before is None or after is None:
         selection = before or after

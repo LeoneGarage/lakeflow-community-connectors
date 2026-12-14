@@ -193,6 +193,11 @@ class _BridgeSessionMixin:
                     # A setup command the server ended the session after (SQ_EXIT): a lost
                     # connection, not one ready.
                     raise SqliTransportError("Informix ended the SQLI session during setup")
+                if lease_lost is not None and lease_lost.is_set():
+                    # Lost while it connected: the session it opened is outside
+                    # max.concurrent.connections, and the poisoning waited behind this lock.
+                    # 12: Informix connection-capacity lease was lost before the SQLI operation
+                    raise ConnectionCapacityUnavailable(_m(12))
                 self._connected = True
             except Exception:
                 # The session may be open already: a check after the login failed. Not
@@ -251,6 +256,12 @@ class _BridgeSessionMixin:
         connect = getattr(self.transport, "connect", None)
         if connect:
             connect()
+        lease_lost = self.__dict__.get("_connection_lease_lost")
+        if lease_lost is not None and lease_lost.is_set():
+            # The lease went while the login ran: no setup statement on a session outside
+            # max.concurrent.connections (_ensure_connected closes it).
+            # 12: Informix connection-capacity lease was lost before the SQLI operation
+            raise ConnectionCapacityUnavailable(_m(12))
         self._check_database_locale()
         # Whether each operation's transaction is the bridge's to end (_end_ansi_transaction):
         # known only to a snapshot's before, which a shard leader's reader never reads.
@@ -807,16 +818,20 @@ class _BridgeSessionMixin:
         renewed = time.monotonic() if claimed_at is None else claimed_at
         # Where the lease runs out, for the poisoning's wait (_poison_connection_slot_lease).
         self._slot_lease_deadline = renewed + _CONNECTION_SLOT_LEASE_SECONDS
-        wait = _CONNECTION_SLOT_HEARTBEAT_SECONDS
+        # The first a heartbeat after the claim began, as each later one is timed.
+        wait = max(0.0, renewed + _CONNECTION_SLOT_HEARTBEAT_SECONDS - time.monotonic())
         try:
             while not stop.wait(wait):
                 wait = _CONNECTION_SLOT_HEARTBEAT_SECONDS
                 try:
                     if connection is None or connection.closed:
-                        # No longer than the lease has left, or a connect waiting out its
-                        # own timeout outlived it.
+                        # No longer than the lease has left less the renewal's own time,
+                        # up to a heartbeat (its socket timeout), or a connect waiting out
+                        # its timeout and the renewal after it outlived the lease.
                         left = _CONNECTION_SLOT_LEASE_SECONDS - (time.monotonic() - renewed)
-                        connection = self._lakebase().connect(timeout=max(1.0, left))
+                        connection = self._lakebase().connect(
+                            timeout=max(1.0, left - _CONNECTION_SLOT_HEARTBEAT_SECONDS)
+                        )
                     # Taken before the renewal, so work done during it counts at the next.
                     progressed = getattr(self, "_slot_progressed", False)
                     self._slot_progressed = False
@@ -864,6 +879,19 @@ class _BridgeSessionMixin:
                         )
                         report_lease_lost()
                         return
+                    # Again no later than that last renewal still in time: a failure just
+                    # short of it slept a whole heartbeat, and the try after it began as the
+                    # lease ran out.
+                    wait = max(
+                        1.0,
+                        min(
+                            _CONNECTION_SLOT_HEARTBEAT_SECONDS,
+                            renewed
+                            + _CONNECTION_SLOT_LEASE_SECONDS
+                            - _CONNECTION_SLOT_HEARTBEAT_SECONDS
+                            - now,
+                        ),
+                    )
                     # 23: Informix Lakebase slot renewal failed; will retry
                     logging.getLogger(__name__).debug(_m(23), exc_info=True)
         finally:
@@ -999,9 +1027,15 @@ class _BridgeSessionMixin:
                 if superseded():
                     # Released while this waited for the operation lock: release_connection
                     # closed the transport and cleared the loss, unless it ran before the loss
-                    # was set. A slot held now is a later read's, its transport too.
-                    if lease_lost is not None and getattr(self, "_lakebase_slot", None) is None:
-                        lease_lost.clear()
+                    # was set. A slot held now is a later read's, its transport too. A loss
+                    # an operation in flight has yet to see is a later lease's (see below).
+                    with getattr(self, "_lease_signal_lock", None) or contextlib.nullcontext():
+                        if (
+                            lease_lost is not None
+                            and getattr(self, "_lakebase_slot", None) is None
+                            and not self.__dict__.get("_lease_loss_unseen")
+                        ):
+                            lease_lost.clear()
                     return
                 # 26: Informix connection-slot lease renewal failed persistently; closing SQLI
                 # transport after the active operation exits
@@ -1039,7 +1073,8 @@ class _BridgeSessionMixin:
                         lease_lost.clear()
 
     @classmethod
-    def _remove_connection_slot_tree(cls, path: str) -> None:
+    def _remove_connection_slot_tree(cls, path: str, *, empty_only: bool = False) -> None:
+        # ``empty_only``: a directory only if it is empty (ENOTEMPTY otherwise).
         parent, name = os.path.split(path)
         parts = os.path.normpath(path).split(os.sep)
         if len(parts) >= 5 and parts[1] == "Volumes":
@@ -1053,7 +1088,8 @@ class _BridgeSessionMixin:
             if not stat.S_ISDIR(info.st_mode):
                 os.unlink(name, dir_fd=descriptor)
                 return
-            _remove_candidate_tree_at(descriptor, name)
+            if not empty_only:
+                _remove_candidate_tree_at(descriptor, name)
             os.rmdir(name, dir_fd=descriptor)
         finally:
             os.close(descriptor)

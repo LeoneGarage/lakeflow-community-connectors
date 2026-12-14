@@ -35,6 +35,7 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _PIPELINE_SCOPE,
     _SHARED_STATE_WAIT_SECONDS,
     InformixError,
+    _exposed_key,
     _m,
     _split_identity,
     _sql_identifier,
@@ -714,18 +715,23 @@ class _SchemaMixin:
         cache_key = (scope, table.identity)
         # A reader that only looks the boundary up (a delete reader's resnapshot) reads it
         # each time: given the one this process's owner had kept, below the log by then, it
-        # ended there at every batch, and dropped a floor published past it since.
-        if not owner or cache_key not in self._snapshot_high_water:
+        # ended there at every batch, and dropped a floor published past it since. The
+        # owner's is kept for the table as it was, and checked again: a retry here paired it
+        # with the table changed since (316 read fresh), or published it below the log (310).
+        fingerprint = _schema_fingerprint(table)
+        kept = self._snapshot_high_water.get(cache_key)
+        if not owner or kept is None or kept[1] != fingerprint:
             shared = self._shared_table_lsn(table, owner=owner, wait=wait, scope=scope)
             if shared is None:
                 return None
             value, schema_id = shared
             self._check_boundary_kept(value)
             self._snapshot_schema_ids[cache_key] = schema_id
-            if not owner:
-                return value
-            self._snapshot_high_water[cache_key] = value
-        return self._snapshot_high_water[cache_key]
+            if owner:
+                self._snapshot_high_water[cache_key] = (value, fingerprint)
+            return value
+        self._check_boundary_kept(kept[0])
+        return kept[0]
 
     def _check_boundary_kept(self, value: int) -> None:
         # Docstring: Refuse a boundary outside the log Informix keeps.
@@ -1093,7 +1099,7 @@ class _SchemaMixin:
     def _upsert_channel_start_exists(self, table_name: str, table_options: dict[str, str]) -> bool:
         # Docstring: Check current-scope delete coordination without opening Informix.
 
-        exposed = table_options.get("qualified_source_table", table_name)
+        exposed = _exposed_key(table_options.get("qualified_source_table", table_name))
         # Preserve eager configuration/schema failures. Registration commonly
         # leaves the table in this process-local cache, so validation here costs
         # no source connection. An explicitly append-only table (per table or for the

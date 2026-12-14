@@ -32,6 +32,25 @@ from informix_test_support import (
 class DeletesContractTests(LakeflowContractCase):
     """The contract suite's tests of deletes: run against the in-memory bridge."""
 
+    def test_a_floor_the_read_moved_to_keeps_its_own_seed(self):
+        # A seeded checkpoint that expired and took up a newer resnapshot floor ended on
+        # that floor's seed, which the incoming one then replaced: its replay was no longer
+        # known for one emitting nothing, and once the old seed aged out it rewound (291).
+        connector = self.connector(FakeBridge())
+        old = f"{uuid.UUID(int=21)}_@_{uuid.UUID(int=10)}"
+        new = f"{uuid.UUID(int=21)}_@_{uuid.UUID(int=11)}"
+        start = {**_stream_offset(160), "floor_seed": old, "pipeline_scope": old}
+        unmarked = {key: value for key, value in start.items() if key != "floor_seed"}
+        moved = {**_stream_offset(170), "floor_seed": new}
+        with (
+            mock.patch.object(connector, "_confirmed_floor_seed", return_value=(unmarked, old)),
+            mock.patch.object(
+                connector, "_read_table_deletes_from", return_value=(iter(()), moved)
+            ),
+        ):
+            _, end = connector._read_table_deletes("app.orders", start, {})
+        self.assertEqual(end["floor_seed"], new)
+
     def test_a_staging_transport_that_failed_to_resolve_is_resolved_again(self):
         # Left resolved with no Files API after a failed first mint, every later call of the
         # reader staged over FUSE: snapshot.staging.transport=rest, which refuses FUSE, too.

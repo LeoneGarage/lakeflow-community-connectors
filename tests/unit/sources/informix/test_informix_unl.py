@@ -609,6 +609,20 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
                 with self.assertRaisesRegex((InformixError, ValueError), message):
                     list(connector.read_table("app.orders", {}, options)[0])
 
+    def test_a_snapshot_filter_the_table_refuses_fails_before_the_boundary_is_published(self):
+        # Checked only as an extract's splits were planned: the boundary, the delete floor
+        # and the upsert start were published first, for a read that could not run.
+        source = self._source(self._FIVE_RECORDS)
+        connector = self.connector(FakeBridge(), registration_scope="filter-before-pin")
+        options = {"snapshot.source": source, "snapshot.filter": "missing = 1"}
+        table = connector._table("app.orders", options)
+        with (
+            mock.patch.object(connector, "_publish_snapshot_boundary") as published,
+            self.assertRaisesRegex((InformixError, ValueError), "does not have or does not"),
+        ):
+            connector._pin_unl_boundary(table, options, connector._pipeline_scope())
+        published.assert_not_called()
+
     def test_a_snapshot_filter_changed_while_an_extract_is_served_fails(self):
         # Each batch of an extract applies snapshot.filter as the options name it then: one
         # changed while the extract was served landed its rows partly under each, silently.

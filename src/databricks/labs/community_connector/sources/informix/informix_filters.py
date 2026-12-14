@@ -916,8 +916,13 @@ def _row_filter_sql(table: Table, text: str | None = None) -> str | None:
     def literal(value: tuple, column: Column) -> str:
         kind, item = value
         if kind == "number":
-            # A FLOAT's in the exponent form the comparisons were checked in on Informix.
-            return format(item, "e" if _row_filter_kind(column) in _FLOAT_KINDS else "f")
+            # A FLOAT's in the exponent form the comparisons were checked in on Informix,
+            # normalized: from its canonical text, 1e125 had a 126-digit mantissa.
+            if _row_filter_kind(column) not in _FLOAT_KINDS:
+                return format(item, "f")
+            with localcontext() as context:
+                context.prec = max(200, len(item.as_tuple().digits))
+                return format(item.normalize(), "e")
         if kind == "string":
             return "'" + item.replace("'", "''") + "'"
         if kind == "bool":

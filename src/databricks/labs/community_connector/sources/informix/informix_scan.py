@@ -28,6 +28,7 @@ from databricks.labs.community_connector.sources.informix.informix_keys import (
     _snapshot_scan_value,
 )
 from databricks.labs.community_connector.sources.informix.informix_offsets import (
+    _schema_transition_retry_count,
     _validated_offset,
     _with_backlog_streak,
 )
@@ -80,6 +81,18 @@ def _key_directions(value) -> tuple[bool, ...]:
     return directions if any(directions) else ()
 
 
+def _dropped_chunk_end(end: dict, incremental: dict, checkpoint: dict) -> dict:
+    # Docstring: The end of an incremental step whose chunk went back for a changed layout:
+    # marked a backlog, so the next batch comes at once, and never the step's start. With
+    # the streak at its cap and nothing read, it was the start, and an AvailableNow update
+    # took it for the stream's end and finished with the copy undone.
+
+    reached = _with_backlog_streak({**end, "incremental": incremental}, checkpoint, True)
+    if reached == checkpoint:
+        reached["schema_transition_retry_count"] = _schema_transition_retry_count(checkpoint) + 1
+    return reached
+
+
 class _ScanMixin:
     # Docstring: Incremental chunks, snapshots, and the index-ordered scan's progress files.
 
@@ -121,9 +134,7 @@ class _ScanMixin:
             # schema: a chunk read now would land rows under columns that are not current.
             # A replay reads the chunk its batch read, under the live layout, to the cursor
             # Spark logged (none past a metadata-only step, whose cursor did not move).
-            return iter(output), _with_backlog_streak(
-                {**end, "incremental": incremental}, checkpoint, True
-            )
+            return iter(output), _dropped_chunk_end(end, incremental, checkpoint)
         table = live
         # A replay repeats a batch an earlier update logged, its change-log range and copy
         # chunk alike, so it reads with the bound that batch had: the change log it repeats
@@ -183,9 +194,7 @@ class _ScanMixin:
                 # lost the new value. The chunk goes back, its cursor where it was, and the
                 # next batch takes the step and reads it under the new layout. A chunk an
                 # exact copy staged is staged again then (_copy_chunk).
-                return iter(output), _with_backlog_streak(
-                    {**end, "incremental": incremental}, checkpoint, True
-                )
+                return iter(output), _dropped_chunk_end(end, incremental, checkpoint)
             incremental = read
             output.extend(chunk_rows)
         # A copy that follows the stream keeps its block until its last window is closed in

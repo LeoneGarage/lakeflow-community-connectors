@@ -1501,6 +1501,13 @@ class LakebaseStateRecordTests(unittest.TestCase):
             )
         self.assertEqual(lakebase_state.read_state_record(self.connection, "ns", "other"), {"v": 1})
 
+    def test_a_reset_of_no_channel_changes_no_run(self):
+        # An empty channel list made each matching record NULL (jsonb_object_agg of
+        # nothing), which its NOT NULL column refuses.
+        connection = mock.MagicMock()
+        self.assertEqual(lakebase_state.reset_spill_runs(connection, "ns", "prefix", [], 10), 0)
+        connection.cursor.assert_not_called()
+
     def test_a_spilled_runs_commit_merges_in_and_a_rollback_deletes_it(self):
         # The poll that sees the COMMIT adds its LSN without touching the channels already
         # marked; a ROLLBACK deletes the run's record, and only a spilled run's.
@@ -1805,6 +1812,34 @@ class LakebaseProjectNamingTests(unittest.TestCase):
         state._api_client = mock.Mock(side_effect=AssertionError("must not list projects"))
 
         self.assertEqual(len(lakebase_state.unused_projects(state, 90, delete=True)), 0)
+
+    def test_a_delete_the_server_failed_is_no_project_deleted(self):
+        # The delete's operation finished with an error: taken for one still going on past
+        # the wait, the project was reported deleted, there with its state.
+        state = lakebase_state.LakebaseState({}, "current")
+        api = mock.MagicMock()
+        api.request.side_effect = [
+            {"projects": [{"name": "projects/informix-state-old"}]},
+            {"name": "operations/delete"},
+        ]
+        api.await_operation.side_effect = lakebase_state.LakebaseOperationFailed(
+            "operation failed: quota exceeded"
+        )
+        state._api_client = mock.Mock(return_value=api)
+        connection = mock.MagicMock()
+        _answer_sweep_queries(connection.cursor.return_value.__enter__.return_value)
+        state._open = mock.Mock(return_value=connection)
+        state._admin_user = mock.Mock(return_value="admin")
+        with (
+            mock.patch.object(
+                lakebase_state,
+                "_endpoint_facts",
+                return_value={"endpoint": "endpoint", "host": "host"},
+            ),
+            mock.patch.object(lakebase_state, "generate_credential", return_value="token"),
+            mock.patch.object(lakebase_state.time, "time", return_value=100_000_000),
+        ):
+            self.assertEqual(lakebase_state.unused_projects(state, 90, delete=True), [])
 
     def test_a_project_listing_that_fails_fails_the_sweep(self):
         # Run by the cleanup tool, which says so, rather than skipped as on a reader's path.
@@ -2853,11 +2888,11 @@ class LakebaseProjectCreationTests(unittest.TestCase):
             [mock.call({"name": "operations/purge"}), mock.call({"done": True})]
         )
 
-    def test_a_tombstones_purge_is_sent_once_and_again_only_on_a_tombstone(self):
-        # A purge retried after a timeout (the first may have done its work) went out seconds
-        # later, by when another process could have purged the tombstone and made the
-        # project again: DELETE ?purge=true then took that live project, and every state
-        # record in it, with it.
+    def test_a_tombstones_purge_is_sent_once(self):
+        # A purge sent again (after a timeout, the first may have done its work; or at each
+        # poll while the tombstone stayed) went out by when another process could have
+        # purged the tombstone and made the project again: DELETE ?purge=true then took
+        # that live project, and every state record in it, with it.
         sent = []
         tombstone = {"name": "projects/proj", "delete_time": "2026-08-10T06:51:32Z"}
         gets = iter([tombstone, tombstone, {"name": "projects/proj"}])
@@ -2886,8 +2921,30 @@ class LakebaseProjectCreationTests(unittest.TestCase):
             ),
         ):
             lakebase_state.ensure_project(api, "proj")
-        # Each DELETE right after a GET that showed the tombstone; none once it was gone.
-        self.assertEqual(sent, ["GET", "DELETE", "GET", "DELETE", "GET"])
+        # The one DELETE right after the GET that showed the tombstone; then only polls.
+        self.assertEqual(sent, ["GET", "DELETE", "GET", "GET"])
+
+    def test_a_project_made_again_while_a_tombstone_is_polled_is_not_purged(self):
+        # Another process's purge done and its project made between this one's polls: a
+        # purge sent at each poll landed on that live project.
+        sent, project = [], {"state": "tombstone"}
+        tombstone = {"name": "projects/proj", "delete_time": "2026-08-10T06:51:32Z"}
+
+        def request(method, path, **_kwargs):
+            sent.append(method)
+            if method == "DELETE":
+                raise AssertionError(f"purge sent while polling: {project['state']}")
+            if project["state"] == "tombstone":
+                project["state"] = "live"  # made again before the next request
+                return tombstone
+            return {"name": "projects/proj"}
+
+        api = mock.Mock(request=mock.Mock(side_effect=request))
+        with mock.patch.object(lakebase_state.time, "sleep"):
+            self.assertEqual(
+                lakebase_state._purged_project(api, "proj", None), {"name": "projects/proj"}
+            )
+        self.assertEqual(sent, ["GET", "GET"])
 
     def test_a_failed_creation_is_not_taken_for_a_concurrent_one(self):
         # The creation's operation failed while the project it left is visible: its error,
@@ -3770,6 +3827,24 @@ class StagingCredentialProviderTests(unittest.TestCase):
             provider.bearer()
         self.assertEqual(raised.exception.status_code, 401)
         self.assertTrue(provider.rejected)
+
+    def test_a_token_past_its_lifetime_is_not_handed_out_while_its_retry_waits(self):
+        # A refresh that failed within a minute of the token's end put the next try past
+        # it, and until then the token was handed out, run out, its lifetime unchecked.
+        api = _StagingTokenApi()
+        now = {"t": 0.0}
+        provider, _ = self._provider(api, clock=lambda: now["t"], lifetime_seconds=1000)
+        self.assertEqual(provider.bearer(), "dapi-1")
+        api.dead_credentials.update({"mint-1", "bootstrap-token"})
+        now["t"] = 980.0
+        self.assertEqual(provider.bearer(), "dapi-1")  # still in its lifetime
+        tries = len(api.create_tokens) + len(api.minter_tokens)
+        now["t"] = 1001.0
+        with self.assertRaises(lakebase_state.WorkspaceHttpError) as raised:
+            provider.bearer()
+        self.assertEqual(raised.exception.status_code, 401)
+        # Refused, not tried again before its minute: every Files API call asks.
+        self.assertEqual(len(api.create_tokens) + len(api.minter_tokens), tries)
 
     def test_a_rejected_token_is_replaced_through_the_minting_token(self):
         api = _StagingTokenApi()

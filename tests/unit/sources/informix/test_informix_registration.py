@@ -612,6 +612,18 @@ class RegistrationContractTests(LakeflowContractCase):
             self.assertEqual(context["scope"], scope)
             self.assertEqual(workspace["token"], "driver-token")
 
+    def test_a_replayed_resnapshot_seed_from_an_expired_checkpoint_emits_nothing(self):
+        # An expired delete checkpoint, positional and unseeded, started again at the
+        # resnapshot floor: the batch emitted nothing and ended on the floor's seed. Its
+        # replay read again, with a data-loss warning, as the start's missing seed was
+        # taken for the end's own.
+        seed = f"{uuid.UUID(int=1)}_@_{uuid.UUID(int=2)}"
+        self.assertTrue(
+            informix_module._range_emits_nothing(
+                _stream_offset(100), {**_stream_offset(150), "floor_seed": seed}
+            )
+        )
+
     def test_an_index_scan_whose_staged_pages_are_gone_is_not_taken_up(self):
         # Its record was taken up while a page it names was gone: the resume then refused it
         # and the scan began again under the earlier update's scope, beside the pages left

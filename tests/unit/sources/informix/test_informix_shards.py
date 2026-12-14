@@ -972,6 +972,133 @@ class SharedCdcShardTests(unittest.TestCase):
         self.assertEqual(shard.read_after(self._schema_map()), 30)
         self.assertIsNone(shard.read_after({"demo:app.gone": late}))
 
+    def test_a_floor_its_buffer_covers_keeps_the_tables_buffer(self):
+        # A consumer's floor is lowered to the BEGIN of a sibling's open transaction. The
+        # floor going back restarted the table though its buffer was covered from below
+        # it: buffer gone, the table read directly, and back on the shard the next batch,
+        # every other batch while the transaction stayed open.
+        shard = _SharedCdcShard()
+        capture_a, capture_b = (_capture_descriptor(t) for t in (self.table_a, self.table_b))
+        shard.subscribe(self.id_a, self.table_a, capture_a, 1100, 1100, "a")
+        shard.subscribe(self.id_b, self.table_b, capture_b, 2000, 2000, "b")
+        raw = [
+            {"op": "BEGIN", "tx_id": 1, "lsn": 1100},
+            {
+                "op": "INSERT",
+                "tx_id": 1,
+                "lsn": 1101,
+                "table": self.table_a.identity,
+                "row": {"id": 1, "value": "a"},
+            },
+            {"op": "BEGIN", "tx_id": 2, "lsn": 2090},
+            {
+                "op": "INSERT",
+                "tx_id": 2,
+                "lsn": 2095,
+                "table": self.table_b.identity,
+                "row": {"id": 9, "value": "z"},
+            },
+            {"op": "COMMIT", "tx_id": 2, "lsn": 2100},
+            {"op": "BEGIN", "tx_id": 3, "lsn": 2120},
+            {
+                "op": "INSERT",
+                "tx_id": 3,
+                "lsn": 2125,
+                "table": self.table_b.identity,
+                "row": {"id": 10, "value": "y"},
+            },
+            {"op": "COMMIT", "tx_id": 3, "lsn": 2150},
+            {"op": "TIMEOUT", "lsn": 2200},
+        ]
+        schema_map = {self.id_a: self.table_a, self.id_b: self.table_b}
+        shard.ingest(raw, schema_map, 1, 2300, 1100, {self.id_a: capture_a, self.id_b: capture_b})
+        view = shard.poll(self.id_b, self.table_b, capture_b, 2000, 2000, "b")
+        self.assertEqual(view.open_floor, 1100)
+        # Its next batch: checkpoint at the commit, floor at the sibling's open BEGIN.
+        later = shard.poll(self.id_b, self.table_b, capture_b, 2100, 1100, "b")
+        self.assertEqual([tx.commit_lsn for tx in later.committed], [2150])
+        self.assertEqual(shard.subscribers[self.id_b]["covered_from"], 1100)
+        # A floor below what the buffer covers still starts the table over.
+        self.assertIsNone(shard.poll(self.id_b, self.table_b, capture_b, 2100, 1000, "b"))
+
+    def test_a_table_started_over_after_a_read_began_gets_none_of_it(self):
+        # What a read wrote and served for a table was decided as it went: a spilled run
+        # another channel had finished was not written, its pages gone. Started over
+        # before the read's end (its delete flow sent back below it, the runs reset), the
+        # table was offered the page-less run, and every read of it failed (221).
+        shard = _SharedCdcShard()
+        capture = _capture_descriptor(self.table_a)
+        shard.subscribe(self.id_a, self.table_a, capture, 6000, 6000)
+        generations = {self.id_a: shard.generations.get(self.id_a, 0)}  # as the read begins
+        shard.subscribe(self.id_a, self.table_a, capture, 1000, 1000)  # sent back meanwhile
+        raw = [
+            {"op": "BEGIN", "tx_id": 7, "lsn": 1000},
+            {
+                "op": "INSERT",
+                "tx_id": 7,
+                "lsn": 4000,
+                "table": self.table_a.identity,
+                "row": {"id": 1, "value": "x"},
+            },
+            {"op": "COMMIT", "tx_id": 7, "lsn": 5000},
+            {"op": "TIMEOUT", "lsn": 5100},
+        ]
+        shard.ingest(
+            raw,
+            {self.id_a: self.table_a},
+            1,
+            6000,
+            1000,
+            {self.id_a: capture},
+            generations=generations,
+        )
+        self.assertEqual(list(shard.buffers.get(self.id_a, ())), [])
+        self.assertIsNone(shard.snapshot(self.id_a, 1000))
+
+    def test_the_daemon_takes_the_tables_places_before_its_read(self):
+        # The generation a read is judged by is the one before the read: a table started
+        # over during it is stale for it.
+        shard = self._shard_with_two_tables()
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        capture = _capture_descriptor(self.table_a)
+        shard.subscribe(self.id_a, self.table_a, capture, 200, 200)
+
+        class Stop(BaseException):
+            pass
+
+        test = self
+
+        class Reader:
+            _bridge = types.SimpleNamespace(minimum_lsn=lambda: 1, current_lsn=lambda: 500)
+
+            def _read_changes_with_reconnect(self, captures, restart, *_args, table, after=None):
+                # The consumer of table a goes back below its checkpoint mid-read.
+                shard.subscribe(test.id_a, test.table_a, capture, 50, 50)
+                return [{"op": "TIMEOUT", "lsn": 200}]
+
+            def close(self):
+                pass
+
+        shard.reader_factory = Reader
+        seen = {}
+        ingest = shard.ingest
+
+        def recorded(*args, **kwargs):
+            seen.update(kwargs.get("generations") or {})
+            return ingest(*args, **kwargs)
+
+        with (
+            mock.patch.object(
+                informix_module, "_shard_schema_map", return_value=(self._schema_map(), [])
+            ),
+            mock.patch.object(shard, "ingest", side_effect=recorded),
+            mock.patch.object(shard.condition, "wait", side_effect=Stop),
+            self.assertRaises(Stop),
+        ):
+            informix_module._run_shared_cdc_shard(shard, None)
+        self.assertLess(seen[self.id_a], shard.generations[self.id_a])
+        self.assertIsNone(shard.subscribers[self.id_a]["covered_from"])
+
     def test_a_table_started_over_while_a_read_past_was_in_flight_gets_none_of_it(self):
         # A read past ``after`` leaves out what committed at or below it. A table whose
         # consumer started it over meanwhile (its floor went back) needs those: offered the
@@ -980,7 +1107,7 @@ class SharedCdcShardTests(unittest.TestCase):
         capture = _capture_descriptor(self.table_a)
         shard.subscribe(self.id_a, self.table_a, capture, 10, 10)
         schema_map = {self.id_a: self.table_a}
-        shard.ingest(self._two_table_stream(), schema_map, 1, 106, 0)
+        shard.ingest(self._two_table_stream(), schema_map, 1, 106, 8)  # covered from 8
         after = shard.read_after(schema_map)
         self.assertEqual(after, 105)
         later = [
@@ -995,7 +1122,7 @@ class SharedCdcShardTests(unittest.TestCase):
             {"op": "COMMIT", "tx_id": 3, "lsn": 109},
             {"op": "TIMEOUT", "lsn": 110},
         ]
-        # While the read is in flight, the consumer goes back to an older floor.
+        # While the read is in flight, the consumer goes back to a floor its buffer lacks.
         shard.subscribe(self.id_a, self.table_a, capture, 10, 5)
         shard.ingest(later, schema_map, 1, 110, 0, {self.id_a: capture}, after=after)
         self.assertEqual(list(shard.buffers.get(self.id_a, ())), [])
@@ -1222,10 +1349,17 @@ class SharedCdcShardTests(unittest.TestCase):
             shard.subscribe(identity, table, _capture_descriptor(table), 250, 250)
         self.assertEqual(shard.shared_restart, 106)
 
-        self.assertEqual(self._daemon_reads(shard, minimum=200), [250])
-        # Started over, they read directly until a read covers them again.
-        self.assertIsNone(shard.snapshot(self.id_a, 250))
+        # Evicted, not only started over: a host-shared follower kept what it held of a
+        # table still subscribed and spliced it onto the restarted table's views, none of
+        # the transactions open then beside it. Each consumer reads directly and joins
+        # again, and the daemon reads from their floors.
+        self.assertEqual(self._daemon_reads(shard, minimum=200), [])
+        self.assertEqual(shard.subscribers, {})
         self.assertEqual(list(shard.buffers.get(self.id_a, ())), [])
+        for identity, table in self._schema_map().items():
+            shard.subscribe(identity, table, _capture_descriptor(table), 250, 250)
+        self.assertIsNone(shard.snapshot(self.id_a, 250))
+        self.assertEqual(self._daemon_reads(shard, minimum=200), [250])
 
     def test_the_last_subscriber_leaving_takes_the_shards_position_with_it(self):
         shard = self._shard_with_two_tables()

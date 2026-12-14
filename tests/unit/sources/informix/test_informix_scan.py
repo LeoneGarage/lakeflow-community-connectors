@@ -80,6 +80,36 @@ class ScanContractTests(LakeflowContractCase):
                 connector._adopted_scan_scope(table, scope, {})
         discard.assert_not_called()
 
+    def test_a_chunk_put_back_for_a_changed_layout_never_ends_where_it_began(self):
+        # The step that puts a chunk back marks a backlog so the next batch comes at once.
+        # With the streak at its cap and the stream at the trigger's end, its offset was
+        # the start's: an AvailableNow update took that for the stream's end and finished
+        # with the copy undone.
+        connector = self.connector(FakeBridge())
+        table = connector._table("app.orders", {})
+        raw = _table()
+        raw["columns"][1]["length"] = 40  # a compatible ALTER since the offset was read
+        live = Table.parse(raw, "demo")
+        for streak in (3, 4):
+            with self.subTest(streak=streak):
+                checkpoint = _incremental_reader_offset(90)
+                checkpoint["incremental"].update(
+                    done=False, max_pk=[9], last_pk=[1], windows=[], chunks=4
+                )
+                checkpoint["backlog_streak"] = streak
+                with (
+                    mock.patch.object(
+                        connector, "_read_stream", return_value=(iter([]), dict(checkpoint))
+                    ),
+                    mock.patch.object(connector, "_refresh_table_schema", return_value=live),
+                ):
+                    rows, reached = connector._read_incremental_step(table, checkpoint, {})
+                self.assertEqual(list(rows), [])
+                self.assertFalse(reached["incremental"]["done"])
+                self.assertNotEqual(
+                    json.dumps(reached, sort_keys=True), json.dumps(checkpoint, sort_keys=True)
+                )
+
     def test_a_passing_failure_beside_the_record_leaves_a_scans_progress(self):
         # The check also asks the source (the log's minimum, the index) and stats the
         # Volume: a connection reset or a denied Volume read as a record that cannot be read,

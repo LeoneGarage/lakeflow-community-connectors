@@ -883,6 +883,9 @@ def _ascii_digits(text: str) -> bool:
 
 def _partial_datetime_sql(value: str, qualifier: int) -> str:
     start, end = (qualifier >> 8) & 0xF, qualifier & 0xF
+    # Only a qualifier a DATETIME can have, as datetime_size takes: the catalog's, unchecked.
+    if start not in (0, 2, 4, 6, 8, 10) or end not in _DATETIME_FIELD_NAMES or end < start:
+        raise ValueError("invalid Informix DATETIME qualifier")
     fields = [code for code in (0, 2, 4, 6, 8, 10) if start <= code <= min(end, 10)]
     if end > 10:
         fields.append(end)
@@ -1326,7 +1329,10 @@ def _fixed_result_size(column: ResultColumn) -> int:
         # By the qualifier, as the decoder reads it: where extended_id carries that, the
         # low byte of encoded_length is not the fraction's width, and the slice was a
         # byte longer than the value (HOUR TO SECOND as 5 bytes, not 4).
-        return datetime_size(_datetime_qualifier(column))
+        try:
+            return datetime_size(_datetime_qualifier(column))
+        except ValueError as error:  # no DATETIME has the qualifier: a malformed descriptor
+            raise SqliProtocolError(f"invalid DATETIME qualifier for {column.name!r}") from error
     if kind == 14:
         layout = interval_layout(column.encoded_length)
         if layout is None:

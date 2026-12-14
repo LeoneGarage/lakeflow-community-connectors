@@ -582,7 +582,7 @@ def _range_emits_nothing(start: Any, end: Any) -> bool:
         and end.get("floor_seed")
         and (
             not positional.intersection(start or {})
-            or end["floor_seed"] != (start or {}).get("floor_seed", end["floor_seed"])
+            or end["floor_seed"] != (start or {}).get("floor_seed")
         )
     ):
         return True

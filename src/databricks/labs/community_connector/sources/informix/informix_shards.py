@@ -317,6 +317,11 @@ class _SharedCdcShard:
         # identity -> the capture a read refused (32: the table changed under it). Refused
         # while its consumer still brings it: it reads directly, and the shard on without it.
         self.refused: dict[str, Any] = {}
+        # identity -> how often the table was started over or evicted. A read stamped with
+        # an older one (taken as it began) is stale for it: what the read wrote and served
+        # was decided before (a spilled run another channel had finished, its pages
+        # skipped, then reset), and served, it failed every read until the shard went.
+        self.generations: dict[str, int] = {}
         # Given up or retired (see close): it takes no subscriber, and its thread reads no
         # more. Left open, a poll that took it just before subscribed after, and its
         # thread read on for that one beside the new leader's session.
@@ -439,12 +444,22 @@ class _SharedCdcShard:
                 self._restart_table_locked(identity)
                 existing = None
             elif existing is not None and (
-                checkpoint_commit_lsn < existing["checkpoint"] or floor_lsn < existing["floor"]
+                checkpoint_commit_lsn < existing["checkpoint"]
+                or (
+                    floor_lsn < existing["floor"]
+                    and not (
+                        existing.get("covered_from") is not None
+                        and existing["covered_from"] <= floor_lsn
+                    )
+                )
             ):
                 # The checkpoint or floor moved back (a consumer replaying from an earlier
                 # commit, or an open transaction older than its floor): the buffer may lack
                 # what lies above the new floor and the cursor would skip re-reading it, so
                 # start the table over from its floor, on direct reads until covered again.
+                # Not a floor the buffer covers still: a sibling's open transaction lowers a
+                # consumer's floor to its BEGIN, and each such batch wiped the buffer, the
+                # table on direct reads every other batch.
                 self._restart_table_locked(identity, check=False)
                 existing = None
             entry = {
@@ -507,6 +522,7 @@ class _SharedCdcShard:
             self.open_floors,
         ):
             state.pop(identity, None)
+        self.generations[identity] = self.generations.get(identity, 0) + 1
         if check:
             self.catalog.force_check()
 
@@ -626,6 +642,7 @@ class _SharedCdcShard:
 
     def _evict_locked(self, identity):
         self.subscribers.pop(identity, None)
+        self.generations[identity] = self.generations.get(identity, 0) + 1
         for store in (
             self.buffers,
             self.cursors,
@@ -657,10 +674,12 @@ class _SharedCdcShard:
 
         with self.condition:
             if self.read_position is not None and unreadable(self.read_position):
+                # Evicted, not only uncovered: a host-shared follower kept what it held of a
+                # table still subscribed, and spliced it onto the restarted table's views,
+                # which had none of the transactions then open (open_floor) beside it.
                 self.read_position = None
-                for identity, entry in self.subscribers.items():
-                    self._restart_table_locked(identity)
-                    entry["covered_from"] = None
+                for identity in list(self.subscribers):
+                    self._evict_locked(identity)
                 self._recompute_restart_locked()
             for identity, entry in list(self.subscribers.items()):
                 if not self._covered(entry) and unreadable(int(entry["floor"])):
@@ -709,7 +728,17 @@ class _SharedCdcShard:
             self.open_floors[identity] = global_open
         self.open_floor = global_open
 
-    def ingest(self, raw, schema_map, min_lsn, current_lsn, read_start, captures=None, after=None):
+    def ingest(
+        self,
+        raw,
+        schema_map,
+        min_lsn,
+        current_lsn,
+        read_start,
+        captures=None,
+        after=None,
+        generations=None,
+    ):
         # Docstring: Assemble one read's records into transactions, fan them out per table, and
         # publish the coherent snapshot. Returns whether the shard is caught up.
         #
@@ -735,6 +764,12 @@ class _SharedCdcShard:
                 identity
                 for identity, capture in (captures or {}).items()
                 if (self.subscribers.get(identity) or {}).get("capture") != capture
+            }
+            # Started over or evicted since the read began (``generations``, see there).
+            stale |= {
+                identity
+                for identity, generation in (generations or {}).items()
+                if self.generations.get(identity, 0) != generation
             }
             # A subscriber started over (or joined) while this read was in flight, with a
             # floor below where the read began, gets nothing from it: a partial delivery
@@ -1124,6 +1159,8 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
                         shard.condition.wait(timeout=_SHARED_CDC_IDLE_POLL_SECONDS)
                     continue
                 captures = {identity: subscribers[identity]["capture"] for identity in schema_map}
+                with shard.condition:
+                    generations = {key: shard.generations.get(key, 0) for key in schema_map}
                 after = shard.read_after(schema_map)
                 raw = reader._read_changes_with_reconnect(
                     list(captures.values()),
@@ -1134,7 +1171,14 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
                     after=after,
                 )
                 caught_up = shard.ingest(
-                    raw, schema_map, min_lsn, current_lsn, restart, captures, after=after
+                    raw,
+                    schema_map,
+                    min_lsn,
+                    current_lsn,
+                    restart,
+                    captures,
+                    after=after,
+                    generations=generations,
                 )
             except Exception as error:  # noqa: BLE001 - surfaced by degrading to direct reads
                 # 155: Shared CDC shard read failed; consumers fall back to direct reads until it

@@ -27,6 +27,7 @@ from databricks.labs.community_connector.sources.informix.lakebase_workspace imp
     _LOGGER,
     _NO_CLIENT_CERTIFICATE,
     STATE_ROLE,
+    LakebaseOperationFailed,
     LakebaseStateError,
     _endpoint_facts,
     _stale_provisioning_error,
@@ -651,8 +652,8 @@ def unused_projects(state: "LakebaseState", retention_days: int, *, delete: bool
                 deleting = api.request("DELETE", f"/api/2.0/postgres/projects/{project_id}")
                 requested = True
                 api.await_operation(deleting, deadline=time.monotonic() + 600)
-        except Exception:
-            if not requested:
+        except Exception as error:  # a delete the server failed is no project deleted
+            if not requested or isinstance(error, LakebaseOperationFailed):
                 _LOGGER.warning("Skipping Lakebase project %s", project_id, exc_info=True)
                 continue
             # Asked for and going on at the server past the wait.

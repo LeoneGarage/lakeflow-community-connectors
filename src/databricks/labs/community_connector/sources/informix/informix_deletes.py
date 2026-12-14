@@ -381,7 +381,7 @@ class _DeleteChannelMixin:
             self._reset_spilled_runs(
                 table or self._table(table_name, table_options), ["delete"], int(end["commit_lsn"])
             )
-        if seeded is not None and end.get("commit_lsn") is not None:
+        if seeded is not None and end.get("commit_lsn") is not None and "floor_seed" not in end:
             end = {**end, "floor_seed": seeded}
             if seed_floor is not None:
                 end[_SEED_FLOOR_FIELD] = seed_floor

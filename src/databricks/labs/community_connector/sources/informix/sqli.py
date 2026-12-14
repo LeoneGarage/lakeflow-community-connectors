@@ -1095,7 +1095,8 @@ class InformixSqliClient:
                 try:
                     width = _fixed_result_size(column)
                 except SqliDescriptorNotImplemented:
-                    width = 0
+                    # Padded, a VARCHAR has its full width too: its length byte and maximum.
+                    width = 1 + (column.encoded_length & 0xFF) if kind in {13, 16} else 0
                 if limit - start < width:
                     raise SqliProtocolError(
                         f"tuple column {column.name!r} slice [{start}:{limit}] is shorter "
@@ -1164,6 +1165,8 @@ class InformixSqliClient:
                         continue
                     if code == SQ_ERR:
                         raise _sql_error(self._read_error(), " during LODATA")
+                    if code == SQ_EXIT:
+                        raise _session_ended()
                     raise SqliProtocolError(f"unexpected SQLI message {code} during LODATA")
             except BaseException as error:  # an interrupted reply leaves its bytes unread
                 self._poison()

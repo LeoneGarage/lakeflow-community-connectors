@@ -199,6 +199,8 @@ class _ScanProgressMixin:
                     # scope beside the pages left there, which a quiet log's same boundary
                     # met (218).
                     why = "pages it staged are gone"
+                elif not (self._recorded_scan_pages(directory) or ((),))[0]:
+                    why = "it recorded no page"
             except (KeyError, OSError, TypeError, ValueError) as error:
                 # A record gone or malformed. Not another OSError: the check also asks the
                 # source (its log minimum, the index) and stats the Volume, and a reset
@@ -242,7 +244,10 @@ class _ScanProgressMixin:
             ):
                 return None
             recorded = self._recorded_scan_pages(directory)
-            if recorded is None:
+            if recorded is None or not recorded[0]:
+                # Begun and no page recorded (the scan gave way to a plain snapshot, or failed
+                # before its first): nothing to go on from, and taken up, its boundary and
+                # commit time stood for a snapshot that read none of it.
                 return None
             pages, staged, rows = recorded
         except (KeyError, TypeError, ValueError):

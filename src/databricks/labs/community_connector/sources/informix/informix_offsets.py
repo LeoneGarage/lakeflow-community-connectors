@@ -265,7 +265,14 @@ def _ensure_compatible_schema_change(
     # the decoder doesn't handle. A column the history already records with an
     # unsupported type (a build that kept it in the schema) didn't change type: leaving
     # it out now is a drop, accepted below like any other.
-    unsupported = {column.name: column for column in current.unsupported_columns}
+    # Excluded as well as left out: exclude_columns runs first, so a retyped column listed
+    # there never reached unsupported_columns, and the retype passed for a drop, shrinking a
+    # wildcard key with it.
+    unsupported = {
+        column.name: column
+        for column in (*current.unsupported_columns, *current.catalog_columns)
+        if _unsupported_column(column)
+    }
     retyped = [
         unsupported[column.name]
         for column in dropped

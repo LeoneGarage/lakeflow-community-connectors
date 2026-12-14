@@ -937,7 +937,7 @@ def _redirect_allowlist(value: str) -> frozenset[tuple[str, int]]:
         if (
             not separator
             or not host
-            or not port_text.isdigit()
+            or not (port_text.isascii() and port_text.isdigit())
             or not 1 <= int(port_text) <= 65535
             or not _redirect_host_form(host)
         ):

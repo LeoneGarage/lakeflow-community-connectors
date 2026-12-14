@@ -305,6 +305,10 @@ class _PartitionMixin:
             rows = self._replay_embedded_range(
                 table_name, start_offset or {}, end_offset or {}, table_options
             )
+            # As the replay left it: its read refreshes the table, which a schema change since
+            # the plan above (a widened DECIMAL) left stale for the transforms below.
+            with self._metadata_access():
+                table = self._table(table_name, table_options)
             encoded = (
                 rows
                 if isinstance(rows, _SpilledRows)

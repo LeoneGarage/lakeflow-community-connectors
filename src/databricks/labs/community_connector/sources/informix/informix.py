@@ -92,6 +92,7 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _UNL_SPLIT_BYTES_OPTION,
     _UNL_SPLIT_TARGET_BYTES,
     InformixError,
+    _exposed_key,
     _join_identity,
     _m,
     _split_identity,
@@ -456,7 +457,7 @@ class InformixLakeflowConnect(  # pylint: disable=too-many-ancestors
         # (including cache hits), so the catalog lookup must happen at most once
         # per table+key rather than per microbatch.
         self._override_direction_cache: dict[tuple[str, tuple[str, ...]], tuple[bool, ...]] = {}
-        self._snapshot_high_water: dict[tuple[str, str], int] = {}
+        self._snapshot_high_water: dict[tuple[str, str], tuple[int, str]] = {}
         self._snapshot_schema_ids: dict[tuple[str, str], str] = {}
         self._trigger_available_now = False
         self._trigger_boundaries: dict[str, tuple[int, str, str]] = {}
@@ -807,7 +808,7 @@ class InformixLakeflowConnect(  # pylint: disable=too-many-ancestors
         ) and not any(fnmatch.fnmatchcase(n, p) for n in names for p in exclude)
 
     def _table(self, name: str, options: dict[str, str], refresh: bool = False) -> Table:
-        exposed = options.get("qualified_source_table", name)
+        exposed = _exposed_key(options.get("qualified_source_table", name))
         if self._tables is not None and exposed in self._tables and not refresh:
             return self._apply_table_options(self._tables[exposed], options)
         parts = _split_identity(exposed)

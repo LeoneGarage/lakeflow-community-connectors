@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import errno
 import gzip
 import hashlib
 import hmac
@@ -791,17 +792,37 @@ class _StagingMixin:
     @staticmethod
     def _remove_stale_stage_run(run: str, cutoff: float) -> None:
         # Docstring: Delete one staged run whose newest page is older than ``cutoff``.
+        #
+        # Page by page, each judged again, and the run last, only once empty: removed whole
+        # once judged, it took a page staged into it since, as an exact incremental copy
+        # does into its long-lived run, empty between its windows and as old as it began.
 
         try:
             if _created_since(run, cutoff):
                 return
+            names = os.listdir(run)
         except OSError:
             return  # vanished or unreadable -- nothing to reclaim
         try:
-            PurePythonInformixBridge._remove_connection_slot_tree(run)
+            for name in names:
+                child = os.path.join(run, name)
+                try:
+                    if _created_since(child, cutoff):
+                        return  # staged since the run was judged: it is in use
+                except NotADirectoryError:
+                    if os.stat(child, follow_symlinks=False).st_mtime >= cutoff:
+                        return
+                with contextlib.suppress(FileNotFoundError):
+                    PurePythonInformixBridge._remove_connection_slot_tree(child)
+            PurePythonInformixBridge._remove_connection_slot_tree(run, empty_only=True)
         except FileNotFoundError:
             pass
-        except (OSError, SharedStateAccessUnavailable):
+        except OSError as error:
+            if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                return  # a page staged since: the run is in use
+            # 227: Cannot remove stale Informix snapshot run: {}
+            logging.getLogger(__name__).warning(_m(227, run), exc_info=True)
+        except SharedStateAccessUnavailable:
             # 227: Cannot remove stale Informix snapshot run: {}
             logging.getLogger(__name__).warning(_m(227, run), exc_info=True)
 

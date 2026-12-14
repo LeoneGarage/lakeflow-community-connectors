@@ -63,6 +63,33 @@ class SchemaContractTests(LakeflowContractCase):
         start = connector._read_upsert_channel_start(table, checkpoint["pipeline_scope"])
         self.assertEqual(start[0], 85)
 
+    def test_a_boundary_this_reader_kept_is_checked_as_a_fresh_reader_checks_it(self):
+        # The owner kept its boundary for the rest of the scope: a retry on the same reader
+        # after the log moved past it published it anyway, where a fresh reader refuses it
+        # (310), and one after the table changed took it with the old table's schema id,
+        # where a fresh reader refuses the table (316).
+        bridge = FakeBridge()
+        bridge.now, bridge.minimum = 100, 1
+        table = Table.parse(_table(), "demo")
+        first = self.connector(bridge)
+        scope = first._pipeline_scope()
+        self.assertEqual(first._initial_lsn(table, scope=scope), 100)
+        bridge.minimum, bridge.now = 150, 200
+        for reader in (self.connector(bridge), first):
+            with (
+                self.subTest(fresh=reader is not first),
+                self.assertRaises(informix_module.LogRetentionError),
+            ):
+                reader._initial_lsn(table, scope=scope)
+        bridge.minimum = 1
+        raw = _table()
+        raw["columns"][1]["length"] = 40  # ALTER between the attempts
+        bridge.tables[0] = raw
+        altered = Table.parse(raw, "demo")
+        for reader in (self.connector(bridge), first):
+            with self.subTest(fresh=reader is not first), self.assertRaises(InformixError):
+                reader._initial_lsn(altered, scope=scope)
+
     def test_a_start_moved_at_its_position_is_checked_after_the_pre_capacity_publish(self):
         # The pre-capacity publish can't check a schema stepped at the same position (it has
         # no table); noted, it made the reader's own publish skip the check that refuses a

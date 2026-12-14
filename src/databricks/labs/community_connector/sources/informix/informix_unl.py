@@ -329,6 +329,7 @@ class _UnlMixin:
             high_water = self._initial_lsn(table, scope=pipeline_scope)
             schema_id = self._snapshot_schema_ids[(pipeline_scope, table.identity)]
             table = self._refresh_table_schema(table, _schema_fingerprint(table))
+            self._check_unl_read_options(table, options)
             self._publish_snapshot_boundary(
                 table,
                 schema_id,
@@ -367,6 +368,7 @@ class _UnlMixin:
                 )
             )
         table = self._refresh_table_schema(table, _schema_fingerprint(table))
+        self._check_unl_read_options(table, options)
         # Below the minimum, the CDC checks are skipped too: the server refuses to start a
         # session there (-83713, probed on 14.10), and initial_only reads no log after it.
         schema_id = self._publish_unl_initialization(
@@ -382,6 +384,14 @@ class _UnlMixin:
         )
         self._pin_unl_extract(table, options, pipeline_scope, schema_id, boundary)
         return table, schema_id, boundary
+
+    def _check_unl_read_options(self, table: Table, options: dict[str, str]) -> None:
+        # Docstring: Refuse, before the boundary is published, the snapshot.filter and escape
+        # the extract's reads would refuse: checked only as its splits were planned, the
+        # boundary, the delete floor and the upsert start were published first.
+
+        _unl_snapshot_filter(table, options)
+        _unl_escape_byte(self._unl_field_format(options)[1], _client_encoding(self.options))
 
     def _replayed_unl_boundary(
         self, table: Table, options: dict[str, str]

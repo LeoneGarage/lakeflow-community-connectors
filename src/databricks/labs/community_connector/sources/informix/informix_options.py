@@ -159,6 +159,14 @@ def _join_identity(*components: str) -> str:
     return ".".join(_sql_identifier(component) for component in components)
 
 
+def _exposed_key(name: str) -> str:
+    # Docstring: A configured owner.name as Table.exposed_name spells it, the key a table is
+    # cached under: '"app"."orders"' and app.orders are one table, and a refreshed schema
+    # is stored under the second (_refresh_table_schema).
+
+    return _join_identity(*_split_identity(name))
+
+
 class InformixError(RuntimeError):
     # Docstring: Base error raised by this connector.
     pass

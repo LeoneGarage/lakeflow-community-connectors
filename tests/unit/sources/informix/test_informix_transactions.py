@@ -96,7 +96,17 @@ class TransactionsContractTests(LakeflowContractCase):
         )
         # Unbracketed, fd00::1:9088 could be an address with no port; brackets hold an
         # IPv6 address and nothing else.
-        for entry in ("fd00::1:9088", "[ifx-hdr]:9088", "[10.0.0.5]:9088", "host:", "host:x"):
+        # A port in other digits: '\u00b2' failed int() past the message, and Arabic-Indic
+        # digits were taken for 9088.
+        for entry in (
+            "fd00::1:9088",
+            "[ifx-hdr]:9088",
+            "[10.0.0.5]:9088",
+            "host:",
+            "host:x",
+            "host:\u00b2",
+            "host:\u0669\u0660\u0668\u0668",
+        ):
             with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "brackets"):
                 informix_module._redirect_allowlist(entry)
 

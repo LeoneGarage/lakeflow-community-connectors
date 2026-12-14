@@ -23,6 +23,7 @@ from informix_test_support import (
     SharedStateAccessUnavailable,
     _incremental_reader_offset,
     _stream_offset,
+    _table,
     informix_module,
     informix_modules,
 )
@@ -72,6 +73,42 @@ class PartitionsContractTests(LakeflowContractCase):
         ]
         # Page 1 holds id 2, which it leaves out.
         self.assertEqual(served, [3, 4])
+
+    def test_a_replayed_batch_is_transformed_by_the_table_its_replay_read(self):
+        # A re-plan's recompute reads the table again, which an ALTER since had widened;
+        # the transforms took the table looked up before it, and a NULL's NVL fallback
+        # had the old scale.
+        def amount(precision, scale):
+            raw = _table()
+            raw["columns"].append(
+                {
+                    "name": "amt",
+                    "type_name": "DECIMAL",
+                    "precision": precision,
+                    "scale": scale,
+                    "nullable": True,
+                }
+            )
+            return raw
+
+        bridge = FakeBridge()
+        bridge.tables = [amount(5, 2)]
+        connector = self._partitioned_connector(bridge)
+        options = {"transform_columns": '{"amt": "NVL(amt, 1.5)"}'}
+        connector._table("app.orders", options)  # the reader's cached table
+        connector._partition_embedded_rows.clear()  # a re-plan: recomputed
+        bridge.tables = [amount(12, 4)]
+
+        def replay(name, _start, _end, replay_options):
+            connector._refresh_table_schema(connector._table(name, replay_options), None)
+            return [{"id": 1, "amt": None}]
+
+        with mock.patch.object(connector, "_replay_embedded_range", side_effect=replay):
+            partitions = connector.get_partitions(
+                "app.orders", options, _stream_offset(5), _stream_offset(9)
+            )
+        rows = list(connector.read_partition("app.orders", partitions[0], options))
+        self.assertEqual(str(rows[0]["amt"]), "1.5000")
 
     def test_a_tables_text_is_measured_in_the_connections_database_codeset(self):
         connector = self.connector(FakeBridge(), **{"DB_LOCALE": "en_US.819"})

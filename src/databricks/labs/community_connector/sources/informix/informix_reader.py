@@ -78,6 +78,7 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     OP,
     TX_ID,
     InformixError,
+    _exposed_key,
     _join_identity,
     _m,
     _split_identity,
@@ -576,7 +577,7 @@ class _ReaderMixin:
         # a large catalog wholesale. Resolved tables are cached per table in the
         # cross-instance coordinator so repeated registrations reuse them.
 
-        exposed = table_options.get("qualified_source_table", table_name)
+        exposed = _exposed_key(table_options.get("qualified_source_table", table_name))
         key = self._registration_table_cache_key()
         if key is None:
             return self._table(table_name, table_options, refresh=True)

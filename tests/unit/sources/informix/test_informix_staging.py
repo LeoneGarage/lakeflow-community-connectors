@@ -11,6 +11,7 @@ import dataclasses
 import errno
 import gzip
 import hashlib
+import importlib
 import json
 import os
 import pickle
@@ -1079,6 +1080,34 @@ class StagingContractTests(LakeflowContractCase):
             self.assertFalse(os.path.exists(stale))
             # A run with no files is as old as its directory, which was just made.
             self.assertTrue(os.path.isdir(empty))
+
+    def test_a_page_staged_into_a_run_the_sweep_judged_stale_is_kept(self):
+        # An exact incremental copy stages every chunk into one long-lived run, empty
+        # between its windows and as old as the copy: judged stale then and removed whole,
+        # the run took the page staged into it meanwhile, and its replay failed (221).
+        staging = importlib.import_module(
+            "databricks.labs.community_connector.sources.informix.informix_staging"
+        )
+        judged = staging._created_since
+        with tempfile.TemporaryDirectory() as root:
+            run = os.path.join(root, "runs", "100")
+            os.makedirs(run)
+            old = time.time() - 10_000
+            os.utime(run, (old, old))
+            page = os.path.join(run, "page-00000001")
+            calls = []
+
+            def staged_meanwhile(path, cutoff):
+                result = judged(path, cutoff)
+                if not calls:  # the copy stages its next page once the run was judged
+                    os.makedirs(page)
+                    open(os.path.join(page, "data.json.gz"), "wb").close()
+                calls.append(path)
+                return result
+
+            with mock.patch.object(staging, "_created_since", side_effect=staged_meanwhile):
+                InformixLakeflowConnect._remove_stale_stage_run(run, time.time() - 100)
+            self.assertTrue(os.path.isfile(os.path.join(page, "data.json.gz")))
 
     def test_an_unpaired_before_image_on_a_spilled_page_fails_the_read(self):
         # In memory a transaction committed with an unpaired BEFORE_UPDATE fails (error 141);

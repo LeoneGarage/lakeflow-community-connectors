@@ -468,9 +468,9 @@ class BridgeSessionContractTests(LakeflowContractCase):
         class Transport:
             db_locale = "en_US.819"
 
-            def __init__(self, query_error=None, command_error=None):
+            def __init__(self, query_error=None, command_error=None, lost=None):
                 self.query_error, self.command_error = query_error, command_error
-                self.connects = 0
+                self.connects, self.lost = 0, lost
 
             def connect(self):
                 self.connects += 1
@@ -479,6 +479,8 @@ class BridgeSessionContractTests(LakeflowContractCase):
                 pass
 
             def execute(self, sql, parameters=()):
+                if self.lost is not None:
+                    self.lost.set()  # the lease given up while the statement ran
                 if self.query_error:
                     raise self.query_error
                 return [{"dbs_collate": "en_US.819"}]
@@ -500,10 +502,10 @@ class BridgeSessionContractTests(LakeflowContractCase):
             timed_out._connect_transport()
         self.assertFalse(timed_out.__dict__.get("_newline_refused"))
 
-        refused = self._setup_bridge(Transport(query_error=RuntimeError("-272")))
+        lost = threading.Event()
+        refused = self._setup_bridge(Transport(query_error=RuntimeError("-272"), lost=lost))
         refused._newline_refused = True
-        refused._connection_lease_lost = threading.Event()
-        refused._connection_lease_lost.set()
+        refused._connection_lease_lost = lost
         with self.assertRaisesRegex(RuntimeError, "-272"):
             refused._connect_transport()
         self.assertEqual(refused.transport.connects, 1)
@@ -1607,6 +1609,74 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
         connect.assert_not_called()
         claim.assert_not_called()
 
+    def test_a_lease_lost_while_connecting_leaves_no_session_open(self):
+        # The lease was checked only before the connect. Lost during it (a CA-file retry, a
+        # slow login, the session's setup statements), the session it opened was taken
+        # for a connected one, outside max.concurrent.connections, while the poisoning
+        # waited behind the connect for the lock it holds.
+        for held in (False, True):
+            with self.subTest(held=held):
+                bridge = self._bridge()
+                bridge._connected = False
+                bridge._lakebase_slot = object() if held else None
+                bridge.transport.state = None
+
+                def connect(bridge=bridge):
+                    bridge._connection_lease_lost.set()  # the heartbeat gives the lease up
+
+                with (
+                    mock.patch.object(bridge, "_connect_transport", side_effect=connect),
+                    mock.patch.object(bridge, "_acquire_connection_slot"),
+                    mock.patch.object(bridge, "_apply_startup_jitter"),
+                    mock.patch.object(bridge, "_release_connection_slot") as release,
+                    self.assertRaises(informix_module.ConnectionCapacityUnavailable),
+                ):
+                    bridge._ensure_connected()
+                self.assertFalse(bridge._connected)
+                bridge.transport.close.assert_called()
+                self.assertEqual(release.call_count, 0 if held else 1)
+
+    def test_a_stale_heartbeat_leaves_an_unseen_lease_loss_standing(self):
+        # A heartbeat whose lease was released while it waited for the locks clears the
+        # loss it published, as nothing is left to see it. A later read's lease loss,
+        # published for an operation still in flight (_lease_loss_unseen), is that
+        # operation's: cleared by the stale heartbeat, the operation returned a result
+        # read without a slot.
+        bridge = self._bridge()
+        bridge._lease_signal_lock = threading.Lock()
+        bridge._slot_lease_deadline = None
+        stale_slot, stale_stop = object(), threading.Event()
+        bridge._lakebase_slot = stale_slot
+        lease = bridge._connection_lease_lost
+        bridge._operation_lock.acquire()
+        bridge._connect_lock.acquire()
+        try:
+            with mock.patch.object(informix_module, "_POISON_OPERATION_LOCK_SECONDS", 0.05):
+                stale = threading.Thread(
+                    target=bridge._poison_connection_slot_lease,
+                    args=(stale_slot, stale_stop),
+                    daemon=True,
+                )
+                stale.start()
+                deadline = time.monotonic() + 5
+                while not lease.is_set() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                time.sleep(0.2)  # past its operation-lock wait, now on the connect lock
+                # Its lease released; a later read's poisoning published an unseen loss
+                # and let that read's slot go.
+                with bridge._lease_signal_lock:
+                    stale_stop.set()
+                bridge._lakebase_slot = None
+                bridge._lease_loss_unseen = True
+                lease.set()
+        finally:
+            bridge._connect_lock.release()
+            bridge._operation_lock.release()
+        stale.join(5)
+        self.assertFalse(stale.is_alive())
+        self.assertTrue(lease.is_set())
+        self.assertTrue(bridge._lease_loss_unseen)
+
     def test_every_callback_the_heartbeat_is_handed_actually_exists(self):
         # The regression, stated directly: the acquisition path passes bound
         # methods to the heartbeat thread, and a missing one is invisible until a
@@ -1916,7 +1986,8 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
         # Postgres frees the slot a lease after its last renewal. Renewals failing from
         # then on: the lease is given up while the next renewal would still be in time,
         # not a lease after the first failure, by when another reader may hold the slot.
-        # A reconnect waits no longer than the lease has left.
+        # A reconnect waits no longer than the lease has left less a heartbeat, the time
+        # the renewal after it may take.
         bridge = self._bridge()
         reported, timeouts, clock = [], [], [0.0]
         stop = threading.Event()
@@ -1940,7 +2011,56 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
         lease = informix_module._CONNECTION_SLOT_LEASE_SECONDS
         heartbeat = informix_module._CONNECTION_SLOT_HEARTBEAT_SECONDS
         self.assertEqual(reported, [lease - heartbeat])
-        self.assertEqual(timeouts, [lease - heartbeat * n for n in range(1, len(timeouts) + 1)])
+        self.assertEqual(
+            timeouts,
+            [max(1.0, lease - heartbeat * (n + 1)) for n in range(1, len(timeouts) + 1)],
+        )
+
+    def test_a_renewal_failing_late_is_tried_again_while_still_in_time(self):
+        # A renewal that failed just short of the point where the next one would come too
+        # late slept a whole heartbeat: the try after it began as the lease ran out, and,
+        # stalled to its socket timeout, gave the lease up half a minute after Postgres
+        # could free the slot. The first renewal, too, is due a heartbeat after the claim
+        # began, not after the heartbeat thread started.
+        bridge = self._bridge()
+        heartbeat = informix_module._CONNECTION_SLOT_HEARTBEAT_SECONDS
+        lease = informix_module._CONNECTION_SLOT_LEASE_SECONDS
+        reported, starts, waits, clock = [], [], [], [0.0]
+        stop = threading.Event()
+        state = mock.Mock()
+        state.connect.return_value = mock.Mock(closed=False)
+        bridge._lakebase = lambda: state
+
+        def wait(seconds):
+            waits.append(seconds)
+            clock[0] += seconds
+            return False
+
+        # The claim began 10 s before the thread; renewed then at 20 s, then a renewal
+        # that fails after 29 s, one that fails at once, and one that stalls 30 s.
+        script = [(0.0, True), (29.0, False), (0.0, False), (30.0, False), (0.0, False)]
+
+        def renew(_connection, _slot, **_kwargs):
+            took, held = script[len(starts)]
+            starts.append(clock[0])
+            clock[0] += took
+            if not held:
+                raise OSError("Lakebase unreachable")
+            return True
+
+        stop.wait = wait
+        with (
+            mock.patch.object(informix_module.time, "monotonic", lambda: clock[0]),
+            mock.patch.object(informix_module, "heartbeat_slot", side_effect=renew),
+        ):
+            bridge._heartbeat_connection_slot(
+                object(), stop, lambda: reported.append(clock[0]), claimed_at=-10.0
+            )
+        self.assertEqual(waits[0], heartbeat - 10.0)
+        renewed = starts[0]
+        self.assertEqual(len(reported), 1)
+        self.assertLessEqual(reported[0], renewed + lease)
+        self.assertLessEqual(starts[-1], renewed + lease - heartbeat)
 
     def test_a_slow_renewal_counts_the_lease_from_when_it_started(self):
         # Postgres stamps renewed_at as the renewal runs, so the lease runs from no later

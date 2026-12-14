@@ -422,6 +422,8 @@ def reset_spill_runs(
     # transaction again. Marked finished by every channel, its pages were deleted and a poll
     # writes none: the read found no page (221) until the record expired.
 
+    if not channels:
+        return 0  # none to take off: an empty list made the record NULL, its column NOT NULL
     with connection.cursor() as cursor:
         cursor.execute(
             _RESET_SPILL_RUNS,

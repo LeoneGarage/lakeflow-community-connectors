@@ -749,6 +749,19 @@ class ReaderContractTests(LakeflowContractCase):
             with self.subTest(connection=options), self.assertRaisesRegex(Exception, message):
                 self.connector(FakeBridge(), **options)
 
+    def test_a_quoted_table_name_finds_the_schema_a_change_refreshed(self):
+        # A table configured as '"app"."orders"' was cached under that spelling, and a
+        # refreshed schema under app.orders: every later read took the table as it was
+        # before the change.
+        bridge = FakeBridge()
+        connector = self.connector(bridge)
+        quoted = '"app"."orders"'
+        self.assertEqual(connector._table(quoted, {}).columns[1].length, 20)
+        bridge.tables[0]["columns"][1]["length"] = 40  # VARCHAR(20) to VARCHAR(40)
+        connector._refresh_table_schema(connector._table(quoted, {}), None)
+        self.assertEqual(connector._table(quoted, {}).columns[1].length, 40)
+        self.assertEqual(connector._table("app.orders", {}).columns[1].length, 40)
+
     def test_the_server_names_case_is_part_of_where_a_connections_state_lives(self):
         # The state namespace and the staging root take the server name as given, while the
         # Lakebase project and the slot pool fold its case. Folding it here too would move

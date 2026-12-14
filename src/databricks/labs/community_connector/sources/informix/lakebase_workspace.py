@@ -119,6 +119,11 @@ class LakebaseStateError(RuntimeError):
     pass
 
 
+class LakebaseOperationFailed(LakebaseStateError):
+    # Docstring: A long-running operation the server finished with an error.
+    pass
+
+
 class WorkspaceHttpError(LakebaseStateError):
     # Docstring: A workspace control-plane call returned a non-retriable HTTP status.
     #
@@ -295,7 +300,7 @@ class _WorkspaceApi:
             )
         # An operation that succeeded can name the field with no error in it.
         if operation.get("error"):
-            raise LakebaseStateError(f"operation failed: {operation['error']}")
+            raise LakebaseOperationFailed(f"operation failed: {operation['error']}")
         return operation.get("response") or {}
 
 
@@ -419,11 +424,11 @@ def _purge_project(api: _WorkspaceApi, project_id: str, deadline_kwargs: dict) -
     # refusal (403, 401, 400) stands: waited out too, it was hidden behind a timeout up to
     # 15 minutes later.
     #
-    # One attempt, sent only after a GET showed the tombstone (ensure_project, and again by
-    # _purged_project while it stays): a purge retried after a timeout (the first may have
-    # done its work) went out seconds later, by when another process could have purged the
-    # tombstone and made the project again, and DELETE ?purge=true took that live project,
-    # and every state record in it, with it.
+    # One attempt, once, right after a GET showed the tombstone (ensure_project): a purge
+    # sent again (after a timeout, the first may have done its work; or at each poll while
+    # the tombstone stayed) went out by when another process could have purged it and made
+    # the project again, and DELETE ?purge=true took that live project, and every state
+    # record in it, with it. One lost on the way is sent again by the read's next try.
 
     try:
         return api.request(
@@ -461,9 +466,8 @@ def _purged_project(
             return existing
         if time.monotonic() >= limit:
             raise LakebaseStateError(f"purged Lakebase project {project_id} is still visible")
-        # Still a tombstone: a purge that failed (one attempt, see _purge_project) is asked
-        # again, right after the GET that showed it; one under way refuses it (a conflict).
-        _purge_project(api, project_id, deadline_kwargs)
+        # Still a tombstone: its purge, this process's or another's, under way. Not asked
+        # for again (see _purge_project).
         time.sleep(_PURGE_POLL_SECONDS)
 
 
@@ -855,6 +859,12 @@ class StagingCredentialProvider:
                         _STAGING_TOKEN_REFRESH_RETRY_SECONDS,
                         exc_info=True,
                     )
+            if self._token is not None and now - self._minted_at >= self._expires_after:
+                # Run out while a failed refresh's next try waits: refused, not handed out
+                # into split descriptors; kept for that try, which a minute on tries again.
+                raise WorkspaceHttpError(
+                    "the snapshot-staging token expired and could not be replaced yet", 401
+                )
             return self._token or ""
 
     def _mint_through_chain(self, falls_back: Callable[[Exception], bool]) -> None:

@@ -719,6 +719,20 @@ class IndexScanContractTests(LakeflowContractCase):
             transactions,
         )
 
+    def test_a_scan_that_recorded_no_page_is_not_gone_on_from(self):
+        # The scan's record is begun before its first page: one that gave way to a plain
+        # snapshot (over a million NULL index rows) or failed first left a record of no
+        # page, taken up as progress, its boundary and commit time those of a snapshot
+        # that read none of it.
+        connector = self.connector(_KeylessIndexBridge())
+        table = Table.parse(_table(primary_keys=()), "demo")
+        scope = connector._pipeline_scope()
+        schema_id = "a" * 32
+        index = (["id"], [False])
+        begin, _page = connector._scan_progress_writer(table, scope, schema_id, index, 1, 90)
+        begin(95)
+        self.assertIsNone(connector._scan_resume_state(table, scope, schema_id, 90, index))
+
     def test_a_scan_whose_staged_pages_are_gone_starts_again(self):
         # The scan's records were kept while the pages they name were not (removed by hand,
         # or a sweep that kept one and not the other): resumed, a keyless table never opens
