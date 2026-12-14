@@ -1173,6 +1173,27 @@ connection:
         at once, and goes back to 128 bytes after a read that waited. Each read's
         socket timeout allows `cdc.timeout` for every record the read may need.
 
+    - name: cdc.unbuffered.commits
+      type: string
+      required: false
+      description: >-
+        Set `true` only if no application runs `SET BUFFERED LOG` against the
+        database. Default `false`. A table's CDC restart position moves up only
+        once the log reader is known to have passed every transaction that was
+        open when the position was sampled: it has read a commit timed after the
+        sample, or gone past the sample's log position by the log buffers
+        (3 x LOGBUFF), where a commit not yet written to disk can sit. Under
+        unbuffered logging each commit is on disk before its transaction ends,
+        so one log page is enough, and a table without changes moves past a burst
+        of log writes once the reader goes idle beyond it. `SET BUFFERED LOG`
+        buffers one session's commits without the database showing it, so the
+        connector can't check this: if a session does, a restart can pass a
+        committed transaction still in the buffers, and its changes are lost.
+        Takes effect only where `sysmaster:sysdatabases` shows the database
+        logged and unbuffered. ANSI databases, which can't buffer their log, use
+        the one-page margin without it. Accepts `1`, `true`, `yes`, `0`,
+        `false`, `no`.
+
 # Exact per-table overrides consumed by the connector. `qualified_source_table` maps a
 # pipeline table to a dynamically discovered exposed name (`owner.table`).
 external_options_allowlist: "qualified_source_table,decimal.variable.type,decimal.variable.column.type,snapshot.mode,snapshot.source,snapshot.boundary.lsn,snapshot.split.bytes,snapshot.gzip.records.per.batch,snapshot.unl.delimiter,snapshot.unl.escape,snapshot.page.size,keyless.snapshot.page.size,snapshot.filter,row_filter,include_columns,exclude_columns,rename_columns,transform_columns,snapshot.isolation,snapshot.scan,snapshot.incremental.datetime.as.string,snapshot.max.rows,snapshot.max.bytes,append.only.ingestion,append.delete.tombstones,max.records.per.batch,cdc.timeout,cdc.max.records,primary.keys,allow.nullable.index,table.migration"

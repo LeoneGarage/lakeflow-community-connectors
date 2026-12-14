@@ -121,8 +121,9 @@ class _SharedCdcSnapshot:
     open_floor: int | None = None
     # Lower bound on a safe restart position: min(open_floor, frontier safe_restart).
     restart_floor: int | None = None
-    # Advisory uncovered server frontier ``(safe_lsn, upper_lsn, utc_time)`` for quiet tables.
-    pending_frontier: tuple[int, int, int | None] | None = None
+    # Advisory uncovered server frontier ``(safe_lsn, upper_lsn, utc_time, margin_pages)``
+    # for quiet tables.
+    pending_frontier: tuple[int, int, int | None, int | None] | None = None
 
 
 def _table_id(table: Table) -> int | None:
@@ -1405,6 +1406,7 @@ def _unwire_view(data: dict[str, Any]) -> "_SharedCdcSnapshot":
             int(raw_pf[0]),
             int(raw_pf[1]),
             None if len(raw_pf) < 3 or raw_pf[2] is None else int(raw_pf[2]),
+            None if len(raw_pf) < 4 or raw_pf[3] is None else int(raw_pf[3]),
         )
         if raw_pf
         else None

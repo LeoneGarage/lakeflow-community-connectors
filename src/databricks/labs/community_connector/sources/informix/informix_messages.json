@@ -520,5 +520,6 @@ null,
 "Option '{}' must be a JSON array of column names: {!r}",
 "Informix CDC could not read sysmaster:systxptab ({}); keeping CDC restart positions at activation LSN until readable",
 "Informix CDC restart position is held back {} behind current log by open transaction {} (age {}s, BEGIN LSN {})",
-"Informix CDC restart position stayed at activation LSN {} across {} consecutive reads without covering a server frontier sample"
+"Informix CDC restart position stayed at activation LSN {} across {} consecutive reads without covering a server frontier sample",
+"Informix CDC option cdc.unbuffered.commits is set, but sysmaster:sysdatabases does not show database {} with unbuffered logging ({}); CDC restart positions keep the log-buffer margin"
 ]

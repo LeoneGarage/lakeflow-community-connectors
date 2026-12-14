@@ -41,6 +41,7 @@ from databricks.labs.community_connector.sources.informix.informix_host_sharing 
     _is_timeout_error,
     _options_set,
     _refuse_code_loading_options,
+    _sysmaster_database_name,
     _transport_closed,
 )
 from databricks.labs.community_connector.sources.informix.informix_keys import (
@@ -185,6 +186,11 @@ class PurePythonInformixBridge(
             redirect_max=int(options.get("redirect.max", "3")),
         )
         self._connected = False
+        # What a frontier sample's margin rests on (_commits_reach_disk): whether the
+        # connection vouches that no session buffers the database's commits, and the name
+        # sysdatabases holds the database under.
+        self._frontier_unbuffered_commits = _option_bool(options, "cdc.unbuffered.commits", False)
+        self._frontier_database_name = _sysmaster_database_name(self.config["database"])
         # Reentrant: release_connection reads the backlog hint's log position under it, and
         # in an ANSI database a session broken under that read's COMMIT WORK resets the
         # transport, which takes it again on the same thread.

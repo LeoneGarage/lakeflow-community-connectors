@@ -5,6 +5,7 @@ from __future__ import annotations
 import random as random_module
 import threading
 import time
+import types
 import unittest
 import uuid
 from unittest import mock
@@ -18,6 +19,8 @@ from databricks.labs.community_connector.sources.informix.informix_frontier impo
     _advance_lsn_by_bytes,
     _frontier_covered_stats,
     _frontier_from_offset,
+    _frontier_from_wire,
+    _prepare_frontiers,
     _resolve_safe_restart,
     _sample_bridge_frontier,
     _with_frontier,
@@ -72,6 +75,10 @@ class _RealInformixLogSimulator:
         self.hold_lsn: int | None = None
         # Optional forced systxptab failure.
         self.fail_systxptab = False
+        # The log's page size as sysmaster reports it (None: no value), and whether
+        # sysdatabases shows the database with buffered logging.
+        self.log_page_bytes: int | None = self.PAGE
+        self.buffered_log = False
         # Audit log of queries and activations.
         self.query_log: list[str] = []
         self.activations: list[int] = []
@@ -211,6 +218,12 @@ class _SimulatorTransport:
 
     def execute(self, sql: str, parameters=()):
         lower = sql.lower()
+        if "syslogfil" in lower:
+            self.sim.query_log.append("syslogfil")
+            return [{"pagesize": self.sim.log_page_bytes}]
+        if "sysdatabases" in lower:
+            self.sim.query_log.append("sysdatabases")
+            return [{"is_logging": 1, "is_buff_log": int(self.sim.buffered_log)}]
         if "sysconfig" in lower:
             self.sim.query_log.append("sysconfig")
             return [{"cf_effective": self.sim.logbuff_kb}]
@@ -353,7 +366,7 @@ class FrontierUnitTests(unittest.TestCase):
         self.assertIsNotNone(sample)
         self.assertEqual(
             sim.query_log,
-            ["sysconfig", "syslogs_b1", "systxptab", "syslogs_post"],
+            ["syslogfil", "sysconfig", "syslogs_b1", "systxptab", "syslogs_post"],
         )
         self.assertEqual(sample.safe_lsn, sim.txs[tx_open]["begin_lsn"])
         self.assertGreater(sample.upper_lsn, sim.current_lsn())
@@ -492,7 +505,7 @@ class FrontierUnitTests(unittest.TestCase):
         }
         older_version.update(frontier_begin="400", frontier_until="500")
         carried = _frontier_from_offset(older_version)
-        self.assertEqual(carried, FrontierSample(safe_lsn=400, upper_lsn=500))
+        self.assertEqual((carried.safe_lsn, carried.utc_time), (400, None))
         # A commit at 1050 (after the first sample, before the later one) proves nothing.
         safe, _ = _resolve_safe_restart(100, 350, 1050, None, [carried])
         self.assertEqual(safe, 100)
@@ -502,9 +515,10 @@ class FrontierUnitTests(unittest.TestCase):
 
     def test_offset_frontier_round_trip_strips_redundant_or_malformed_values(self):
         base = _stream_offset(100)
-        pending = FrontierSample(safe_lsn=200, upper_lsn=300)
+        pending = FrontierSample(safe_lsn=200, upper_lsn=300, margin_pages=48)
         attached = _with_frontier(base, pending)
         self.assertEqual((attached["frontier_begin"], attached["frontier_until"]), ("200", "300"))
+        self.assertEqual(attached["frontier_pages"], "48@200@300")
         self.assertEqual(_frontier_from_offset(attached), pending)
         # Once begin_lsn >= safe_lsn, frontier fields are stripped.
         caught = _with_frontier(
@@ -512,6 +526,7 @@ class FrontierUnitTests(unittest.TestCase):
         )
         self.assertNotIn("frontier_begin", caught)
         self.assertNotIn("frontier_until", caught)
+        self.assertNotIn("frontier_pages", caught)
         # Malformed values are ignored safely.
         self.assertIsNone(
             _frontier_from_offset({**base, "frontier_begin": "bad", "frontier_until": "300"})
@@ -520,28 +535,182 @@ class FrontierUnitTests(unittest.TestCase):
             _frontier_from_offset({**base, "frontier_begin": "400", "frontier_until": "300"})
         )
         # frontier_utc round-trips when present and is stripped when begin_lsn catches up.
-        with_utc = _with_frontier(base, FrontierSample(safe_lsn=200, upper_lsn=300, utc_time=1700))
+        timed = FrontierSample(safe_lsn=200, upper_lsn=300, utc_time=1700, margin_pages=48)
+        with_utc = _with_frontier(base, timed)
         self.assertEqual(with_utc["frontier_utc"], "1700@200")
-        self.assertEqual(
-            _frontier_from_offset(with_utc),
-            FrontierSample(safe_lsn=200, upper_lsn=300, utc_time=1700),
-        )
+        self.assertEqual(_frontier_from_offset(with_utc), timed)
         caught_utc = _with_frontier(
             {**with_utc, "begin_lsn": "200", "change_lsn": "200", "commit_lsn": "200"},
             FrontierSample(safe_lsn=200, upper_lsn=300, utc_time=1700),
         )
         self.assertNotIn("frontier_utc", caught_utc)
-        # Wire view preserves 3-tuple (safe, upper, utc) and stays compatible with 2-tuples.
+        # Wire view preserves (safe, upper, utc, margin) and stays compatible with 2-tuples.
         table = Table.parse(_table(name="tw221", primary_keys=()), "demo")
-        view3 = informix_module._SharedCdcSnapshot(
-            table, "f", 1, 500, [], True, None, pending_frontier=(200, 300, 1700)
+        view4 = informix_module._SharedCdcSnapshot(
+            table, "f", 1, 500, [], True, None, pending_frontier=(200, 300, 1700, 1)
         )
         self.assertEqual(
-            informix_module._unwire_view(informix_module._wire_view(view3)).pending_frontier,
-            (200, 300, 1700),
+            informix_module._unwire_view(informix_module._wire_view(view4)).pending_frontier,
+            (200, 300, 1700, 1),
         )
-        wired2 = dict(informix_module._wire_view(view3), pending_frontier=(200, 300))
-        self.assertEqual(informix_module._unwire_view(wired2).pending_frontier, (200, 300, None))
+        wired2 = dict(informix_module._wire_view(view4), pending_frontier=(200, 300))
+        self.assertEqual(
+            informix_module._unwire_view(wired2).pending_frontier, (200, 300, None, None)
+        )
+        self.assertEqual(
+            _frontier_from_wire([200, 300, 1700, 1]),
+            FrontierSample(200, 300, 1700, margin_pages=1),
+        )
+        self.assertEqual(_frontier_from_wire((200, 300)), FrontierSample(200, 300))
+        self.assertIsNone(_frontier_from_wire((200,)))
+
+
+class FrontierMarginTests(LakeflowContractCase):
+    """How far past the sampled log position a read must reach before a restart moves."""
+
+    CAPTURE = {
+        "identity": "demo:app.tw221",
+        "logical_identity": "demo.app.tw221",
+        "columns": ["id", "value"],
+        "descriptors": [
+            {"name": "id", "type_name": "INTEGER"},
+            {"name": "value", "type_name": "VARCHAR"},
+        ],
+    }
+
+    def _bridge(self, *, page_bytes=2048, ansi=None, unbuffered_commits=False, buffered=False):
+        sim = _RealInformixLogSimulator(logbuff_kb=1024)
+        sim.log_page_bytes = page_bytes
+        sim.buffered_log = buffered
+        bridge = _SimulatorBridge(sim)
+        bridge._is_ansi_database = ansi
+        bridge._frontier_unbuffered_commits = unbuffered_commits
+        bridge._frontier_database_name = "demo"
+        return sim, bridge
+
+    def test_the_buffer_margin_counts_the_logs_own_pages(self):
+        # syslogs.used counts only the pages written to disk, so a COMMIT made before the
+        # scan can sit in the three LOGBUFF buffers above it. Counted in 4 KB pages,
+        # 3 x 1 MiB came to 768: on a log of 2 KB pages, Linux's default, half the buffers.
+        # A page size that can't be read is taken as the smallest, for the widest margin.
+        for page_bytes, expected in ((2048, 1536), (4096, 768), (None, 1536)):
+            sim, bridge = self._bridge(page_bytes=page_bytes)
+            sample = _sample_bridge_frontier(bridge)
+            post = (sim.uniqid << 32) | (sim.used_pages() << 12)
+            self.assertEqual(sample.margin_pages, expected, page_bytes)
+            self.assertEqual(sample.upper_lsn, post + (expected << 12), page_bytes)
+
+    def test_where_commits_reach_disk_the_bound_is_one_page_past_the_scan(self):
+        # An unbuffered commit is on disk before its transaction ends, so no COMMIT made
+        # before the scan lies past the page after it. An ANSI database can't buffer its
+        # log; a non-ANSI one only on the connection's word, and where sysdatabases shows
+        # it unbuffered, as SET BUFFERED LOG buffers one session's commits unseen.
+        cases = (
+            # (ANSI, cdc.unbuffered.commits, buffered per sysdatabases): margin pages
+            ((True, False, False), 1),
+            ((None, True, False), 1),
+            ((False, True, False), 1),
+            ((None, True, True), 1536),
+            ((False, False, False), 1536),
+            ((None, False, False), 1536),
+        )
+        for (ansi, vouched, buffered), expected in cases:
+            sim, bridge = self._bridge(ansi=ansi, unbuffered_commits=vouched, buffered=buffered)
+            with self.assertNoLogs(informix_modules.LOGGER, level="ERROR"):
+                sample = _sample_bridge_frontier(bridge)
+            post = (sim.uniqid << 32) | (sim.used_pages() << 12)
+            self.assertEqual(sample.margin_pages, expected, (ansi, vouched, buffered))
+            self.assertEqual(sample.upper_lsn, post + (expected << 12))
+            # sysdatabases is asked only to back the option, before the scan's three steps.
+            asked = sim.query_log.count("sysdatabases")
+            self.assertEqual(asked, int(vouched and ansi is not True), (ansi, vouched))
+            if asked:
+                self.assertLess(
+                    sim.query_log.index("sysdatabases"), sim.query_log.index("syslogs_b1")
+                )
+
+    def test_the_option_on_a_buffered_database_warns_once_and_keeps_the_buffer_margin(self):
+        sim, bridge = self._bridge(unbuffered_commits=True, buffered=True)
+        with self.assertLogs(informix_modules.LOGGER, level="WARNING") as logs:
+            first = _sample_bridge_frontier(bridge)
+            second = _sample_bridge_frontier(bridge)
+        self.assertEqual((first.margin_pages, second.margin_pages), (1536, 1536))
+        warnings = [line for line in logs.output if "cdc.unbuffered.commits" in line]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("buffered logging", warnings[0])
+        self.assertEqual(sim.query_log.count("sysdatabases"), 1)
+
+    def test_the_option_is_read_when_the_bridge_is_built_and_checked_with_the_connector(self):
+        bridge = PurePythonInformixBridge(
+            {
+                "hostname": "h",
+                "user": "u",
+                "password": "p",
+                "server": "s",
+                "database": "TestDB",
+                "cdc.unbuffered.commits": "yes",
+            }
+        )
+        self.assertTrue(bridge._frontier_unbuffered_commits)
+        # sysdatabases holds the name Informix folded to lower case.
+        self.assertEqual(bridge._frontier_database_name, "testdb")
+        with self.assertRaisesRegex(ValueError, "cdc.unbuffered.commits"):
+            self.connector(FakeBridge(), **{"cdc.unbuffered.commits": "sometimes"})
+
+    def test_a_quiet_table_passes_a_burst_once_the_reader_idles_a_page_beyond_it(self):
+        # A table without changes after a burst of log writes is proven only by the log
+        # reader's idle position. With the buffer margin it waits for 3 x LOGBUFF more log,
+        # which a quiet log takes hours to write; where commits reach disk, a page does.
+        for vouched, moves in ((True, True), (False, False)):
+            sim, bridge = self._bridge(unbuffered_commits=vouched)
+            start = sim.boundary_lsn()
+            burst = sim.begin_tx()
+            sim.write_uncaptured(burst, size=8 << 20)
+            sim.commit_tx(burst)
+            with _patch_cdc_decoder():
+                bridge.read_changes([self.CAPTURE], start, 5, 256)
+                self.assertEqual(bridge.last_safe_restart, start)
+                sample = bridge.last_pending_frontier
+                self.assertGreater(sample.safe_lsn, sim.txs[burst]["commit_lsn"] - (1 << 12))
+                # A trickle of log writes elsewhere: two pages.
+                trickle = sim.begin_tx()
+                sim.write_uncaptured(trickle, size=2 * sim.PAGE)
+                sim.commit_tx(trickle)
+                bridge.cdc_pending_frontier = sample
+                bridge.read_changes([self.CAPTURE], start, 5, 256)
+            expected = sample.safe_lsn if moves else start
+            self.assertEqual(bridge.last_safe_restart, expected, vouched)
+
+    def test_a_bound_written_without_its_margin_is_widened_once(self):
+        # Offsets written before the margin was counted in the log's own pages bound a
+        # pending sample by 3 x LOGBUFF in 4 KB pages, half the buffers on a log of 2 KB
+        # pages. That bound lies the margin and at least a page past safe_lsn, so adding
+        # the gap again covers the buffers in any page size.
+        base = _stream_offset(100)
+        carried = _frontier_from_offset(
+            {**base, "frontier_begin": "1000", "frontier_until": "1800"}
+        )
+        self.assertEqual(
+            (carried.safe_lsn, carried.upper_lsn, carried.margin_pages), (1000, 2600, 0)
+        )
+        # Written back, it names its margin and bound, so it isn't widened again.
+        self.assertEqual(_frontier_from_offset(_with_frontier(base, carried)), carried)
+        # A version that doesn't write the margin replaces the bound beside it and keeps the
+        # field: it then names another bound, and the new one is widened.
+        replaced = {
+            **_with_frontier(base, carried),
+            "frontier_begin": "1500",
+            "frontier_until": "2000",
+        }
+        self.assertEqual(_frontier_from_offset(replaced).upper_lsn, 2500)
+        for malformed in ("1536", "x@1500@2000", "1@1500@2000@1", 1536):
+            widened = _frontier_from_offset({**replaced, "frontier_pages": malformed})
+            self.assertEqual(widened.upper_lsn, 2500, malformed)
+
+    def test_a_carried_sample_keeps_its_margin_when_its_time_is_dropped(self):
+        carried = FrontierSample(1000, 2000, utc_time=500, margin_pages=1)
+        [kept] = _prepare_frontiers(carried, None, types.SimpleNamespace())
+        self.assertEqual((kept.utc_time, kept.margin_pages), (None, 1))
 
 
 class RealSimulatorContractTests(LakeflowContractCase):

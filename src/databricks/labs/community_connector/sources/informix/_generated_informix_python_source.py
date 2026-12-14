@@ -11546,8 +11546,17 @@ def register_lakeflow_source(spark):
 
     _INFORMIX_LOG_BUFFER_COUNT = 3
     _DEFAULT_LOGBUFF_BYTES = 4 << 20  # 4 MiB conservative fallback if sysconfig is unreadable
+    # An LSN holds a log page number above its low 12 bits, whatever the page size.
     _LOG_PAGE_SIZE = 4096
     _LOG_PAGE_SHIFT = 12
+    # Informix's smallest page size. A log whose page size can't be read is taken to use it: the
+    # buffers then span the most pages, so the margin is the widest.
+    _FALLBACK_LOG_PAGE_BYTES = 2048
+    # Where every commit reaches disk before its transaction ends, one page past the post-scan
+    # position bounds each COMMIT written before the scan (see _commits_reach_disk).
+    _ON_DISK_COMMIT_MARGIN_PAGES = 1
+    # The connection option that vouches no session buffers a non-ANSI database's commits.
+    _UNBUFFERED_COMMITS_OPTION = "cdc.unbuffered.commits"
     _FRONTIER_HOLD_LOG_INTERVAL_SECONDS = 60.0
     _FRONTIER_UNCOVERED_LOG_THRESHOLD = 3
     _FRONTIER_HOLD_AGE_SECONDS = 60
@@ -11583,6 +11592,12 @@ def register_lakeflow_source(spark):
         utc_time: int | None = None
         # (txid, begin_lsn, begintime_or_None, bytes_behind_b1) when an open tx pinned safe_lsn.
         oldest_open: tuple[int, int, int | None, int] | None = None
+        # Log pages upper_lsn lies past the post-scan position: _ON_DISK_COMMIT_MARGIN_PAGES
+        # where commits reach disk before their transaction ends, else 3 * LOGBUFF in the log's
+        # pages. 0 marks a bound read from an offset that named no margin, widened as it was read
+        # (_frontier_from_offset); None one whose margin is not known, which an offset then
+        # carries as such and the next read widens.
+        margin_pages: int | None = None
 
 
     @dataclass(frozen=True)
@@ -11615,7 +11630,14 @@ def register_lakeflow_source(spark):
         # known and positive.
 
         extra_pages = (max(int(extra_bytes), 0) + page_size - 1) // page_size
-        total_pages = max(int(used_pages), 0) + extra_pages
+        return _advance_lsn_by_pages(uniqid, used_pages, size_pages, extra_pages)
+
+
+    def _advance_lsn_by_pages(uniqid: int, used_pages: int, size_pages: int, extra_pages: int) -> int:
+        # Docstring: The LSN of the page ``extra_pages`` past page ``used_pages`` of log
+        # ``uniqid``, wrapping into the following log file(s) when ``size_pages`` is known.
+
+        total_pages = max(int(used_pages), 0) + max(int(extra_pages), 0)
         if 0 < size_pages < total_pages:
             extra_files, rem_pages = divmod(total_pages - 1, size_pages)
             return ((int(uniqid) + extra_files) << 32) + ((rem_pages + 1) << _LOG_PAGE_SHIFT)
@@ -11746,11 +11768,40 @@ def register_lakeflow_source(spark):
         upper_lsn = _parse_frontier_lsn(offset.get("frontier_until"))
         if safe_lsn is None or upper_lsn is None or safe_lsn > upper_lsn:
             return None
+        margin = _bound_frontier_pages(offset.get("frontier_pages"), safe_lsn, upper_lsn)
+        if margin is None:
+            # A bound written before the margin was counted in the log's own pages, or since by
+            # a version that writes it so (which keeps this field as it was and replaces the
+            # bound beside it). That margin took 3 * LOGBUFF in 4 KB pages: half the buffers on
+            # a log of 2 KB pages, so a COMMIT still in them could lie past it. The bound lies
+            # that margin and at least a page past safe_lsn, so adding the gap again bounds
+            # 3 * LOGBUFF in pages as small as Informix's smallest. Marked 0, it is widened once.
+            upper_lsn += upper_lsn - safe_lsn
+            margin = 0
         return FrontierSample(
             safe_lsn=safe_lsn,
             upper_lsn=upper_lsn,
             utc_time=_bound_frontier_utc(offset.get("frontier_utc"), safe_lsn),
+            margin_pages=margin,
         )
+
+
+    def _bound_frontier_pages(raw: Any, safe_lsn: int, upper_lsn: int) -> int | None:
+        # Docstring: The margin an offset names for its pending frontier, or None.
+        #
+        # Written as "<pages>@<frontier_begin>@<frontier_until>", it names the bound it was
+        # written with, so one a version that doesn't write it left beside a later bound (see
+        # _bound_frontier_utc) names nothing.
+
+        if not isinstance(raw, str):
+            return None
+        parts = raw.split("@")
+        if len(parts) != 3:
+            return None
+        pages, named_safe, named_upper = (_parse_frontier_lsn(part) for part in parts)
+        if pages is None or named_safe != safe_lsn or named_upper != upper_lsn:
+            return None
+        return pages
 
 
     def _bound_frontier_utc(raw: Any, safe_lsn: int) -> int | None:
@@ -11773,17 +11824,29 @@ def register_lakeflow_source(spark):
 
     def _frontier_wire_tuple(
         sample: FrontierSample | None,
-    ) -> tuple[int, int, int | None] | None:
-        # Docstring: Plain wire-safe tuple ``(safe_lsn, upper_lsn, utc_time)`` for shard views/IPC.
+    ) -> tuple[int, int, int | None, int | None] | None:
+        # Docstring: Plain wire-safe tuple ``(safe_lsn, upper_lsn, utc_time, margin_pages)`` for
+        # shard views/IPC.
 
         if sample is None:
             return None
-        return (sample.safe_lsn, sample.upper_lsn, sample.utc_time)
+        return (sample.safe_lsn, sample.upper_lsn, sample.utc_time, sample.margin_pages)
+
+
+    def _frontier_from_wire(raw: Any) -> FrontierSample | None:
+        # Docstring: The sample a wire tuple carries: ``(safe_lsn, upper_lsn)``, then optionally
+        # ``utc_time`` and ``margin_pages``.
+
+        if not isinstance(raw, (tuple, list)) or len(raw) < 2:
+            return None
+        utc = None if len(raw) < 3 or raw[2] is None else int(raw[2])
+        margin = None if len(raw) < 4 or raw[3] is None else int(raw[3])
+        return FrontierSample(int(raw[0]), int(raw[1]), utc, margin_pages=margin)
 
 
     def _checkpoint_frontier_tuple(
         checkpoint: dict[str, Any],
-    ) -> tuple[int, int, int | None] | None:
+    ) -> tuple[int, int, int | None, int | None] | None:
         # Docstring: Extract a checkpoint's carried frontier as a wire-safe tuple, or None.
 
         return _frontier_wire_tuple(_frontier_from_offset(checkpoint))
@@ -11795,7 +11858,7 @@ def register_lakeflow_source(spark):
         cleaned = {
             k: v
             for k, v in offset.items()
-            if k not in {"frontier_begin", "frontier_until", "frontier_utc"}
+            if k not in {"frontier_begin", "frontier_until", "frontier_utc", "frontier_pages"}
         }
         if pending is None:
             return cleaned
@@ -11809,6 +11872,8 @@ def register_lakeflow_source(spark):
         cleaned["frontier_until"] = str(pending.upper_lsn)
         if pending.utc_time is not None:
             cleaned["frontier_utc"] = f"{pending.utc_time}@{pending.safe_lsn}"
+        if pending.margin_pages is not None:
+            cleaned["frontier_pages"] = f"{pending.margin_pages}@{pending.safe_lsn}@{pending.upper_lsn}"
         return cleaned
 
 
@@ -11835,12 +11900,12 @@ def register_lakeflow_source(spark):
                 if live_utc is None:
                     # Without a live server clock sample to confirm monotonicity, rely only on
                     # the carried frontier's pure-LSN upper_lsn witness.
-                    sample = FrontierSample(safe_lsn=sample.safe_lsn, upper_lsn=sample.upper_lsn)
+                    sample = dataclasses.replace(sample, utc_time=None)
                 elif live_utc < sample.utc_time:
                     # Server clock regressed since the carried frontier was recorded: disable
                     # clock witnesses and fall back to pure-LSN upper_lsn.
                     bridge._frontier_clock_ok = False
-                    sample = FrontierSample(safe_lsn=sample.safe_lsn, upper_lsn=sample.upper_lsn)
+                    sample = dataclasses.replace(sample, utc_time=None)
             items.append(sample)
         if pre_frontier is not None:
             items.append(pre_frontier)
@@ -11853,11 +11918,8 @@ def register_lakeflow_source(spark):
 
         if candidate is None:
             return
-        if isinstance(candidate, tuple):
-            if len(candidate) < 2:
-                return
-            utc = None if len(candidate) < 3 or candidate[2] is None else int(candidate[2])
-            candidate = FrontierSample(int(candidate[0]), int(candidate[1]), utc)
+        if isinstance(candidate, (tuple, list)):
+            candidate = _frontier_from_wire(candidate)
         if not isinstance(candidate, FrontierSample):
             return
         restart = shard.shared_restart
@@ -11891,18 +11953,120 @@ def register_lakeflow_source(spark):
                     value = kb * 1024
                     bridge._frontier_logbuff_bytes = value
                     return value
-        except Exception:  # noqa: BLE001 - conservative fallback when sysconfig is unavailable
-            lease_lost = getattr(bridge, "_connection_lease_lost", None)
-            if lease_lost is not None and lease_lost.is_set():
-                raise
-            reset = getattr(bridge, "reset_transport", None)
-            if reset is not None:
-                reset()
-            ensure = getattr(bridge, "_ensure_connected", None)
-            if ensure is not None:
-                ensure()
+        except Exception as error:  # noqa: BLE001 - conservative fallback when sysconfig is unavailable
+            _recover_from_failed_probe(bridge, error)
         bridge._frontier_logbuff_bytes = _DEFAULT_LOGBUFF_BYTES
         return _DEFAULT_LOGBUFF_BYTES
+
+
+    def _recover_from_failed_probe(bridge, error: Exception) -> None:
+        # Docstring: After a sysmaster probe failed with ``error``: raise it if the connection
+        # lease is gone, else reconnect, as a SQL error ends the SQLI session.
+
+        lease_lost = getattr(bridge, "_connection_lease_lost", None)
+        if lease_lost is not None and lease_lost.is_set():
+            raise error
+        reset = getattr(bridge, "reset_transport", None)
+        if reset is not None:
+            reset()
+        ensure = getattr(bridge, "_ensure_connected", None)
+        if ensure is not None:
+            ensure()
+
+
+    def _query_log_page_bytes(bridge) -> int:
+        # Docstring: Read and cache the logical log's page size in bytes: that of the dbspaces
+        # holding its files (2 KB on Linux by default, 4 KB elsewhere), the smallest if they
+        # differ. Unreadable, Informix's smallest page size, which gives the widest margin.
+
+        cached = getattr(bridge, "_frontier_log_page_bytes", None)
+        if cached is not None:
+            return int(cached)
+        value = _FALLBACK_LOG_PAGE_BYTES
+        try:
+            rows = bridge.transport.execute(
+                "SELECT MIN(d.pagesize) AS pagesize FROM sysmaster:syslogfil f, "
+                "sysmaster:syschunks c, sysmaster:sysdbspaces d "
+                "WHERE c.chknum = f.chunk AND d.dbsnum = c.dbsnum"
+            )
+            if rows and (not isinstance(rows[0], dict) or "pagesize" in rows[0]):
+                page_bytes = int(_row_field(rows[0], "pagesize", 0) or 0)
+                if page_bytes >= _FALLBACK_LOG_PAGE_BYTES:
+                    value = page_bytes
+        except Exception as error:  # noqa: BLE001 - the widest margin when sysmaster is unavailable
+            _recover_from_failed_probe(bridge, error)
+        bridge._frontier_log_page_bytes = value
+        return value
+
+
+    def _commits_reach_disk(bridge) -> bool:
+        # Docstring: Whether every transaction that writes the captured database has its COMMIT
+        # on disk before it ends, so that one page past the post-scan position bounds each
+        # COMMIT written before the systxptab scan.
+        #
+        # Under unbuffered logging "all the log information must be written to disk before the
+        # transaction can be completed" (IBM), and syslogs.used then counts the COMMIT's page.
+        # Probed on 14.10: of 2,500 samples taken against 4,000 commits from four sessions, 221
+        # had a commit race the scan, and every COMMIT of a transaction that began below
+        # safe_lsn lay below the post-scan position. An ANSI database can't buffer its log (SET
+        # LOG is refused there) and can't share a transaction with a database that can (-570,
+        # -571). A non-ANSI one can: SET BUFFERED LOG buffers one session's commits, which then
+        # stay in the buffer after their transactions end (probed), and sysdatabases doesn't
+        # show it. So only cdc.unbuffered.commits, set by whoever knows the applications,
+        # vouches for one, and only where sysdatabases shows it unbuffered.
+
+        if getattr(bridge, "_is_ansi_database", None) is True:
+            return True
+        if not getattr(bridge, "_frontier_unbuffered_commits", False):
+            return False
+        cached = getattr(bridge, "_frontier_database_unbuffered", None)
+        if cached is None:
+            cached, detail = _query_database_unbuffered(bridge)
+            bridge._frontier_database_unbuffered = cached
+            if not cached:
+                # 522: Informix CDC option cdc.unbuffered.commits is set, but sysmaster:sysdatabases
+                # does not show database {} with unbuffered logging ({}); CDC restart positions
+                # keep the log-buffer margin
+                logging.getLogger(__name__).warning(
+                    _m(522, getattr(bridge, "_frontier_database_name", None), detail)
+                )
+        return bool(cached)
+
+
+    def _query_database_unbuffered(bridge) -> tuple[bool, str]:
+        # Docstring: ``(unbuffered, detail)``: whether sysdatabases shows the captured database
+        # logged and unbuffered, and what it showed otherwise.
+
+        name = getattr(bridge, "_frontier_database_name", None)
+        if not name:
+            return False, "database name unknown"
+        try:
+            rows = bridge.transport.execute(
+                "SELECT is_logging, is_buff_log FROM sysmaster:sysdatabases WHERE name = ?",
+                (name,),
+            )
+            if len(rows) != 1 or (isinstance(rows[0], dict) and "is_buff_log" not in rows[0]):
+                return False, "no row"
+            logging_on = int(_row_field(rows[0], "is_logging", 0) or 0) == 1
+            buffered = int(_row_field(rows[0], "is_buff_log", 1) or 0) == 1
+            if not logging_on:
+                return False, "not logged"
+            if buffered:
+                return False, "buffered logging"
+            return True, ""
+        except Exception as error:  # noqa: BLE001 - keep the buffer margin when unreadable
+            _recover_from_failed_probe(bridge, error)
+            return False, f"unreadable: {type(error).__name__}"
+
+
+    def _frontier_margin_pages(bridge) -> int:
+        # Docstring: Log pages a sample's upper_lsn lies past the post-scan position.
+
+        if _commits_reach_disk(bridge):
+            return _ON_DISK_COMMIT_MARGIN_PAGES
+        page_bytes = _query_log_page_bytes(bridge)
+        buffer_bytes = _INFORMIX_LOG_BUFFER_COUNT * _query_logbuff_bytes(bridge)
+        return -(-buffer_bytes // page_bytes)
 
 
     def _parse_open_tx_rows(
@@ -11964,7 +12128,8 @@ def register_lakeflow_source(spark):
         transport = getattr(bridge, "transport", None)
         if transport is None:
             return None
-        logbuff_bytes = _query_logbuff_bytes(bridge)
+        # Read before the scan's three steps, so that nothing runs between them.
+        margin_pages = _frontier_margin_pages(bridge)
         try:
             b1_rows = bridge.transport.execute(
                 "SELECT uniqid, used FROM sysmaster:syslogs WHERE is_current = 1"
@@ -11994,9 +12159,7 @@ def register_lakeflow_source(spark):
                 # positions at activation LSN until readable
                 logging.getLogger(__name__).warning(_m(519, error))
             return None
-        upper_lsn = _advance_lsn_by_bytes(
-            uniqid, used, size, _INFORMIX_LOG_BUFFER_COUNT * logbuff_bytes
-        )
+        upper_lsn = _advance_lsn_by_pages(uniqid, used, size, margin_pages)
         safe_lsn = b1 if min_begin is None else min(b1, min_begin)
         # Detect backward server clock steps: if utc_now regressed, disable clock witness.
         prev_utc = getattr(bridge, "_frontier_last_utc", None)
@@ -12011,6 +12174,7 @@ def register_lakeflow_source(spark):
             upper_lsn=upper_lsn,
             utc_time=effective_utc,
             oldest_open=pinned,
+            margin_pages=margin_pages,
         )
 
 
@@ -12269,12 +12433,7 @@ def register_lakeflow_source(spark):
 
         open_floor = shared_view.open_floor
         restart_floor = open_floor if shared_view.restart_floor is None else shared_view.restart_floor
-        pending = (
-            None
-            if shared_view.pending_frontier is None
-            else FrontierSample(*shared_view.pending_frontier)
-        )
-        return open_floor, restart_floor, pending
+        return open_floor, restart_floor, _frontier_from_wire(shared_view.pending_frontier)
 
 
     def _index_scan_read_changes(
@@ -14476,8 +14635,9 @@ def register_lakeflow_source(spark):
         open_floor: int | None = None
         # Lower bound on a safe restart position: min(open_floor, frontier safe_restart).
         restart_floor: int | None = None
-        # Advisory uncovered server frontier ``(safe_lsn, upper_lsn, utc_time)`` for quiet tables.
-        pending_frontier: tuple[int, int, int | None] | None = None
+        # Advisory uncovered server frontier ``(safe_lsn, upper_lsn, utc_time, margin_pages)``
+        # for quiet tables.
+        pending_frontier: tuple[int, int, int | None, int | None] | None = None
 
 
     def _table_id(table: Table) -> int | None:
@@ -15760,6 +15920,7 @@ def register_lakeflow_source(spark):
                 int(raw_pf[0]),
                 int(raw_pf[1]),
                 None if len(raw_pf) < 3 or raw_pf[2] is None else int(raw_pf[2]),
+                None if len(raw_pf) < 4 or raw_pf[3] is None else int(raw_pf[3]),
             )
             if raw_pf
             else None
@@ -16290,7 +16451,7 @@ def register_lakeflow_source(spark):
         floor,
         endpoints: _HostShardEndpoints | None = None,
         owner: str | None = None,
-        pending_frontier: tuple[int, int, int | None] | None = None,
+        pending_frontier: tuple[int, int, int | None, int | None] | None = None,
     ):
         # Docstring: A host-shared shard's view for one consumer poll, or None to read directly.
         #
@@ -28845,6 +29006,11 @@ def register_lakeflow_source(spark):
                 redirect_max=int(options.get("redirect.max", "3")),
             )
             self._connected = False
+            # What a frontier sample's margin rests on (_commits_reach_disk): whether the
+            # connection vouches that no session buffers the database's commits, and the name
+            # sysdatabases holds the database under.
+            self._frontier_unbuffered_commits = _option_bool(options, "cdc.unbuffered.commits", False)
+            self._frontier_database_name = _sysmaster_database_name(self.config["database"])
             # Reentrant: release_connection reads the backlog hint's log position under it, and
             # in an ANSI database a session broken under that read's COMMIT WORK resets the
             # transport, which takes it again on the same thread.
@@ -37058,6 +37224,7 @@ def register_lakeflow_source(spark):
             # Read when the first connection is made, deep inside a read: checked here instead.
             _option_bool(options, "encrypt", True)
             _option_bool(options, "redirect.enabled", False)
+            _option_bool(options, "cdc.unbuffered.commits", False)
             _database_encoding(options)
             _client_encoding(options)
             if str(options.get("authentication.mode", "password")).lower() not in {"password", "pam"}:

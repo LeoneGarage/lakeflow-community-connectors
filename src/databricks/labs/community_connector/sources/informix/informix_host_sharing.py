@@ -540,7 +540,7 @@ def _host_shard_poll(
     floor,
     endpoints: _HostShardEndpoints | None = None,
     owner: str | None = None,
-    pending_frontier: tuple[int, int, int | None] | None = None,
+    pending_frontier: tuple[int, int, int | None, int | None] | None = None,
 ):
     # Docstring: A host-shared shard's view for one consumer poll, or None to read directly.
     #
