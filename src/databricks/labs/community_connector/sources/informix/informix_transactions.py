@@ -965,7 +965,7 @@ def _operation(record: dict[str, Any]) -> str:
 
 def _strict_int(value: object, name: str) -> int:
     if isinstance(value, bool) or not (
-        isinstance(value, int) or (isinstance(value, str) and re.fullmatch(r"[+-]?\d+", value))
+        isinstance(value, int) or (isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value))
     ):
         # 335: {} must be an integer, not {!r}
         raise ValueError(_m(335, name, value))

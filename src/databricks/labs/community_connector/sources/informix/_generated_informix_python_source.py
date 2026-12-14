@@ -2943,8 +2943,8 @@ def register_lakeflow_source(spark):
             if time.monotonic() >= limit:
                 raise LakebaseStateError(f"purged Lakebase project {project_id} is still visible")
             # Still a tombstone: its purge, this process's or another's, under way. Not asked
-            # for again (see _purge_project).
-            time.sleep(_PURGE_POLL_SECONDS)
+            # for again (see _purge_project). No longer than the wait has left.
+            time.sleep(max(0.0, min(_PURGE_POLL_SECONDS, limit - time.monotonic())))
 
 
     def _endpoint_facts(
@@ -3299,6 +3299,11 @@ def register_lakeflow_source(spark):
         def bearer(self) -> str:
             with self._lock:
                 now = self._clock()
+                expired = self._token is not None and now - self._minted_at >= self._expires_after
+                if self._token is None and self.rejected and now < self._refresh_retry_at:
+                    # Dropped run out a moment ago (below): asked again a minute on, not at every
+                    # Files API call, each a token request retried up to four times.
+                    raise WorkspaceHttpError("the snapshot-staging token could not be replaced", 401)
                 if self._token is None:
                     # First mint uses the carried bootstrap credential; a failure here is
                     # fatal for REST and surfaces as StagingTokenUnavailable to the caller.
@@ -3307,7 +3312,11 @@ def register_lakeflow_source(spark):
                     # a reader running longer, through a passing control-plane failure, was
                     # left on that expired credential for good while its chain was still good.
                     self._mint_through_chain(lambda error: True)
-                elif now - self._minted_at >= self._refresh_after and now >= self._refresh_retry_at:
+                elif expired or (
+                    now - self._minted_at >= self._refresh_after and now >= self._refresh_retry_at
+                ):
+                    # Run out, tried now whatever the wait: refused while it waited, it was no
+                    # rejected token, so an auto transport never moved to FUSE.
                     try:
                         # The minting token refused (expired over an idle gap, or revoked): the
                         # starting credential, as refresh() does. Kept failing, the bearer ran
@@ -3322,6 +3331,7 @@ def register_lakeflow_source(spark):
                             # that cannot refresh it, and every read of them was refused (401).
                             # Dropped and rejected, as a failed refresh() leaves it.
                             self._token, self.rejected = None, True
+                            self._refresh_retry_at = now + _STAGING_TOKEN_REFRESH_RETRY_SECONDS
                             raise WorkspaceHttpError(
                                 "the snapshot-staging token expired and could not be replaced", 401
                             ) from error
@@ -3335,12 +3345,6 @@ def register_lakeflow_source(spark):
                             _STAGING_TOKEN_REFRESH_RETRY_SECONDS,
                             exc_info=True,
                         )
-                if self._token is not None and now - self._minted_at >= self._expires_after:
-                    # Run out while a failed refresh's next try waits: refused, not handed out
-                    # into split descriptors; kept for that try, which a minute on tries again.
-                    raise WorkspaceHttpError(
-                        "the snapshot-staging token expired and could not be replaced yet", 401
-                    )
                 return self._token or ""
 
         def _mint_through_chain(self, falls_back: Callable[[Exception], bool]) -> None:
@@ -3412,7 +3416,7 @@ def register_lakeflow_source(spark):
             self._token, self._token_id = token, token_id
             self._minter, self._minter_id = minter, minter_id
             self._minted_at = self._clock()
-            self.rejected = False
+            self.rejected, self._refresh_retry_at = False, 0.0
             lifetime = min(
                 [self._lifetime_seconds] + [value for value in (granted, minter_granted) if value]
             )
@@ -5059,8 +5063,10 @@ def register_lakeflow_source(spark):
                 _CAPTURED_WORKSPACE.pop(key, None)
 
 
-    # The options holding a credential. transform.hash.key is a secret too, but an executor
-    # hashes with it.
+    # The options holding a credential, and an authentication provider's (its secrets among
+    # them; see informix_bridge), which executors never sign in with. transform.hash.key is a
+    # secret too, but an executor hashes with it.
+    _CREDENTIAL_OPTION_PREFIX = "authentication.provider.option."
     _CREDENTIAL_OPTIONS = frozenset(
         {
             "password",
@@ -5079,7 +5085,13 @@ def register_lakeflow_source(spark):
         return {
             name: value
             for name, value in options.items()
-            if not (isinstance(name, str) and name.lower() in _CREDENTIAL_OPTIONS)
+            if not (
+                isinstance(name, str)
+                and (
+                    name.lower() in _CREDENTIAL_OPTIONS
+                    or name.lower().startswith(_CREDENTIAL_OPTION_PREFIX)
+                )
+            )
         }
 
 
@@ -8215,19 +8227,21 @@ def register_lakeflow_source(spark):
             # failed with it.
             return _WorkspaceApi(*_workspace_credentials(self._options))
 
-        def provision(self) -> dict[str, Any]:
-            # Docstring: Idempotently ensure the project, endpoint, and schema all exist.
+        def provision(self, timeout: float | None = None) -> dict[str, Any]:
+            # Docstring: Idempotently ensure the project, endpoint, and schema all exist, within
+            # ``timeout`` where it is shorter than lakebase.provision.timeout.seconds.
 
             key = self._provision_key()
             cached = LakebaseState._provisioned.get(key)
             if cached is not None:
                 self._facts = cached
                 return cached
-            deadline = time.monotonic() + self._provision_timeout_seconds
+            limit = min(self._provision_timeout_seconds, timeout or self._provision_timeout_seconds)
+            deadline = time.monotonic() + limit
             lock = LakebaseState._lock()
-            if not lock.acquire(timeout=self._provision_timeout_seconds):
+            if not lock.acquire(timeout=limit):
                 raise LakebaseStateError(
-                    f"Lakebase provisioning timed out after {self._provision_timeout_seconds:g}s "
+                    f"Lakebase provisioning timed out after {limit:g}s "
                     f"waiting for the provisioning lock for project {self._project_id}"
                 )
             try:
@@ -8340,13 +8354,12 @@ def register_lakeflow_source(spark):
             #
             # ``psycopg2`` is preinstalled on the Databricks runtime; ``psycopg`` (v3)
             # is accepted as an alternative so the module also works where only that
-            # is present. ``timeout`` shortens the connect timeout, for a caller with less
-            # time than that left (a slot lease's renewal).
+            # is present. ``timeout`` bounds the connect and a provisioning it needs again, for
+            # a caller with less time than those take (a slot lease's renewal, after a DNS error).
 
-            facts = self._facts or self.provision()
-            # Always the state role: its password needs no control-plane call and
-            # cannot expire mid-stream. The admin identity is reached only through
-            # ``_connect_as_admin``, during provisioning.
+            facts = self._facts or self.provision(timeout)
+            # Always the state role: its password needs no control-plane call and cannot expire
+            # mid-stream. The admin identity is reached only in provisioning (_connect_as_admin).
             try:
                 return self._open(
                     facts,
@@ -8356,12 +8369,11 @@ def register_lakeflow_source(spark):
                 )
             except Exception as error:
                 if _stale_provisioning_error(error):
-                    # The project was re-created under another host since this process
-                    # provisioned it, or the role's password changed under it: provisioned
-                    # once per process, every later connect failed. Forget it, so the next
-                    # connect provisions again and repairs the role. Not for other failures:
-                    # provisioning needs the workspace API, whose credentials a long-running
-                    # reader may no longer hold, where a plain retry would have worked.
+                    # The project was re-created under another host since this process provisioned
+                    # it, or the role's password changed under it: provisioned once per process,
+                    # every later connect failed. Forget it, so the next connect provisions again
+                    # and repairs the role. Not for other failures: that needs the workspace API,
+                    # whose credentials a long-running reader may lack, where a retry would do.
                     key = self._provision_key()
                     if LakebaseState._provisioned.get(key) is facts:
                         LakebaseState._provisioned.pop(key, None)
@@ -12272,7 +12284,7 @@ def register_lakeflow_source(spark):
 
     def _strict_int(value: object, name: str) -> int:
         if isinstance(value, bool) or not (
-            isinstance(value, int) or (isinstance(value, str) and re.fullmatch(r"[+-]?\d+", value))
+            isinstance(value, int) or (isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value))
         ):
             # 335: {} must be an integer, not {!r}
             raise ValueError(_m(335, name, value))
@@ -16025,7 +16037,7 @@ def register_lakeflow_source(spark):
                         # 12: Informix connection-capacity lease was lost before the SQLI operation
                         raise ConnectionCapacityUnavailable(_m(12))
                     self._connected = True
-                except Exception:
+                except BaseException:  # interrupted too: the socket and slot go as for a failure
                     # The session may be open already: a check after the login failed. Not
                     # closed, it stayed open on the server while its slot went to another
                     # reader, outside max.concurrent.connections, and release_connection
@@ -16056,6 +16068,11 @@ def register_lakeflow_source(spark):
             connect = getattr(self.transport, "connect", None)
             if callable(connect):
                 connect()
+                if lease_lost is not None and lease_lost.is_set():
+                    # Lost while it connected again: no further setup on a session outside
+                    # max.concurrent.connections (_ensure_connected closes it).
+                    # 12: Informix connection-capacity lease was lost before the SQLI operation
+                    raise ConnectionCapacityUnavailable(_m(12))
 
         def _end_ansi_transaction(self, *, rollback: bool = False) -> None:
             # Docstring: End the transaction an operation's statements opened in an ANSI database,
@@ -16693,10 +16710,16 @@ def register_lakeflow_source(spark):
                         connection = None
                         # A transient error must not drop a healthy lease, but once the next
                         # renewal would come after the lease has run out, another reader may
-                        # reclaim the slot first, so the transport has to go now.
-                        if now - renewed + _CONNECTION_SLOT_HEARTBEAT_SECONDS >= (
-                            _CONNECTION_SLOT_LEASE_SECONDS
-                        ):
+                        # reclaim the slot first, so the transport has to go now. The last one in
+                        # time starts a renewal's length (its connect, a second at least, and its
+                        # query, up to a heartbeat on the socket timeout) before the lease's end.
+                        last = (
+                            renewed
+                            + _CONNECTION_SLOT_LEASE_SECONDS
+                            - _CONNECTION_SLOT_HEARTBEAT_SECONDS
+                            - 1.0
+                        )
+                        if now >= last:
                             # 22: Informix Lakebase slot not renewed for {:.0f}s, and its lease runs
                             # out before the next renewal; treating the lease as lost: {}
                             logging.getLogger(__name__).warning(
@@ -16707,17 +16730,8 @@ def register_lakeflow_source(spark):
                             return
                         # Again no later than that last renewal still in time: a failure just
                         # short of it slept a whole heartbeat, and the try after it began as the
-                        # lease ran out.
-                        wait = max(
-                            1.0,
-                            min(
-                                _CONNECTION_SLOT_HEARTBEAT_SECONDS,
-                                renewed
-                                + _CONNECTION_SLOT_LEASE_SECONDS
-                                - _CONNECTION_SLOT_HEARTBEAT_SECONDS
-                                - now,
-                            ),
-                        )
+                        # lease ran out; held to a second at least, it began past it.
+                        wait = min(_CONNECTION_SLOT_HEARTBEAT_SECONDS, last - now)
                         # 23: Informix Lakebase slot renewal failed; will retry
                         logging.getLogger(__name__).debug(_m(23), exc_info=True)
             finally:
@@ -16849,7 +16863,9 @@ def register_lakeflow_source(spark):
                         _m(25, wait, getattr(self, "_connection_slot", None)),
                     )
             with context:
-                with self._connect_lock:
+                with self._poisoning_connect_lock(superseded, in_flight) as locked:
+                    if not locked:
+                        return  # released while it waited: the release clears the loss
                     if superseded():
                         # Released while this waited for the operation lock: release_connection
                         # closed the transport and cleared the loss, unless it ran before the loss
@@ -16897,6 +16913,32 @@ def register_lakeflow_source(spark):
                         # With an operation in flight the loss stands until one has seen it.
                         if lease_lost is not None and not in_flight:
                             lease_lost.clear()
+
+        @contextlib.contextmanager
+        def _poisoning_connect_lock(self, superseded: Callable[[], bool], in_flight: bool):
+            # Docstring: The connect lock for a lease's poisoning; yields False, unlocked, once
+            # the lease was released while it waited.
+            #
+            # Held by a connect (a login or a setup statement blocked), the session's socket is
+            # shut first, as the close under the lock would only once the connect returned,
+            # past the lease (see InformixSqliClient.close). Waited for in steps: a release
+            # begun meanwhile joins this thread under the lock, and waited out its join (3 s).
+
+            if not self._connect_lock.acquire(blocking=False):
+                if in_flight and not superseded():
+                    self._lease_loss_unseen = True
+                    close = getattr(self.transport, "close", None)
+                    with contextlib.suppress(Exception):
+                        if close is not None:
+                            close(abrupt=True)
+                while not self._connect_lock.acquire(timeout=0.1):
+                    if superseded():
+                        yield False
+                        return
+            try:
+                yield True
+            finally:
+                self._connect_lock.release()
 
         @classmethod
         def _remove_connection_slot_tree(cls, path: str, *, empty_only: bool = False) -> None:
@@ -20595,8 +20637,8 @@ def register_lakeflow_source(spark):
         # separate readers whose estimates have already saturated, which is exactly the
         # observed failure: when every waiter's hint-derived estimate lands on the same
         # high rank, a proven backlog has to be able to outrank it. Banding guarantees
-        # that any truncating flow outranks every non-truncating one, while the estimate
-        # still orders readers within each band.
+        # that any truncating flow outranks every non-truncating one. The estimate orders
+        # the non-truncating readers in the low band; in the high band the streak alone does.
 
         proven_floor = _CONNECTION_BACKLOG_RANK_LEVELS // 2
         estimated = 0 if backlog <= 0 else min(proven_floor - 1, backlog.bit_length() // 4)
@@ -21797,9 +21839,10 @@ def register_lakeflow_source(spark):
                 )
             if _SNAPSHOT_BOUNDARY_LSN_OPTION in options:
                 raw = str(options[_SNAPSHOT_BOUNDARY_LSN_OPTION]).strip()
-                if not raw or not raw.isdigit():
+                if not raw or not (raw.isascii() and raw.isdigit()):
                     # 258: Option '{}' must be a non-negative integer
                     raise ValueError(_m(258, _SNAPSHOT_BOUNDARY_LSN_OPTION))
+                _strict_lsn(raw, _SNAPSHOT_BOUNDARY_LSN_OPTION)  # an LSN, below 2^64, as read (336)
 
         def _table_snapshot_source(self, table_options: dict[str, str]) -> str | None:
             # Docstring: The table's ``snapshot.source`` Volume path (table option, then connection).
@@ -27126,7 +27169,7 @@ def register_lakeflow_source(spark):
     ########################################################
 
     _PAM_PROVIDER_GROUP = "lakeflow_informix.pam_providers"
-    _PAM_PROVIDER_OPTION_PREFIX = "authentication.provider.option."
+    _PAM_PROVIDER_OPTION_PREFIX = _CREDENTIAL_OPTION_PREFIX
     # What a provider is handed besides its own options, which may not replace these.
     _PAM_PROVIDER_SETTINGS = ("username", "password", "pam.echo.response")
 
@@ -27443,17 +27486,19 @@ def register_lakeflow_source(spark):
                             return
                         _spill_open(largest)
 
-                def _compact_finished() -> None:
+                def _compact_finished(force: bool = False) -> None:
                     # A poll restarted at an old open BEGIN reads again every transaction the
                     # stream served since, and a rolled-back one serves nobody. Kept, their
                     # records reached a poll bound before anything new: the poll ended there,
                     # or failed (54), at every poll, and a shared shard, which re-reads from
                     # the same BEGIN, never got past them again. They go before a bound
                     # ends the poll, once they are a quarter of what it holds, so that a pass
-                    # over the records always frees a good part of them.
+                    # over the records always frees a good part of them; or ``force``d, before
+                    # a bound fails the poll (54) that what they hold may let it read on.
                     nonlocal retained_bytes, finished_records, finished_bytes
                     if not finished or (
-                        finished_records * 4 < len(records)
+                        not force
+                        and finished_records * 4 < len(records)
                         and not (max_poll_bytes and finished_bytes * 4 >= retained_bytes)
                     ):
                         return
@@ -27533,6 +27578,8 @@ def register_lakeflow_source(spark):
                         if max_poll_bytes and retained_bytes > max_poll_bytes:
                             _compact_finished()
                             _spill_to_bound(lambda: retained_bytes > max_poll_bytes)
+                            if retained_bytes > max_poll_bytes:
+                                _compact_finished(force=not completed_transactions)
                         if max_poll_bytes and retained_bytes > max_poll_bytes:
                             _stop_at_poll_bound(f"cdc.max.poll.bytes={max_poll_bytes}")
                             truncated = True
@@ -27568,6 +27615,8 @@ def register_lakeflow_source(spark):
                         if len(records) >= max_poll_records:
                             _compact_finished()
                             _spill_to_bound(lambda: len(records) >= max_poll_records)
+                            if len(records) >= max_poll_records:
+                                _compact_finished(force=not completed_transactions)
                         if len(records) >= max_poll_records:
                             _stop_at_poll_bound(f"cdc.max.poll.records={max_poll_records}")
                             truncated = True
@@ -30264,7 +30313,11 @@ def register_lakeflow_source(spark):
                     start_offset
                 ):
                     end_offset.pop("trigger_boundary_retry_count", None)
-                end_offset.pop("schema_transition_retry_count", None)
+                # Kept too where this read raised it: a chunk put back (_dropped_chunk_end).
+                if _schema_transition_retry_count(end_offset) <= _schema_transition_retry_count(
+                    start_offset
+                ):
+                    end_offset.pop("schema_transition_retry_count", None)
                 # Deliberately NOT reset here, unlike every counter above. Those reset
                 # because the read succeeded at the thing they counted failures of; a
                 # bootstrap that still has no boundary has not succeeded and must keep
@@ -32122,6 +32175,7 @@ def register_lakeflow_source(spark):
             for name in names:
                 if (
                     name.startswith("page-")
+                    and name[5:].isascii()
                     and name[5:].isdigit()
                     and (missing or int(name[5:]) >= staged)
                 ):

@@ -862,8 +862,8 @@ def _backlog_rank(backlog: int, streak: int = 0) -> int:
     # separate readers whose estimates have already saturated, which is exactly the
     # observed failure: when every waiter's hint-derived estimate lands on the same
     # high rank, a proven backlog has to be able to outrank it. Banding guarantees
-    # that any truncating flow outranks every non-truncating one, while the estimate
-    # still orders readers within each band.
+    # that any truncating flow outranks every non-truncating one. The estimate orders
+    # the non-truncating readers in the low band; in the high band the streak alone does.
 
     proven_floor = _CONNECTION_BACKLOG_RANK_LEVELS // 2
     estimated = 0 if backlog <= 0 else min(proven_floor - 1, backlog.bit_length() // 4)

@@ -467,8 +467,8 @@ def _purged_project(
         if time.monotonic() >= limit:
             raise LakebaseStateError(f"purged Lakebase project {project_id} is still visible")
         # Still a tombstone: its purge, this process's or another's, under way. Not asked
-        # for again (see _purge_project).
-        time.sleep(_PURGE_POLL_SECONDS)
+        # for again (see _purge_project). No longer than the wait has left.
+        time.sleep(max(0.0, min(_PURGE_POLL_SECONDS, limit - time.monotonic())))
 
 
 def _endpoint_facts(
@@ -823,6 +823,11 @@ class StagingCredentialProvider:
     def bearer(self) -> str:
         with self._lock:
             now = self._clock()
+            expired = self._token is not None and now - self._minted_at >= self._expires_after
+            if self._token is None and self.rejected and now < self._refresh_retry_at:
+                # Dropped run out a moment ago (below): asked again a minute on, not at every
+                # Files API call, each a token request retried up to four times.
+                raise WorkspaceHttpError("the snapshot-staging token could not be replaced", 401)
             if self._token is None:
                 # First mint uses the carried bootstrap credential; a failure here is
                 # fatal for REST and surfaces as StagingTokenUnavailable to the caller.
@@ -831,7 +836,11 @@ class StagingCredentialProvider:
                 # a reader running longer, through a passing control-plane failure, was
                 # left on that expired credential for good while its chain was still good.
                 self._mint_through_chain(lambda error: True)
-            elif now - self._minted_at >= self._refresh_after and now >= self._refresh_retry_at:
+            elif expired or (
+                now - self._minted_at >= self._refresh_after and now >= self._refresh_retry_at
+            ):
+                # Run out, tried now whatever the wait: refused while it waited, it was no
+                # rejected token, so an auto transport never moved to FUSE.
                 try:
                     # The minting token refused (expired over an idle gap, or revoked): the
                     # starting credential, as refresh() does. Kept failing, the bearer ran
@@ -846,6 +855,7 @@ class StagingCredentialProvider:
                         # that cannot refresh it, and every read of them was refused (401).
                         # Dropped and rejected, as a failed refresh() leaves it.
                         self._token, self.rejected = None, True
+                        self._refresh_retry_at = now + _STAGING_TOKEN_REFRESH_RETRY_SECONDS
                         raise WorkspaceHttpError(
                             "the snapshot-staging token expired and could not be replaced", 401
                         ) from error
@@ -859,12 +869,6 @@ class StagingCredentialProvider:
                         _STAGING_TOKEN_REFRESH_RETRY_SECONDS,
                         exc_info=True,
                     )
-            if self._token is not None and now - self._minted_at >= self._expires_after:
-                # Run out while a failed refresh's next try waits: refused, not handed out
-                # into split descriptors; kept for that try, which a minute on tries again.
-                raise WorkspaceHttpError(
-                    "the snapshot-staging token expired and could not be replaced yet", 401
-                )
             return self._token or ""
 
     def _mint_through_chain(self, falls_back: Callable[[Exception], bool]) -> None:
@@ -936,7 +940,7 @@ class StagingCredentialProvider:
         self._token, self._token_id = token, token_id
         self._minter, self._minter_id = minter, minter_id
         self._minted_at = self._clock()
-        self.rejected = False
+        self.rejected, self._refresh_retry_at = False, 0.0
         lifetime = min(
             [self._lifetime_seconds] + [value for value in (granted, minter_granted) if value]
         )

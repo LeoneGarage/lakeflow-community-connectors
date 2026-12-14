@@ -546,6 +546,8 @@ class RegistrationContractTests(LakeflowContractCase):
             "password": "informix-secret",
             "authentication.pam.echo.response": "echo-secret",
             "lakebase.admin_password": "admin-secret",
+            # An authentication provider's own options: its secrets among them.
+            "authentication.provider.option.otp.seed": "seed-secret",
         }
         connector = self.connector(FakeBridge(), **secrets, **{"transform.hash.key": "hash-secret"})
         secrets["lakebase.password"] = connector.options["lakebase.password"]

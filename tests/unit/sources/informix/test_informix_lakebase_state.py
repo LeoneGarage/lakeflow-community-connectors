@@ -1803,6 +1803,29 @@ class LakebaseProjectNamingTests(unittest.TestCase):
         self.assertNotIn(state._provision_key(), lakebase_state.LakebaseState._provisioned)
         self.assertIsNone(state._facts)
 
+    def test_a_connect_with_little_time_left_provisions_within_it(self):
+        # A heartbeat's reconnect after a DNS error, which forgets the provisioning, ran a
+        # provisioning of up to lakebase.provision.timeout.seconds (180 s), longer than the
+        # whole lease it was renewing.
+        state = lakebase_state.LakebaseState({}, "identity")
+        state._facts = None
+        with (
+            mock.patch.object(state, "provision", return_value={"host": "h"}) as provision,
+            mock.patch.object(state, "_open", return_value=mock.Mock()),
+        ):
+            state.connect(timeout=5.0)
+        provision.assert_called_once_with(5.0)
+        held = threading.Lock()
+        held.acquire()  # another thread provisioning
+        try:
+            with mock.patch.object(lakebase_state.LakebaseState, "_lock", return_value=held):
+                started = time.monotonic()
+                with self.assertRaisesRegex(lakebase_state.LakebaseStateError, "timed out"):
+                    lakebase_state.LakebaseState({}, "identity").provision(timeout=0.1)
+                self.assertLess(time.monotonic() - started, 5)
+        finally:
+            held.release()
+
     def test_provisioning_timeout_must_be_positive(self):
         with self.assertRaisesRegex(ValueError, "lakebase.provision.timeout.seconds"):
             lakebase_state.LakebaseState({"lakebase.provision.timeout.seconds": "0"}, "identity")
@@ -3828,23 +3851,42 @@ class StagingCredentialProviderTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 401)
         self.assertTrue(provider.rejected)
 
-    def test_a_token_past_its_lifetime_is_not_handed_out_while_its_retry_waits(self):
+    def test_a_token_past_its_lifetime_is_refreshed_whatever_its_retry_wait(self):
         # A refresh that failed within a minute of the token's end put the next try past
-        # it, and until then the token was handed out, run out, its lifetime unchecked.
-        api = _StagingTokenApi()
-        now = {"t": 0.0}
-        provider, _ = self._provider(api, clock=lambda: now["t"], lifetime_seconds=1000)
-        self.assertEqual(provider.bearer(), "dapi-1")
-        api.dead_credentials.update({"mint-1", "bootstrap-token"})
-        now["t"] = 980.0
-        self.assertEqual(provider.bearer(), "dapi-1")  # still in its lifetime
-        tries = len(api.create_tokens) + len(api.minter_tokens)
-        now["t"] = 1001.0
-        with self.assertRaises(lakebase_state.WorkspaceHttpError) as raised:
-            provider.bearer()
-        self.assertEqual(raised.exception.status_code, 401)
-        # Refused, not tried again before its minute: every Files API call asks.
-        self.assertEqual(len(api.create_tokens) + len(api.minter_tokens), tries)
+        # it. Until then the token was handed out run out, and then refused unrejected,
+        # so the Files API raised its 401 as is and an auto transport never moved to FUSE.
+        # Now it is tried at once: replaced if it can be, else dropped and rejected, and
+        # asked again a minute on, not at every call.
+        for recovered in (False, True):
+            with self.subTest(recovered=recovered):
+                api = _StagingTokenApi()
+                now = {"t": 0.0}
+                provider, _ = self._provider(api, clock=lambda: now["t"], lifetime_seconds=1000)
+                self.assertEqual(provider.bearer(), "dapi-1")
+                api.dead_credentials.update({"mint-1", "bootstrap-token"})
+                now["t"] = 980.0
+                self.assertEqual(provider.bearer(), "dapi-1")  # still in its lifetime
+                if recovered:
+                    api.dead_credentials.clear()
+                def tries():
+                    return sum(path == "/api/2.0/token/create" for _, path, _ in api.calls)
+
+                before = tries()
+                now["t"] = 1001.0
+                if recovered:
+                    self.assertEqual(provider.bearer(), "dapi-2")
+                    self.assertFalse(provider.rejected)
+                    continue
+                with self.assertRaises(lakebase_state.WorkspaceHttpError) as raised:
+                    provider.bearer()
+                self.assertEqual(raised.exception.status_code, 401)
+                self.assertTrue(provider.rejected)
+                self.assertGreater(tries(), before)  # tried at once, whatever the wait
+                before = tries()
+                now["t"] = 1002.0
+                with self.assertRaises(lakebase_state.WorkspaceHttpError):
+                    provider.bearer()
+                self.assertEqual(tries(), before)
 
     def test_a_rejected_token_is_replaced_through_the_minting_token(self):
         api = _StagingTokenApi()

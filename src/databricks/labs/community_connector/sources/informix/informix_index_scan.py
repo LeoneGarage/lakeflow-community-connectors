@@ -79,6 +79,7 @@ from databricks.labs.community_connector.sources.informix.informix_transactions 
     _operation,
     _record_matches,
     _refuse_altered_changes,
+    _strict_lsn,
     _validated_volume_location,
 )
 from databricks.labs.community_connector.sources.informix.informix_unl_format import (
@@ -1278,9 +1279,10 @@ class _IndexScanMixin:
             )
         if _SNAPSHOT_BOUNDARY_LSN_OPTION in options:
             raw = str(options[_SNAPSHOT_BOUNDARY_LSN_OPTION]).strip()
-            if not raw or not raw.isdigit():
+            if not raw or not (raw.isascii() and raw.isdigit()):
                 # 258: Option '{}' must be a non-negative integer
                 raise ValueError(_m(258, _SNAPSHOT_BOUNDARY_LSN_OPTION))
+            _strict_lsn(raw, _SNAPSHOT_BOUNDARY_LSN_OPTION)  # an LSN, below 2^64, as read (336)
 
     def _table_snapshot_source(self, table_options: dict[str, str]) -> str | None:
         # Docstring: The table's ``snapshot.source`` Volume path (table option, then connection).

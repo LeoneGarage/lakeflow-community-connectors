@@ -872,6 +872,38 @@ class CdcProtocolContractTests(LakeflowContractCase):
         ):
             poll(104, 3)
 
+    def test_finished_transactions_go_before_a_bound_fails_the_poll(self):
+        # Let go of only once they are a quarter of the poll's records, finished transactions
+        # fewer than that stayed, and the bound failed the poll (54) with nothing completed,
+        # where dropping them let it read on to a commit.
+        stream = [{"op": "BEGIN", "tx_id": 1, "lsn": 100}]
+        stream += [{"op": "INSERT", "tx_id": 1, "lsn": 101 + n} for n in range(20)]
+        stream += [
+            {"op": "BEGIN", "tx_id": 2, "lsn": 200},
+            {"op": "INSERT", "tx_id": 2, "lsn": 201},
+            {"op": "ROLLBACK", "tx_id": 2, "lsn": 202},
+            {"op": "BEGIN", "tx_id": 3, "lsn": 300},
+            {"op": "INSERT", "tx_id": 3, "lsn": 301},
+            {"op": "COMMIT", "tx_id": 3, "lsn": 302},
+        ]
+        capture = {
+            "identity": "demo:app.orders",
+            "logical_identity": "demo.app.orders",
+            "columns": ["id"],
+            "descriptors": [{"name": "id", "type_name": "INTEGER"}],
+        }
+        bridge = object.__new__(PurePythonInformixBridge)
+        bridge.options = {"cdc.max.poll.records": "24", "cdc.spill.records": "0"}
+        bridge.transport = FakeCdcTransport([stream])
+        with (
+            mock.patch.object(informix_module, "CdcFrameParser", RecordParser),
+            mock.patch.object(
+                informix_module, "decode_frame", side_effect=lambda frame, labels, **_: dict(frame)
+            ),
+        ):
+            records = bridge.read_changes([capture], 100, 1, 2)
+        self.assertEqual([tx.tx_id for tx in _committed_transactions(records)], [3])
+
     def test_finished_transactions_leave_every_byte_of_theirs_under_a_byte_bound(self):
         # The records of finished transactions no one uses went, but only their changes'
         # bytes: their BEGIN, ROLLBACK and DISCARD frames stayed in cdc.max.poll.bytes, and

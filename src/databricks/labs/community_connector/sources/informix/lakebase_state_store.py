@@ -202,19 +202,21 @@ class LakebaseState:
         # failed with it.
         return _WorkspaceApi(*_workspace_credentials(self._options))
 
-    def provision(self) -> dict[str, Any]:
-        # Docstring: Idempotently ensure the project, endpoint, and schema all exist.
+    def provision(self, timeout: float | None = None) -> dict[str, Any]:
+        # Docstring: Idempotently ensure the project, endpoint, and schema all exist, within
+        # ``timeout`` where it is shorter than lakebase.provision.timeout.seconds.
 
         key = self._provision_key()
         cached = LakebaseState._provisioned.get(key)
         if cached is not None:
             self._facts = cached
             return cached
-        deadline = time.monotonic() + self._provision_timeout_seconds
+        limit = min(self._provision_timeout_seconds, timeout or self._provision_timeout_seconds)
+        deadline = time.monotonic() + limit
         lock = LakebaseState._lock()
-        if not lock.acquire(timeout=self._provision_timeout_seconds):
+        if not lock.acquire(timeout=limit):
             raise LakebaseStateError(
-                f"Lakebase provisioning timed out after {self._provision_timeout_seconds:g}s "
+                f"Lakebase provisioning timed out after {limit:g}s "
                 f"waiting for the provisioning lock for project {self._project_id}"
             )
         try:
@@ -327,13 +329,12 @@ class LakebaseState:
         #
         # ``psycopg2`` is preinstalled on the Databricks runtime; ``psycopg`` (v3)
         # is accepted as an alternative so the module also works where only that
-        # is present. ``timeout`` shortens the connect timeout, for a caller with less
-        # time than that left (a slot lease's renewal).
+        # is present. ``timeout`` bounds the connect and a provisioning it needs again, for
+        # a caller with less time than those take (a slot lease's renewal, after a DNS error).
 
-        facts = self._facts or self.provision()
-        # Always the state role: its password needs no control-plane call and
-        # cannot expire mid-stream. The admin identity is reached only through
-        # ``_connect_as_admin``, during provisioning.
+        facts = self._facts or self.provision(timeout)
+        # Always the state role: its password needs no control-plane call and cannot expire
+        # mid-stream. The admin identity is reached only in provisioning (_connect_as_admin).
         try:
             return self._open(
                 facts,
@@ -343,12 +344,11 @@ class LakebaseState:
             )
         except Exception as error:
             if _stale_provisioning_error(error):
-                # The project was re-created under another host since this process
-                # provisioned it, or the role's password changed under it: provisioned
-                # once per process, every later connect failed. Forget it, so the next
-                # connect provisions again and repairs the role. Not for other failures:
-                # provisioning needs the workspace API, whose credentials a long-running
-                # reader may no longer hold, where a plain retry would have worked.
+                # The project was re-created under another host since this process provisioned
+                # it, or the role's password changed under it: provisioned once per process,
+                # every later connect failed. Forget it, so the next connect provisions again
+                # and repairs the role. Not for other failures: that needs the workspace API,
+                # whose credentials a long-running reader may lack, where a retry would do.
                 key = self._provision_key()
                 if LakebaseState._provisioned.get(key) is facts:
                     LakebaseState._provisioned.pop(key, None)

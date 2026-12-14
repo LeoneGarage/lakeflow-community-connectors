@@ -86,6 +86,12 @@ class TransactionsContractTests(LakeflowContractCase):
         with self.assertRaisesRegex(InformixError, "unsigned 64-bit"):
             _sortable_lsn(1 << 64)
 
+    def test_a_number_given_as_text_is_ascii_digits(self):
+        # \d matches any script's digits: Arabic-Indic ones read as 9088.
+        with self.assertRaisesRegex(ValueError, "must be an integer"):
+            informix_module._strict_int("\u0669\u0660\u0668\u0668", "an LSN")
+        self.assertEqual(informix_module._strict_int("-12", "a number"), -12)
+
     def test_a_redirect_allowlist_names_ipv6_in_brackets_and_hosts_in_any_case(self):
         allowlist = informix_module._redirect_allowlist(
             "IFX-HDR.Corp.Internal.:9088, [FD00:0::1]:9089, 10.0.0.5:9090"

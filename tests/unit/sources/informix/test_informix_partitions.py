@@ -110,6 +110,17 @@ class PartitionsContractTests(LakeflowContractCase):
         rows = list(connector.read_partition("app.orders", partitions[0], options))
         self.assertEqual(str(rows[0]["amt"]), "1.5000")
 
+    def test_a_retry_count_a_read_raised_is_kept_past_the_reset(self):
+        # A chunk put back for a changed layout raises schema_transition_retry_count, which
+        # the reset after every served read then took away again, from 1 to none to 1.
+        connector = self.connector(FakeBridge())
+        start = {**_stream_offset(10), "schema_transition_retry_count": 1}
+        raised = {**_stream_offset(10), "schema_transition_retry_count": 2}
+        _rows, end = connector._reset_retry_counts((iter(()), raised), start)
+        self.assertEqual(end["schema_transition_retry_count"], 2)
+        _rows, end = connector._reset_retry_counts((iter(()), dict(start)), start)
+        self.assertNotIn("schema_transition_retry_count", end)
+
     def test_a_tables_text_is_measured_in_the_connections_database_codeset(self):
         connector = self.connector(FakeBridge(), **{"DB_LOCALE": "en_US.819"})
         self.assertEqual(

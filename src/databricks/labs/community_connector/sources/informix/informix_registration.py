@@ -1076,8 +1076,10 @@ def _install_registration(state: dict[str, Any]) -> None:
             _CAPTURED_WORKSPACE.pop(key, None)
 
 
-# The options holding a credential. transform.hash.key is a secret too, but an executor
-# hashes with it.
+# The options holding a credential, and an authentication provider's (its secrets among
+# them; see informix_bridge), which executors never sign in with. transform.hash.key is a
+# secret too, but an executor hashes with it.
+_CREDENTIAL_OPTION_PREFIX = "authentication.provider.option."
 _CREDENTIAL_OPTIONS = frozenset(
     {
         "password",
@@ -1096,7 +1098,13 @@ def _without_credentials(options: Any) -> dict[Any, Any]:
     return {
         name: value
         for name, value in options.items()
-        if not (isinstance(name, str) and name.lower() in _CREDENTIAL_OPTIONS)
+        if not (
+            isinstance(name, str)
+            and (
+                name.lower() in _CREDENTIAL_OPTIONS
+                or name.lower().startswith(_CREDENTIAL_OPTION_PREFIX)
+            )
+        )
     }
 
 

@@ -1214,7 +1214,11 @@ class _PartitionMixin:
                 start_offset
             ):
                 end_offset.pop("trigger_boundary_retry_count", None)
-            end_offset.pop("schema_transition_retry_count", None)
+            # Kept too where this read raised it: a chunk put back (_dropped_chunk_end).
+            if _schema_transition_retry_count(end_offset) <= _schema_transition_retry_count(
+                start_offset
+            ):
+                end_offset.pop("schema_transition_retry_count", None)
             # Deliberately NOT reset here, unlike every counter above. Those reset
             # because the read succeeded at the thing they counted failures of; a
             # bootstrap that still has no boundary has not succeeded and must keep

@@ -199,7 +199,7 @@ class _BridgeSessionMixin:
                     # 12: Informix connection-capacity lease was lost before the SQLI operation
                     raise ConnectionCapacityUnavailable(_m(12))
                 self._connected = True
-            except Exception:
+            except BaseException:  # interrupted too: the socket and slot go as for a failure
                 # The session may be open already: a check after the login failed. Not
                 # closed, it stayed open on the server while its slot went to another
                 # reader, outside max.concurrent.connections, and release_connection
@@ -230,6 +230,11 @@ class _BridgeSessionMixin:
         connect = getattr(self.transport, "connect", None)
         if callable(connect):
             connect()
+            if lease_lost is not None and lease_lost.is_set():
+                # Lost while it connected again: no further setup on a session outside
+                # max.concurrent.connections (_ensure_connected closes it).
+                # 12: Informix connection-capacity lease was lost before the SQLI operation
+                raise ConnectionCapacityUnavailable(_m(12))
 
     def _end_ansi_transaction(self, *, rollback: bool = False) -> None:
         # Docstring: End the transaction an operation's statements opened in an ANSI database,
@@ -867,10 +872,16 @@ class _BridgeSessionMixin:
                     connection = None
                     # A transient error must not drop a healthy lease, but once the next
                     # renewal would come after the lease has run out, another reader may
-                    # reclaim the slot first, so the transport has to go now.
-                    if now - renewed + _CONNECTION_SLOT_HEARTBEAT_SECONDS >= (
-                        _CONNECTION_SLOT_LEASE_SECONDS
-                    ):
+                    # reclaim the slot first, so the transport has to go now. The last one in
+                    # time starts a renewal's length (its connect, a second at least, and its
+                    # query, up to a heartbeat on the socket timeout) before the lease's end.
+                    last = (
+                        renewed
+                        + _CONNECTION_SLOT_LEASE_SECONDS
+                        - _CONNECTION_SLOT_HEARTBEAT_SECONDS
+                        - 1.0
+                    )
+                    if now >= last:
                         # 22: Informix Lakebase slot not renewed for {:.0f}s, and its lease runs
                         # out before the next renewal; treating the lease as lost: {}
                         logging.getLogger(__name__).warning(
@@ -881,17 +892,8 @@ class _BridgeSessionMixin:
                         return
                     # Again no later than that last renewal still in time: a failure just
                     # short of it slept a whole heartbeat, and the try after it began as the
-                    # lease ran out.
-                    wait = max(
-                        1.0,
-                        min(
-                            _CONNECTION_SLOT_HEARTBEAT_SECONDS,
-                            renewed
-                            + _CONNECTION_SLOT_LEASE_SECONDS
-                            - _CONNECTION_SLOT_HEARTBEAT_SECONDS
-                            - now,
-                        ),
-                    )
+                    # lease ran out; held to a second at least, it began past it.
+                    wait = min(_CONNECTION_SLOT_HEARTBEAT_SECONDS, last - now)
                     # 23: Informix Lakebase slot renewal failed; will retry
                     logging.getLogger(__name__).debug(_m(23), exc_info=True)
         finally:
@@ -1023,7 +1025,9 @@ class _BridgeSessionMixin:
                     _m(25, wait, getattr(self, "_connection_slot", None)),
                 )
         with context:
-            with self._connect_lock:
+            with self._poisoning_connect_lock(superseded, in_flight) as locked:
+                if not locked:
+                    return  # released while it waited: the release clears the loss
                 if superseded():
                     # Released while this waited for the operation lock: release_connection
                     # closed the transport and cleared the loss, unless it ran before the loss
@@ -1071,6 +1075,32 @@ class _BridgeSessionMixin:
                     # With an operation in flight the loss stands until one has seen it.
                     if lease_lost is not None and not in_flight:
                         lease_lost.clear()
+
+    @contextlib.contextmanager
+    def _poisoning_connect_lock(self, superseded: Callable[[], bool], in_flight: bool):
+        # Docstring: The connect lock for a lease's poisoning; yields False, unlocked, once
+        # the lease was released while it waited.
+        #
+        # Held by a connect (a login or a setup statement blocked), the session's socket is
+        # shut first, as the close under the lock would only once the connect returned,
+        # past the lease (see InformixSqliClient.close). Waited for in steps: a release
+        # begun meanwhile joins this thread under the lock, and waited out its join (3 s).
+
+        if not self._connect_lock.acquire(blocking=False):
+            if in_flight and not superseded():
+                self._lease_loss_unseen = True
+                close = getattr(self.transport, "close", None)
+                with contextlib.suppress(Exception):
+                    if close is not None:
+                        close(abrupt=True)
+            while not self._connect_lock.acquire(timeout=0.1):
+                if superseded():
+                    yield False
+                    return
+        try:
+            yield True
+        finally:
+            self._connect_lock.release()
 
     @classmethod
     def _remove_connection_slot_tree(cls, path: str, *, empty_only: bool = False) -> None:

@@ -51,6 +51,7 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _m,
 )
 from databricks.labs.community_connector.sources.informix.informix_registration import (
+    _CREDENTIAL_OPTION_PREFIX,
     _cdc_text_error,
     _stale_capture_label_error,
 )
@@ -68,7 +69,7 @@ from databricks.labs.community_connector.sources.informix.sqli_codec import (
 # The entry-point group an installed package registers a PAM response provider in, under
 # the name authentication.provider gives (see _pam_provider and the README).
 _PAM_PROVIDER_GROUP = "lakeflow_informix.pam_providers"
-_PAM_PROVIDER_OPTION_PREFIX = "authentication.provider.option."
+_PAM_PROVIDER_OPTION_PREFIX = _CREDENTIAL_OPTION_PREFIX
 # What a provider is handed besides its own options, which may not replace these.
 _PAM_PROVIDER_SETTINGS = ("username", "password", "pam.echo.response")
 
@@ -385,17 +386,19 @@ class PurePythonInformixBridge(
                         return
                     _spill_open(largest)
 
-            def _compact_finished() -> None:
+            def _compact_finished(force: bool = False) -> None:
                 # A poll restarted at an old open BEGIN reads again every transaction the
                 # stream served since, and a rolled-back one serves nobody. Kept, their
                 # records reached a poll bound before anything new: the poll ended there,
                 # or failed (54), at every poll, and a shared shard, which re-reads from
                 # the same BEGIN, never got past them again. They go before a bound
                 # ends the poll, once they are a quarter of what it holds, so that a pass
-                # over the records always frees a good part of them.
+                # over the records always frees a good part of them; or ``force``d, before
+                # a bound fails the poll (54) that what they hold may let it read on.
                 nonlocal retained_bytes, finished_records, finished_bytes
                 if not finished or (
-                    finished_records * 4 < len(records)
+                    not force
+                    and finished_records * 4 < len(records)
                     and not (max_poll_bytes and finished_bytes * 4 >= retained_bytes)
                 ):
                     return
@@ -475,6 +478,8 @@ class PurePythonInformixBridge(
                     if max_poll_bytes and retained_bytes > max_poll_bytes:
                         _compact_finished()
                         _spill_to_bound(lambda: retained_bytes > max_poll_bytes)
+                        if retained_bytes > max_poll_bytes:
+                            _compact_finished(force=not completed_transactions)
                     if max_poll_bytes and retained_bytes > max_poll_bytes:
                         _stop_at_poll_bound(f"cdc.max.poll.bytes={max_poll_bytes}")
                         truncated = True
@@ -510,6 +515,8 @@ class PurePythonInformixBridge(
                     if len(records) >= max_poll_records:
                         _compact_finished()
                         _spill_to_bound(lambda: len(records) >= max_poll_records)
+                        if len(records) >= max_poll_records:
+                            _compact_finished(force=not completed_transactions)
                     if len(records) >= max_poll_records:
                         _stop_at_poll_bound(f"cdc.max.poll.records={max_poll_records}")
                         truncated = True

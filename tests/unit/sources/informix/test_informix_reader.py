@@ -733,6 +733,11 @@ class ReaderContractTests(LakeflowContractCase):
             ({"snapshot.filter": "id > 1; DROP TABLE x"}, "is not a valid filter"),
             ({"snapshot.filter": "missing = 1"}, "uses column missing"),
             ({"snapshot.boundary.lsn": "soon"}, "non-negative integer"),
+            # Other scripts' digits ('\u00b2' failed later, Arabic-Indic read as 9088), and a
+            # number past the LSN domain, passed here and failed as the extract was read.
+            ({"snapshot.boundary.lsn": "\u00b2"}, "non-negative integer"),
+            ({"snapshot.boundary.lsn": "\u0669\u0660\u0668\u0668"}, "non-negative integer"),
+            ({"snapshot.boundary.lsn": str(1 << 64)}, "unsigned 64-bit"),
             ({"snapshot.unl.escape": "é"}, "single byte"),
         ):
             with self.subTest(options=options), self.assertRaisesRegex(Exception, message):

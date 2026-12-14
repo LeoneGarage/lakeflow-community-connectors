@@ -1636,6 +1636,32 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
                 bridge.transport.close.assert_called()
                 self.assertEqual(release.call_count, 0 if held else 1)
 
+    def test_a_connect_interrupted_leaves_no_session_or_slot(self):
+        # An interruption (KeyboardInterrupt, a cancelled task) during the login or setup
+        # skipped the close and the slot's release, as only an Exception was caught.
+        bridge = self._bridge()
+        bridge._connected = False
+        bridge.transport.state = None
+        with (
+            mock.patch.object(bridge, "_connect_transport", side_effect=KeyboardInterrupt),
+            mock.patch.object(bridge, "_acquire_connection_slot"),
+            mock.patch.object(bridge, "_apply_startup_jitter"),
+            mock.patch.object(bridge, "_release_connection_slot") as release,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            bridge._ensure_connected()
+        bridge.transport.close.assert_called()
+        release.assert_called_once()
+
+    def test_a_setup_reconnect_after_the_lease_went_runs_no_more_setup(self):
+        # A refused setup statement ends the session, and the bridge connects again for the
+        # next one: with the lease lost meanwhile, on a session outside the limit.
+        bridge = self._bridge()
+        bridge.transport.connect.side_effect = bridge._connection_lease_lost.set
+        with self.assertRaises(informix_module.ConnectionCapacityUnavailable):
+            bridge._session_probe_failed(RuntimeError("-272"))
+        bridge.transport.connect.assert_called_once()
+
     def test_a_stale_heartbeat_leaves_an_unseen_lease_loss_standing(self):
         # A heartbeat whose lease was released while it waited for the locks clears the
         # loss it published, as nothing is left to see it. A later read's lease loss,
@@ -1676,6 +1702,63 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
         self.assertFalse(stale.is_alive())
         self.assertTrue(lease.is_set())
         self.assertTrue(bridge._lease_loss_unseen)
+
+    def _poisoning_bridge(self):
+        bridge = self._bridge()
+        bridge._lease_signal_lock = threading.Lock()
+        bridge._slot_lease_deadline = None
+        bridge._lakebase_slot = object()
+        return bridge
+
+    def test_a_lease_lost_under_a_blocked_connect_shuts_its_socket_at_once(self):
+        # A connect holds the connect lock through its login and setup statements. The
+        # poisoning, its operation still in flight, waited for that lock before closing,
+        # and the session stayed open past the lease until the login gave up by itself.
+        bridge = self._poisoning_bridge()
+        slot, stop = bridge._lakebase_slot, threading.Event()
+        bridge._operation_lock.acquire()
+        bridge._connect_lock.acquire()  # the connect, blocked in its login
+        try:
+            with mock.patch.object(informix_module, "_POISON_OPERATION_LOCK_SECONDS", 0.05):
+                poisoning = threading.Thread(
+                    target=bridge._poison_connection_slot_lease, args=(slot, stop), daemon=True
+                )
+                poisoning.start()
+                deadline = time.monotonic() + 5
+                while not bridge.transport.close.called and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                bridge.transport.close.assert_called_with(abrupt=True)
+                self.assertTrue(bridge._lease_loss_unseen)
+        finally:
+            bridge._connect_lock.release()
+            bridge._operation_lock.release()
+        poisoning.join(5)
+        self.assertFalse(poisoning.is_alive())
+
+    def test_a_release_does_not_wait_out_its_join_on_a_poisoning_heartbeat(self):
+        # The release stops the heartbeat and joins it under both locks; a heartbeat poisoning
+        # the lease waited for the connect lock, and the release for the whole join (3 s).
+        bridge = self._poisoning_bridge()
+        slot, stop = bridge._lakebase_slot, threading.Event()
+        bridge._operation_lock.acquire()
+        bridge._connect_lock.acquire()
+        try:
+            with mock.patch.object(informix_module, "_POISON_OPERATION_LOCK_SECONDS", 0.05):
+                heartbeat = threading.Thread(
+                    target=bridge._poison_connection_slot_lease, args=(slot, stop), daemon=True
+                )
+                bridge._connection_slot_heartbeat = heartbeat
+                bridge._connection_slot_heartbeat_stop = stop
+                heartbeat.start()
+                time.sleep(0.3)  # past its operation-lock wait, on the connect lock
+                started = time.monotonic()
+                bridge._release_connection_slot(release=False)
+                self.assertLess(time.monotonic() - started, 1.0)
+        finally:
+            bridge._connect_lock.release()
+            bridge._operation_lock.release()
+        heartbeat.join(5)
+        self.assertFalse(heartbeat.is_alive())
 
     def test_every_callback_the_heartbeat_is_handed_actually_exists(self):
         # The regression, stated directly: the acquisition path passes bound
@@ -2061,6 +2144,47 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
         self.assertEqual(len(reported), 1)
         self.assertLessEqual(reported[0], renewed + lease)
         self.assertLessEqual(starts[-1], renewed + lease - heartbeat)
+
+    def test_no_renewal_starts_too_late_to_end_within_the_lease(self):
+        # A renewal that failed 89.5 s into the lease waited at least a second more, and the
+        # try after it, its connect and its query (up to a heartbeat on the socket timeout),
+        # ran past the lease. The last one in time starts a renewal's length before its end.
+        bridge = self._bridge()
+        heartbeat = informix_module._CONNECTION_SLOT_HEARTBEAT_SECONDS
+        lease = informix_module._CONNECTION_SLOT_LEASE_SECONDS
+        reported, starts, clock = [], [], [0.0]
+        stop = threading.Event()
+        state = mock.Mock()
+        state.connect.return_value = mock.Mock(closed=False)
+        bridge._lakebase = lambda: state
+
+        def wait(seconds):
+            clock[0] += seconds
+            return False
+
+        script = [(0.0, True), (59.5, False), (0.0, False), (0.0, False)]
+
+        def renew(_connection, _slot, **_kwargs):
+            took, held = script[len(starts)]
+            starts.append(clock[0])
+            clock[0] += took
+            if not held:
+                raise OSError("Lakebase unreachable")
+            return True
+
+        stop.wait = wait
+        with (
+            mock.patch.object(informix_module.time, "monotonic", lambda: clock[0]),
+            mock.patch.object(informix_module, "heartbeat_slot", side_effect=renew),
+        ):
+            bridge._heartbeat_connection_slot(
+                object(), stop, lambda: reported.append(clock[0]), claimed_at=0.0
+            )
+        renewed = starts[0]
+        self.assertEqual(len(reported), 1)
+        self.assertTrue(
+            all(start <= renewed + lease - heartbeat - 1.0 for start in starts[1:]), starts
+        )
 
     def test_a_slow_renewal_counts_the_lease_from_when_it_started(self):
         # Postgres stamps renewed_at as the renewal runs, so the lease runs from no later

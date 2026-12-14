@@ -733,6 +733,30 @@ class IndexScanContractTests(LakeflowContractCase):
         begin(95)
         self.assertIsNone(connector._scan_resume_state(table, scope, schema_id, 90, index))
 
+    def test_a_stray_directory_beside_a_scans_pages_is_left_alone(self):
+        # Its name taken for a page by isdigit(), "page-²" failed int() and the resume.
+        connector = self.connector(_KeylessIndexBridge())
+        table = Table.parse(_table(primary_keys=()), "demo")
+        scope = connector._pipeline_scope()
+        schema_id = "a" * 32
+        index = (["id"], [False])
+        begin, page = connector._scan_progress_writer(table, scope, schema_id, index, 1, 90)
+        begin(100)
+        page(
+            100,
+            0,
+            {"index": 0, "rows": 2, "bound": None, "before": 90, "after": 100, "cursor": None},
+        )
+        runs = os.path.join(
+            connector._snapshot_stage_namespace(table, scope, schema_id), "runs", "100"
+        )
+        for name in ("page-00000000", "page-²"):
+            os.makedirs(os.path.join(runs, name))
+            open(os.path.join(runs, name, "data.json.gz"), "wb").close()
+        resume = connector._scan_resume_state(table, scope, schema_id, 90, index)
+        self.assertEqual(resume["staged"], 1)
+        self.assertTrue(os.path.isdir(os.path.join(runs, "page-²")))
+
     def test_a_scan_whose_staged_pages_are_gone_starts_again(self):
         # The scan's records were kept while the pages they name were not (removed by hand,
         # or a sweep that kept one and not the other): resumed, a keyless table never opens

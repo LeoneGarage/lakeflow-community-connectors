@@ -268,6 +268,7 @@ class _ScanProgressMixin:
         for name in names:
             if (
                 name.startswith("page-")
+                and name[5:].isascii()
                 and name[5:].isdigit()
                 and (missing or int(name[5:]) >= staged)
             ):
