@@ -123,12 +123,15 @@ def _update_request(pipeline_id: str, update_id: str) -> str | None:
 _RESET_STATES = frozenset({"SETTING_UP_TABLES", "RUNNING", "STOPPING", "COMPLETED"})
 
 
-def _update_reset(pipeline_id: str, update: dict[str, Any]) -> bool:
-    # Docstring: Whether an update's events show it past RESETTING, which empties the targets.
+def _update_reset(pipeline_id: str, update: dict[str, Any], resetting: bool = False) -> bool:
+    # Docstring: Whether an update's events show it past RESETTING, which empties the targets;
+    # with ``resetting``, only one seen in RESETTING itself (an automatic retry, which may
+    # carry on from what the update it retries emptied rather than reset again).
 
     if not update.get("start_time"):
         # Never started, so never past RESETTING: asked from 'None', the events API refused.
         return False
+    seen = not resetting
     for event in pipeline_events(pipeline_id, str(update["start_time"])) or ():
         origin = event.get("origin") if isinstance(event.get("origin"), dict) else {}
         if origin.get("update_id") != update.get("update_id"):
@@ -136,8 +139,9 @@ def _update_reset(pipeline_id: str, update: dict[str, Any]) -> bool:
         details = event.get("details") if isinstance(event.get("details"), dict) else {}
         progress = details.get("update_progress")
         state = progress.get("state") if isinstance(progress, dict) else None
+        seen = seen or state == "RESETTING"
         if state in _RESET_STATES:
-            return True
+            return seen
         if state in {"CANCELED", "FAILED"}:
             return False
     return False
@@ -154,13 +158,18 @@ def _last_reset(pipeline_id: str) -> float | None:
 
     refreshes = 0
     for update in pipeline_updates(pipeline_id) or ():
-        if _update_purpose(update) != "full_refresh":
+        # An automatic retry of one as well: where the full refresh it retries failed before
+        # RESETTING, the retry is the update that empties the targets, its floors after.
+        retry = update.get("cause") == "RETRY_ON_FAILURE"
+        if _update_purpose({**update, "cause": None}) != "full_refresh":
             continue
         try:
             created = int(update["creation_time"]) / 1000
         except (KeyError, TypeError, ValueError):
             return None
-        if update.get("state") == "COMPLETED" or _update_reset(pipeline_id, update):
+        if (update.get("state") == "COMPLETED" and not retry) or _update_reset(
+            pipeline_id, update, resetting=retry
+        ):
             return created
         refreshes += 1
         if refreshes >= 3:

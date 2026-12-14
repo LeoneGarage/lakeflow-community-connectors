@@ -1274,6 +1274,18 @@ class ColumnRenameTests(_TableOptionTestCase):
 
     RENAME = {"rename_columns": '{"value": "label", "extra": "amount"}'}
 
+    def test_a_destination_name_with_a_control_character_is_refused(self):
+        # Only newline and tab were refused among the control characters: a carriage
+        # return, NUL or escape reached the destination's column name.
+        for name in ("b\rc", "b\x00c", "b\x1bc", "b\x7fc"):
+            with self.subTest(name=repr(name)), self.assertRaises(ValueError):
+                informix_module._column_renames({"rename_columns": json.dumps({"value": name})})
+
+    def test_transforms_given_as_a_json_array_are_refused(self):
+        # Read as pairs, [] and {} are both empty: an array was taken for no transforms.
+        with self.assertRaisesRegex(ValueError, "must map column names to expressions"):
+            informix_module._column_transforms({"transform_columns": "[]"})
+
     def test_renames_parse_from_json_or_pairs(self):
         parse = informix_module._column_renames
         expected = (("extra", "amount"), ("value", "label"))

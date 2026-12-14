@@ -67,6 +67,34 @@ class RegistrationContractTests(LakeflowContractCase):
         with self.assertRaisesRegex(InformixError, "no registration or checkpoint scope"):
             fresh.read_table("app.orders", {}, {})
 
+    def test_a_connector_with_no_registration_replays_a_first_batch_under_its_ends_scope(self):
+        # A replayed first batch has no checkpoint to take a scope from, only the end Spark
+        # logged: the simple reader's replay, and the partitioned reader's re-plan of a
+        # first batch, failed with 168 outside a pipeline.
+        bridge = FakeBridge()
+        _, end = self.connector(bridge).read_table("app.orders", {}, {})
+        replaying = self.connector(bridge)
+        replaying._registration_scope = None
+        options = {}
+        replayed = list(
+            informix_module._replay_between_offsets(
+                {},
+                end,
+                lambda offset: replaying.read_table("app.orders", offset, options),
+                options,
+                replaying.options,
+            )
+        )
+        self.assertEqual(sorted(row["id"] for row in replayed), [1, 2])
+        self.assertEqual(replaying._registration_scope, end["pipeline_scope"])
+
+        source = self.connector(bridge, registration_scope="partitioned")
+        logged = source.latest_offset("app.orders", {}, {})
+        replanning = self.connector(bridge)
+        replanning._registration_scope = None
+        replanning.get_partitions("app.orders", {}, {}, logged)
+        self.assertEqual(replanning._registration_scope, logged["pipeline_scope"])
+
     def test_a_replay_takes_a_blank_connection_wait_as_unset(self):
         # A simple reader's options come from the read as given, where a form leaves a field
         # nobody filled in as "". The replay read the wait itself, float(""), and failed

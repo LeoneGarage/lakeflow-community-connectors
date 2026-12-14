@@ -145,48 +145,7 @@ class _BridgeSessionMixin:
             # failing keeps it too, for the retry: release_connection frees it in the end.
             held = getattr(self, "_lakebase_slot", None) is not None
             if not bypass_capacity and not held:
-                budget = self._call_flag("attempt_budget")
-                budget = float(budget) if budget else None
-                # Lakebase can reap the state connection while this bridge sits idle
-                # between reads, or drop it during a long wait for a slot, which psycopg
-                # reports only once a query fails: reopen it and claim again. A live
-                # connection's error is real. The wait as a whole keeps its limit: each
-                # further claim gets what is left of it, not the whole of it again.
-                limit = float(
-                    self.options.get(
-                        "connection.wait.timeout.seconds",
-                        str(_DEFAULT_CONNECTION_WAIT_TIMEOUT_SECONDS),
-                    )
-                )
-                limit = limit if budget is None else min(limit, budget)
-                started, remaining = time.monotonic(), budget
-                # A daemon with no budget of its own waits by turnover: its limit is a
-                # window without any slot changing hands, begun again at each claim (see
-                # _acquire_connection_slot), not a span of wall-clock time to share out.
-                # Given what was left of that time, at least a second, a claim after a
-                # long wait on a pool turning over failed within that second.
-                turnover = budget is None and any(
-                    self.options.get(marker) == "true"
-                    for marker in (_DAEMON_SLOT_MARKER_OPTION, _SNAPSHOT_DAEMON_SLOT_MARKER_OPTION)
-                )
-                for attempt in range(_SLOT_CLAIM_RECONNECTS + 1):
-                    try:
-                        self._acquire_connection_slot(remaining)
-                        break
-                    except connection_lost_error_types():
-                        connection = getattr(self, "_lakebase_conn", None)
-                        if connection is not None and not connection.closed:
-                            raise
-                        if attempt >= _SLOT_CLAIM_RECONNECTS:
-                            raise
-                        # Closed by the client, it still held its descriptor until collected.
-                        if connection is not None:
-                            with contextlib.suppress(Exception):
-                                connection.close()
-                        self._lakebase_conn = None
-                        remaining = (
-                            None if turnover else max(limit - (time.monotonic() - started), 1.0)
-                        )
+                self._claim_connection_slot()
             try:
                 self._connect_transport()
                 if _transport_closed(self.transport):
@@ -209,8 +168,62 @@ class _BridgeSessionMixin:
                     with contextlib.suppress(Exception):
                         close()
                 if not held:
-                    self._release_connection_slot()
+                    # No Postgres I/O for a lease already lost: its release is a no-op.
+                    self._release_connection_slot(
+                        release=not (lease_lost is not None and lease_lost.is_set())
+                    )
                 raise
+
+    def _claim_connection_slot(self) -> None:
+        # Docstring: Claim a connection slot for _ensure_connected, within the read's wait.
+
+        budget = self._call_flag("attempt_budget")
+        budget = float(budget) if budget else None
+        # Lakebase can reap the state connection while this bridge sits idle
+        # between reads, or drop it during a long wait for a slot, which psycopg
+        # reports only once a query fails: reopen it and claim again. A live
+        # connection's error is real. The wait as a whole keeps its limit: each
+        # further claim gets what is left of it, not the whole of it again.
+        limit = float(
+            self.options.get(
+                "connection.wait.timeout.seconds",
+                str(_DEFAULT_CONNECTION_WAIT_TIMEOUT_SECONDS),
+            )
+        )
+        limit = limit if budget is None else min(limit, budget)
+        started, remaining = time.monotonic(), budget
+        # A daemon with no budget of its own waits by turnover: its limit is a
+        # window without any slot changing hands, begun again at each claim (see
+        # _acquire_connection_slot), not a span of wall-clock time to share out.
+        # Given what was left of that time, at least a second, a claim after a
+        # long wait on a pool turning over failed within that second.
+        turnover = budget is None and any(
+            self.options.get(marker) == "true"
+            for marker in (_DAEMON_SLOT_MARKER_OPTION, _SNAPSHOT_DAEMON_SLOT_MARKER_OPTION)
+        )
+        try:
+            for attempt in range(_SLOT_CLAIM_RECONNECTS + 1):
+                try:
+                    self._acquire_connection_slot(remaining)
+                    break
+                except connection_lost_error_types():
+                    connection = getattr(self, "_lakebase_conn", None)
+                    if connection is not None and not connection.closed:
+                        raise
+                    if attempt >= _SLOT_CLAIM_RECONNECTS:
+                        raise
+                    # Closed by the client, it still held its descriptor until collected.
+                    if connection is not None:
+                        with contextlib.suppress(Exception):
+                            connection.close()
+                    self._lakebase_conn = None
+                    remaining = None if turnover else max(limit - (time.monotonic() - started), 1.0)
+        except BaseException:
+            # Interrupted after the claim (its ticket's give-back, a cancelled
+            # task): the slot and its heartbeat go, as a failed connect's do.
+            if getattr(self, "_lakebase_slot", None) is not None:
+                self._release_connection_slot()
+            raise
 
     def _session_probe_failed(self, error: BaseException) -> None:
         # Docstring: After a session setup statement failed: raise if the connection broke or
@@ -631,8 +644,10 @@ class _BridgeSessionMixin:
         # claim. Seeding is idempotent and only ever adds rows, and both writes change
         # nothing until the limit does, so a bridge makes them once per limit rather
         # than on every claim. Both commit before the claim, so a claim that gives up
-        # leaves them in place.
-        seeded = (namespace, slot_count)
+        # leaves them in place. Per endpoint too: a project made again since starts with no
+        # rows, and every claim found none free until its deadline.
+        facts = getattr(self._lakebase(), "_facts", None) or {}
+        seeded = (namespace, slot_count, facts.get("host"))
         if getattr(self, "_seeded_connection_limit", None) != seeded:
             seed_slots(connection, namespace, slot_count)
             publish_connection_limit(
@@ -837,6 +852,10 @@ class _BridgeSessionMixin:
                         connection = self._lakebase().connect(
                             timeout=max(1.0, left - _CONNECTION_SLOT_HEARTBEAT_SECONDS)
                         )
+                    if stop.is_set():
+                        # Released while it connected, past the release's join: the progress
+                        # mark and the deadline are the next lease's now.
+                        return
                     # Taken before the renewal, so work done during it counts at the next.
                     progressed = getattr(self, "_slot_progressed", False)
                     self._slot_progressed = False
@@ -856,6 +875,8 @@ class _BridgeSessionMixin:
                         # belongs to someone else. Nothing to retry.
                         report_lease_lost()
                         return
+                    if stop.is_set():
+                        return  # released while it renewed: the deadline is the next lease's
                     renewed = attempt
                     self._slot_lease_deadline = renewed + _CONNECTION_SLOT_LEASE_SECONDS
                     # The next due from when this one began, as the lease counts: a whole
@@ -1088,7 +1109,8 @@ class _BridgeSessionMixin:
 
         if not self._connect_lock.acquire(blocking=False):
             if in_flight and not superseded():
-                self._lease_loss_unseen = True
+                # Not marked unseen here, unlocked: the operation woken would take the loss
+                # down while the slot was still held, and the next reconnect on it.
                 close = getattr(self.transport, "close", None)
                 with contextlib.suppress(Exception):
                     if close is not None:
@@ -1141,7 +1163,7 @@ class _BridgeSessionMixin:
                     lease_lost.clear()
                 self._lease_loss_unseen = False
                 if not self._connected:
-                    self._release_connection_slot()
+                    self._release_connection_slot(release=not lost)
                     self._clear_released_lease_loss()
                     return
                 # Publish the backlog hint here: this is the last point at which
@@ -1161,7 +1183,9 @@ class _BridgeSessionMixin:
                         close()
                 finally:
                     self._connected = False
-                    self._release_connection_slot()
+                    # A lost lease's release is a no-op or can't reach Lakebase (as the
+                    # poisoning's): not tried under both locks.
+                    self._release_connection_slot(release=not lost)
                     self._clear_released_lease_loss()
 
     def _clear_released_lease_loss(self) -> None:

@@ -1728,7 +1728,9 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
                 while not bridge.transport.close.called and time.monotonic() < deadline:
                     time.sleep(0.01)
                 bridge.transport.close.assert_called_with(abrupt=True)
-                self.assertTrue(bridge._lease_loss_unseen)
+                # Not marked unseen yet, without the lock: the operation woken would take the
+                # loss down with the slot still held, and the next would reconnect on it.
+                self.assertFalse(bridge.__dict__.get("_lease_loss_unseen"))
         finally:
             bridge._connect_lock.release()
             bridge._operation_lock.release()
@@ -1759,6 +1761,89 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
             bridge._operation_lock.release()
         heartbeat.join(5)
         self.assertFalse(heartbeat.is_alive())
+
+    def test_a_nested_operations_lease_loss_stands_for_the_outer_rollback(self):
+        # The nested operation took the loss down when it saw it, and the outer one, ending
+        # its ANSI transaction, sent ROLLBACK WORK over the session the lease no longer
+        # covers, holding the operation lock the poisoning waits for.
+        bridge = self._bridge()
+        bridge._is_ansi_database = True
+        bridge.transport.uncommitted = True
+        lease = bridge._connection_lease_lost
+
+        @informix_module._serialized_sqli_operation
+        def inner(owner):
+            lease.set()  # the poisoning, its operation in flight
+            owner._lease_loss_unseen = True
+            raise informix_module.SqliTransportError("socket shut by the poisoning")
+
+        @informix_module._serialized_sqli_operation
+        def outer(owner):
+            inner(owner)
+
+        with self.assertRaises(informix_module.ConnectionCapacityUnavailable):
+            outer(bridge)
+        bridge.transport.execute_command.assert_not_called()
+        self.assertFalse(lease.is_set())  # taken down by the outermost operation
+
+    def test_a_lost_leases_release_sends_no_release(self):
+        # Its release is a no-op (reclaimed) or can't reach Lakebase, and ran under both
+        # bridge locks, up to minutes in an outage.
+        bridge = self._bridge()
+        bridge._connected = False
+        bridge._lakebase_slot = object()
+        bridge._lease_signal_lock = threading.Lock()
+        bridge._connection_lease_lost.set()
+        with (
+            mock.patch.object(bridge, "_lakebase_connection", return_value=mock.Mock()),
+            mock.patch.object(informix_module, "release_slot") as release,
+        ):
+            bridge.release_connection()
+        release.assert_not_called()
+        self.assertIsNone(bridge._lakebase_slot)
+
+    def test_a_heartbeat_released_while_it_reconnected_leaves_the_next_lease_alone(self):
+        # Its reconnect outlasted the release's join: the bridge claimed another slot, and
+        # the stale heartbeat took that lease's progress mark and set its own deadline.
+        bridge = self._bridge()
+        stop = threading.Event()
+        state = mock.Mock()
+
+        def reconnect(timeout=None):
+            bridge._slot_progressed = True  # the next lease's
+            bridge._slot_lease_deadline = 999.0
+            stop.set()  # released meanwhile
+            return mock.Mock(closed=False)
+
+        state.connect.side_effect = reconnect
+        bridge._lakebase = lambda: state
+        # Two waits at most, so that a heartbeat going on renewing ends the test, not hangs it.
+        waits = iter([False, False])
+        stop.wait = lambda _seconds: next(waits, True)
+        with mock.patch.object(informix_module, "heartbeat_slot") as renew:
+            bridge._heartbeat_connection_slot(object(), stop, None)
+        renew.assert_not_called()
+        self.assertTrue(bridge._slot_progressed)
+        self.assertEqual(bridge._slot_lease_deadline, 999.0)
+
+    def test_a_claim_interrupted_after_it_won_gives_the_slot_back(self):
+        # An interruption during the ticket's give-back, after the claim had won, left the
+        # slot held and its heartbeat renewing, with no session.
+        bridge = self._bridge()
+        bridge._connected = False
+
+        def claim(_budget=None):
+            bridge._lakebase_slot = object()
+            raise KeyboardInterrupt  # in the give-back, after the claim
+
+        with (
+            mock.patch.object(bridge, "_acquire_connection_slot", side_effect=claim),
+            mock.patch.object(bridge, "_apply_startup_jitter"),
+            mock.patch.object(bridge, "_release_connection_slot") as release,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            bridge._ensure_connected()
+        release.assert_called_once()
 
     def test_every_callback_the_heartbeat_is_handed_actually_exists(self):
         # The regression, stated directly: the acquisition path passes bound
@@ -1950,7 +2035,8 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
             poisoner.join(5)
 
         self.assertFalse(poisoner.is_alive())
-        self.assertEqual([call.args[1] for call in release.call_args_list], [first])
+        # The first lease was lost when the read released it: no release went out for it.
+        self.assertEqual([call.args[1] for call in release.call_args_list], [])
         later.close.assert_not_called()
         self.assertIs(bridge._lakebase_slot, second)
         self.assertTrue(bridge._connected)
@@ -3124,6 +3210,23 @@ class FairSlotQueueWiringTests(unittest.TestCase):
 
         seed.assert_called_once()
         publish.assert_called_once()
+
+    def test_a_project_made_again_is_seeded_again(self):
+        # The project re-provisioned under another endpoint (recreated, its tables empty):
+        # seeded once per limit, the new conn_slots had no rows, and every claim found none
+        # free until its deadline.
+        bridge = self._bridge()
+        state = bridge._lakebase()
+        with mock.patch.object(
+            informix_module, "seed_slots", wraps=informix_module.seed_slots
+        ) as seed:
+            bridge._acquire_connection_slot()
+            bridge._release_connection_slot()
+            state._facts = {**(getattr(state, "_facts", None) or {}), "host": "recreated-host"}
+            bridge._acquire_connection_slot()
+            self.addCleanup(bridge._release_connection_slot)
+
+        self.assertEqual(seed.call_count, 2)
 
     def test_a_failed_claim_keeps_the_seeded_limit(self):
         # Both writes commit before the claim, so a starved reader that gives up and

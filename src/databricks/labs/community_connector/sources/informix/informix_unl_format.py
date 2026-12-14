@@ -115,8 +115,14 @@ def _parse_unload_fields(
             line = line[:-1]
     for character in line:
         if escape and escaped:
-            empty = character == " " and not value
-            value.append({"n": "\n", "r": "\r", "t": "\t"}.get(character, character))
+            # An escaped delimiter or escape is itself, whatever its letter names otherwise;
+            # an escaped space, under a space delimiter, that delimiter, not the empty value.
+            empty = character == " " and not value and delimiter != " "
+            value.append(
+                character
+                if character in (delimiter, escape)
+                else {"n": "\n", "r": "\r", "t": "\t"}.get(character, character)
+            )
             escaped = False
         elif escape and character == escape:
             escaped = True

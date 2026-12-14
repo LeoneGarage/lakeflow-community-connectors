@@ -787,10 +787,13 @@ _UNREACHABLE_ERRNOS = frozenset({errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EN
 # Errors in the statement itself, which a new session reads the same way: a syntax error
 # (a snapshot.filter's), a table or column not there, a privilege missing, a refused
 # newline, a value that does not convert or overflows. Retried as a lost connection, each
-# reconnected and failed again before the read did. Any other SQL error, a locked row's
-# among them, is still retried on a new session.
+# reconnected and failed again before the read did. So do a database opened under a locale
+# it does not match (-23197) or one the server cannot load (-23101), and a user or password
+# it does not know (-951, -952). Any other SQL error, a locked row's among them, is still
+# retried on a new session.
 _STATEMENT_SQL_ERRORS = frozenset(
-    {-201, -206, -217, -272, -282, -329, -387, -1213, -1226, -1262, -1263}
+    {-201, -206, -217, -272, -282, -329, -387, -951, -952, -1213, -1226, -1262, -1263}
+    | {-23101, -23197}
 )
 CONFIGURATION_ERRORS = (
     ssl.SSLCertVerificationError,

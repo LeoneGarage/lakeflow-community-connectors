@@ -513,5 +513,8 @@ null,
 "Option 'snapshot.filter' for '{}' changed from {!r} to {!r} after its file snapshot started, which served the rows before under the old one: set it back until the snapshot is done, or run a full refresh",
 "Option '{}' cannot be a line break ({!r}): records end at a newline whatever the options say, so as a delimiter or escape it splits or merges them",
 "snapshot.source '{}' has a {} boundary_time {} where its file snapshot started under {}: its rows carry the extract's commit time, and would land under two. Set it back until the snapshot is done, or run a full refresh",
-"UNLOAD value {!r} in snapshot.source does not fit its {} column (precision {}, scale {}), which holds no such value: the extract does not match the column. Re-extract it, or check snapshot.unl.delimiter"
+"UNLOAD value {!r} in snapshot.source does not fit its {} column (precision {}, scale {}), which holds no such value: the extract does not match the column. Re-extract it, or check snapshot.unl.delimiter",
+"UNLOAD value {!r} in snapshot.source is no {} value, a whole number from {} to {}: the extract does not match the column. Re-extract it, or check snapshot.unl.delimiter",
+"Informix incremental snapshot replay for '{}' has an exact copy's end offset with no {}: the offset is not one this connector wrote. Run a full refresh of the table",
+"Option '{}' must be a log position above 0, the one the extract was taken at"
 ]

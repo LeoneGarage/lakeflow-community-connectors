@@ -319,6 +319,36 @@ class SchemaContractTests(LakeflowContractCase):
         with self.assertRaisesRegex(InformixError, "Conflicting Informix upsert start"):
             connector._publish_upsert_channel_start(table, start, "f" * 32, live, scope)
 
+    def test_a_refusal_two_recorded_steps_on_is_recorded_where_the_delete_reader_waits(self):
+        # The upsert reader of an older layout takes the recorded steps on toward the live
+        # one and refused the last: its refusal was recorded at its checkpoint's node and the
+        # first step's only. Its delete reader takes every recorded step, waits at the last
+        # for the next, and found no refusal there: it failed at its deadline (307), not with
+        # the upsert reader's error (303).
+        bridge = FakeBridge()
+        _, behind = self.connector(bridge).read_table("app.orders", {}, {})
+
+        def run(now, checkpoint):
+            bridge.now = now
+            bridge.changes = [{"op": "TIMEOUT", "lsn": now}]
+            return self.connector(bridge).read_table("app.orders", checkpoint, {})[1]
+
+        bridge.tables[0]["columns"].append({"name": "x", "type_name": "INTEGER", "nullable": True})
+        ahead = run(120, behind)
+        bridge.tables[0]["columns"].append({"name": "y", "type_name": "INTEGER", "nullable": True})
+        ahead = run(140, ahead)
+        steps = [behind["schema_id"], ahead["schema_id"]]
+        bridge.tables[0]["columns"][1]["type_name"] = "INTEGER"  # value: no longer text
+        bridge.now = 160
+        bridge.changes = [{"op": "TIMEOUT", "lsn": 160}]
+        lagging = self.connector(bridge)
+        with self.assertRaises(InformixError):
+            rows, _ = lagging.read_table("app.orders", behind, {})
+            list(rows)
+        table = lagging._table("app.orders", {})
+        for waited_at in steps:
+            self.assertIsNotNone(lagging._schema_rejection(table, waited_at), waited_at)
+
     def test_a_looping_recorded_history_fails_closed(self):
         # Nodes from before transition ids hashed their predecessor can loop (a column added
         # and dropped again reused the first node). No node of the loop is left without a
@@ -920,6 +950,28 @@ class SchemaContractTests(LakeflowContractCase):
             rows, on = reader(4).read_table_deletes("app.orders", waiting, options)
         self.assertEqual([(row["id"], row["_informix_op"]) for row in rows], [(1, "d")])
         self.assertNotIn("floor_seed", on)
+
+    def test_an_auto_snapshot_own_start_no_resnapshot_can_replace_fails(self):
+        # A stale own start below the retained log, and this update's upsert reader reading
+        # on from a retained start of its own: no resnapshot comes in this update to replace
+        # the own start, and the delete reader waited for one, for good in a continuous
+        # update (427 bounded a triggered one). It fails as outside auto_snapshot (283).
+        bridge = FakeBridge()
+        reader = self._floor_updates(bridge)
+        table, seeded = self._own_start_sent_back(bridge, reader, 30)
+        bridge.minimum = 50
+        options = {"snapshot.mode": "auto_snapshot"}
+        later = reader(5)
+        later._publish_upsert_channel_start(
+            table, 120, seeded["schema_id"], _schema_fingerprint(table), later._pipeline_scope()
+        )
+
+        with self.assertRaisesRegex(informix_module.LogRetentionError, "resnapshot required"):
+            reader(5).read_table_deletes("app.orders", seeded, options)
+        # With no start of its own published yet, the upsert reader may still resnapshot.
+        _, waiting = reader(6).read_table_deletes("app.orders", seeded, options)
+        self.assertEqual(waiting.pop("trigger_boundary_retry_count"), 1)
+        self.assertEqual(waiting, seeded)
 
     def test_an_own_start_read_across_its_refreshs_snapshot_is_not_sent_back(self):
         # The floor read just before the refresh's snapshot published its floor and start,
@@ -1545,6 +1597,43 @@ class SchemaEvolutionTests(_TableOptionTestCase):
             connector, bridge, checkpoint, {}, ("INSERT", {"id": 3, "value": "x" * 40, "extra": 1})
         )
         self.assertEqual(upserts, [(3, "c")])
+
+    def test_a_passing_failure_in_a_schema_step_records_no_refusal(self):
+        # No connection slot, or the shared state not reached, as the upsert reader recorded
+        # a valid change: both are InformixErrors, taken for a refusal and recorded, and the
+        # delete flow failed on it (303) while the upsert flow's retry took the change.
+        for error in (
+            informix_module.ConnectionCapacityUnavailable("no slot"),
+            informix_module.SharedStateAccessUnavailable("denied"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                bridge = _ProjectingBridge()
+                connector = self.connector(bridge)
+                connector.set_registration_scope(
+                    hashlib.sha256(type(error).__name__.encode()).hexdigest()[:32]
+                )
+                rows, checkpoint = connector.read_table("app.orders", {}, {})
+                list(rows)
+                bridge.tables[0]["columns"][1]["length"] = 50
+                with mock.patch.object(bridge, "validate_initial_lsn", side_effect=error):
+                    # The read yields an empty batch for a retry, or raises for one.
+                    try:
+                        rows, reached = connector.read_table("app.orders", checkpoint, {})
+                        self.assertEqual(list(rows), [])
+                        self.assertEqual(reached["commit_lsn"], checkpoint["commit_lsn"])
+                        self.assertEqual(reached["schema_id"], checkpoint["schema_id"])
+                    except type(error):
+                        pass
+                table = connector._table("app.orders", {})
+                self.assertIsNone(connector._schema_rejection(table, checkpoint["schema_id"]))
+                upserts, _ = self.changes(
+                    connector,
+                    bridge,
+                    checkpoint,
+                    {},
+                    ("INSERT", {"id": 3, "value": "x" * 40, "extra": 1}),
+                )
+                self.assertEqual(upserts, [(3, "c")])
 
     def test_a_dropped_column_transitions_a_running_stream(self):
         bridge = _ProjectingBridge()

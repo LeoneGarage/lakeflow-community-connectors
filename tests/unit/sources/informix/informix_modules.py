@@ -45,6 +45,7 @@ PARTS = {
         "informix_index_scan",
         "informix_unl",
         "informix_stream",
+        "informix_schema_history",
         "informix_schema",
         "informix",
     ),

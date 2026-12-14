@@ -35,10 +35,9 @@ _LOGGER = logging.getLogger(__name__)
 # Measured cost at the floor is well under the S3 request charges this replaces.
 _DEFAULT_MIN_CU = 0.5
 _DEFAULT_MAX_CU = 2.0
-# Idle seconds before the endpoint suspends to zero compute. Measured resume
-# cost from IDLE is ~3.3s to connect plus one ordinary query, so a short timeout
-# is affordable: a continuously streaming pipeline never reaches it, and a
-# pipeline that does was idle anyway.
+# Idle seconds before the endpoint suspends to zero compute. Measured resume cost from IDLE is
+# ~3.3s to connect plus one ordinary query, so a short timeout is affordable: a continuously
+# streaming pipeline never reaches it, and a pipeline that does was idle anyway.
 _DEFAULT_SUSPEND_SECONDS = 60
 _AUTO_PROJECT_PREFIX = "informix-state-"
 
@@ -63,11 +62,10 @@ _DEFAULT_DATABASE = "databricks_postgres"
 # processes run with ``HOME=/root``, which they cannot traverse, so every connection
 # failed with ``could not open certificate file ... Permission denied``.
 #
-# A missing explicit path is skipped, which an empty string is not: an empty
-# ``sslcert`` falls back to the default location and fails again, and ``/dev/null``
-# is read and rejected ("no start line"). Verified against a live endpoint, where
-# this still negotiates TLSv1.3 -- it disables only client-certificate auth, which
-# is unused, and leaves ``sslmode=require`` in force.
+# A missing explicit path is skipped, which an empty string is not: an empty ``sslcert`` falls
+# back to the default location and fails again, and ``/dev/null`` is read and rejected ("no start
+# line"). Verified against a live endpoint, where this still negotiates TLSv1.3 -- it disables
+# only client-certificate auth, which is unused, and leaves ``sslmode=require`` in force.
 _NO_CLIENT_CERTIFICATE = {
     "sslcert": "/nonexistent/informix-state-no-client-cert.crt",
     "sslkey": "/nonexistent/informix-state-no-client-cert.key",
@@ -91,18 +89,17 @@ _API_ATTEMPTS = 4
 _DEFAULT_PROVISION_TIMEOUT_SECONDS = 180.0
 
 # --- Snapshot-page staging over the Files REST API -------------------------------
-# The connector can stage snapshot page payloads through the Files API instead of the
-# UC Volume FUSE mount (see the connector's snapshot.staging.transport option), which
-# sidesteps the FUSE-mount disconnects that recur under sustained write frequency.
-# Reaching the Files API needs a bearer token, but the reader processes that stage
-# pages have no ambient identity -- only the driver, at module-load, does. So the
-# driver-captured credential is carried to each reader in _CAPTURED_WORKSPACE, and the
-# reader mints its own personal access tokens from it (StagingCredentialProvider): one
-# scoped to the File Management APIs, which the Files API calls send, and a minting token
-# kept in the process, which mints their successors -- no ambient identity is needed after
-# the first mint.
-# Each token is tagged with the pipeline id and update id, so a mint can revoke the tokens of
-# the pipeline's earlier updates while leaving those its sibling flow processes hold.
+# The connector can stage snapshot page payloads through the Files API instead of the UC Volume
+# FUSE mount (see the connector's snapshot.staging.transport option), which sidesteps the
+# FUSE-mount disconnects that recur under sustained write frequency. Reaching the Files API
+# needs a bearer token, but the reader processes that stage pages have no ambient identity --
+# only the driver, at module-load, does. So the driver-captured credential is carried to each
+# reader in _CAPTURED_WORKSPACE, and the reader mints its own personal access tokens from it
+# (StagingCredentialProvider): one scoped to the File Management APIs, which the Files API calls
+# send, and a minting token kept in the process, which mints their successors -- no ambient
+# identity is needed after the first mint. Each token is tagged with the pipeline id and update
+# id, so a mint can revoke the tokens of the pipeline's earlier updates while leaving those its
+# sibling flow processes hold.
 STAGING_TOKEN_COMMENT_PREFIX = "informix-snapshot-staging:"
 # Four hours: a leaked token is usable no longer than that.
 _DEFAULT_STAGING_TOKEN_LIFETIME_SECONDS = 14400
@@ -283,20 +280,18 @@ class _WorkspaceApi:
         operation_deadline = time.monotonic() + _OPERATION_TIMEOUT_SECONDS
         if deadline is not None:
             operation_deadline = min(operation_deadline, deadline)
-        operation = envelope
+        # The envelope's name: a poll answered without one (or empty) failed with KeyError.
+        operation, name = envelope, envelope["name"]
         while not operation.get("done"):
             if time.monotonic() > operation_deadline:
                 raise LakebaseStateError(
-                    f"Lakebase provisioning timed out waiting for operation {operation.get('name')}"
+                    f"Lakebase provisioning timed out waiting for operation {name}"
                 )
             time.sleep(
                 min(_OPERATION_POLL_SECONDS, max(0.0, operation_deadline - time.monotonic()))
             )
             operation = (
-                self.request(
-                    "GET", f"/api/2.0/postgres/{operation['name']}", deadline=operation_deadline
-                )
-                or {}
+                self.request("GET", f"/api/2.0/postgres/{name}", deadline=operation_deadline) or {}
             )
         # An operation that succeeded can name the field with no error in it.
         if operation.get("error"):
@@ -306,22 +301,20 @@ class _WorkspaceApi:
 
 # Workspace credentials captured on the driver, for use where none exist.
 #
-# Measured in a serverless pipeline (2026-08-08): ambient workspace identity is
-# resolvable *only* while the pipeline module executes on the driver, where
-# ``WorkspaceClient()`` returns ``auth_type=runtime``. Every process the reader
-# actually runs in -- the Python streaming source runner and Spark's Python
-# workers -- has no credential material at all: no auth environment variables, no
-# ``~/.databrickscfg``, no active Spark session, and ``dbutils`` itself fails to
-# initialise. ``HOME=/root`` there is unreadable, so the SDK's config-file loader
-# raises ``PermissionError`` before it even reaches auth resolution; repointing
-# ``HOME`` merely exchanges that for "cannot configure default credentials".
+# Measured in a serverless pipeline (2026-08-08): ambient workspace identity is resolvable
+# *only* while the pipeline module executes on the driver, where ``WorkspaceClient()`` returns
+# ``auth_type=runtime``. Every process the reader actually runs in -- the Python streaming
+# source runner and Spark's Python workers -- has no credential material at all: no auth
+# environment variables, no ``~/.databrickscfg``, no active Spark session, and ``dbutils``
+# itself fails to initialise. ``HOME=/root`` there is unreadable, so the SDK's config-file
+# loader raises ``PermissionError`` before it even reaches auth resolution; repointing ``HOME``
+# merely exchanges that for "cannot configure default credentials".
 #
-# Provisioning cannot simply move to the driver: at module-execution time no
-# connection and no options exist yet, so the ``lakebase.*`` overrides it needs
-# are unreachable. Options and ambient auth are available in disjoint processes.
-# Capturing the credential on the driver and carrying it to where the options
-# live is what bridges them. Held in a dict so the merged single-file deployment,
-# which turns module globals into function locals, can still mutate it.
+# Provisioning cannot simply move to the driver: at module-execution time no connection and no
+# options exist yet, so the ``lakebase.*`` overrides it needs are unreachable. Options and
+# ambient auth are available in disjoint processes. Capturing the credential on the driver and
+# carrying it to where the options live is what bridges them. Held in a dict so the merged
+# single-file deployment, which turns module globals into function locals, can still mutate it.
 _CAPTURED_WORKSPACE: dict[str, str] = {}
 
 
@@ -333,9 +326,8 @@ def capture_workspace_credentials() -> dict[str, str]:
     # would break registration for deployments that never touch Lakebase.
 
     if not os.environ.get("DATABRICKS_RUNTIME_VERSION"):
-        # Only a Databricks runtime has an ambient identity worth capturing. This
-        # keeps unit tests -- which import and register the module -- from trying
-        # to authenticate at all.
+        # Only a Databricks runtime has an ambient identity worth capturing. This keeps unit
+        # tests -- which import and register the module -- from trying to authenticate at all.
         return _CAPTURED_WORKSPACE
     try:
         from databricks.sdk import WorkspaceClient  # noqa: PLC0415
@@ -356,6 +348,17 @@ def capture_workspace_credentials() -> dict[str, str]:
         # this path routinely and legitimately.
         _LOGGER.debug("No ambient workspace credentials on the driver", exc_info=True)
     return _CAPTURED_WORKSPACE
+
+
+def _workspace_host(options: dict[str, str]) -> str:
+    # Docstring: The workspace host control-plane calls go to, as _workspace_credentials
+    # resolves it before asking the SDK: "" where only the SDK could say.
+
+    explicit = (options.get("lakebase.workspace.host") or "").strip()
+    if explicit and (options.get("lakebase.workspace.token") or "").strip():
+        return _normalized_host(explicit)
+    host = (_CAPTURED_WORKSPACE.get("host") or os.environ.get("DATABRICKS_HOST") or "").strip()
+    return _normalized_host(host) if host else ""
 
 
 def _workspace_credentials(options: dict[str, str]) -> tuple[str, str]:
@@ -476,9 +479,8 @@ def _endpoint_facts(
 ) -> dict[str, Any]:
     # Docstring: Read the read-write endpoint's host and resource name.
     #
-    # Waits for the endpoint to exist because project creation provisions it
-    # asynchronously; an IDLE endpoint is ready to use, since connecting is what
-    # wakes it.
+    # Waits for the endpoint to exist because project creation provisions it asynchronously; an
+    # IDLE endpoint is ready to use, since connecting is what wakes it.
 
     path = (
         f"/api/2.0/postgres/projects/{project_id}"
@@ -536,13 +538,12 @@ def ensure_project(
         **deadline_kwargs,
     )
     if existing is not None and existing.get("delete_time"):
-        # Lakebase retains a deleted project as a tombstone until its purge
-        # time. GET still returns that tombstone, but it has no branch or
-        # endpoint and its id cannot be recreated. Purge it explicitly so the
-        # connector can safely recreate its deterministic project id.
-        # Every flow's process provisions on its own, so others purge the same tombstone at
-        # once: one that is gone already (404) or being purged (a conflict) is waited out,
-        # and a project another process made since is taken as found.
+        # Lakebase retains a deleted project as a tombstone until its purge time. GET still
+        # returns that tombstone, but it has no branch or endpoint and its id cannot be
+        # recreated. Purge it explicitly so the connector can safely recreate its deterministic
+        # project id. Every flow's process provisions on its own, so others purge the same
+        # tombstone at once: one that is gone already (404) or being purged (a conflict) is
+        # waited out, and a project another process made since is taken as found.
         purged = _purge_project(api, project_id, deadline_kwargs)
         if purged is not None:
             if deadline is None:
@@ -603,14 +604,15 @@ def ensure_project(
     return _endpoint_facts(api, project_id, deadline=deadline)
 
 
-def generate_credential(api: _WorkspaceApi, endpoint: str) -> str:
+def generate_credential(api: _WorkspaceApi, endpoint: str, deadline: float | None = None) -> str:
     # Docstring: Mint a short-lived Postgres OAuth token for ``endpoint``.
     #
-    # Sends ``endpoint`` alone: the documented ``claims`` array is rejected by this
-    # workspace's API (see module docstring), and the caller's own identity already
-    # scopes the credential.
+    # Sends ``endpoint`` alone: the documented ``claims`` array is rejected by this workspace's
+    # API (see module docstring), and the caller's own identity already scopes the credential.
 
-    response = api.request("POST", "/api/2.0/postgres/credentials", {"endpoint": endpoint})
+    response = api.request(
+        "POST", "/api/2.0/postgres/credentials", {"endpoint": endpoint}, deadline=deadline
+    )
     token = (response or {}).get("token")
     if not token:
         raise LakebaseStateError(f"no Postgres credential returned for {endpoint}")
@@ -652,12 +654,11 @@ def mint_staging_token(
     # and writes the files its identity may, and calls no other workspace API, a token API
     # included. A provider's minting token takes the token APIs' scope instead.
     #
-    # Returns ``(token_value, token_id, granted_seconds)``: the lifetime the workspace
-    # granted, from the token's creation and expiry times, which a maximum-lifetime
-    # policy can make shorter than the one requested; ``None`` when it didn't say.
-    # Raises :class:`StagingTokenUnavailable` when the workspace forbids token creation
-    # (HTTP 403) or rejects it as unsupported (HTTP 400), so the caller can fall back
-    # to FUSE rather than fail.
+    # Returns ``(token_value, token_id, granted_seconds)``: the lifetime the workspace granted,
+    # from the token's creation and expiry times, which a maximum-lifetime policy can make shorter
+    # than the one requested; ``None`` when it didn't say. Raises :class:`StagingTokenUnavailable`
+    # when the workspace forbids token creation (HTTP 403) or rejects it as unsupported (HTTP
+    # 400), so the caller can fall back to FUSE rather than fail.
 
     comment = staging_token_comment(pipeline_id, update_id)
     try:
@@ -746,20 +747,19 @@ _STAGING_TOKEN_REFRESH_RETRY_SECONDS = 60.0
 class StagingCredentialProvider:
     # Docstring: Supplies a Files-API bearer token, refreshing it before it can expire.
     #
-    # Two tokens. The bearer is scoped to the File Management APIs: it is what every Files
-    # API call sends and what split descriptors carry to executors, and leaked it calls no
-    # other workspace API. It can't mint its successor, so beside it the provider holds a
-    # minting token, scoped to the token APIs, which mints the next pair, its own successor
-    # included, and revokes the tokens they replace and the pipeline's earlier updates'
-    # (see revoke_stale_staging_tokens). The minting token never leaves this process: no
-    # descriptor carries it, and neither token is written anywhere, a workspace secret
-    # included. The first pair is minted with ``bootstrap_token`` -- whatever credential
-    # the reader could carry from the driver (the captured ambient PAT), the latest
-    # one a reader gave (take_bootstrap) -- which lasts about two days; the chain
-    # needs no ambient identity after that, however long the reader runs. Refresh is
-    # lazy -- checked on each ``bearer()`` call -- so there is no background thread to
-    # manage; page writes call ``bearer()`` often enough to refresh well within the
-    # half-life.
+    # Two tokens. The bearer is scoped to the File Management APIs: it is what every Files API
+    # call sends and what split descriptors carry to executors, and leaked it calls no other
+    # workspace API. It can't mint its successor, so beside it the provider holds a minting
+    # token, scoped to the token APIs, which mints the next pair, its own successor included,
+    # and revokes the tokens they replace and the pipeline's earlier updates' (see
+    # revoke_stale_staging_tokens). The minting token never leaves this process: no descriptor
+    # carries it, and neither token is written anywhere, a workspace secret included. The first
+    # pair is minted with ``bootstrap_token`` -- whatever credential the reader could carry from
+    # the driver (the captured ambient PAT), the latest one a reader gave (take_bootstrap) --
+    # which lasts about two days; the chain needs no ambient identity after that, however long
+    # the reader runs. Refresh is lazy -- checked on each ``bearer()`` call -- so there is no
+    # background thread to manage; page writes call ``bearer()`` often enough to refresh well
+    # within the half-life.
     #
     # A first-mint :class:`StagingTokenUnavailable` propagates so the caller falls
     # back to FUSE; a later *refresh* failure keeps the still-valid current token
@@ -810,6 +810,10 @@ class StagingCredentialProvider:
         # Docstring: Take up a newer bootstrap credential for :meth:`refresh`: a reader's,
         # captured since this provider was made.
         with self._lock:
+            if bootstrap_token != self._bootstrap_token and self._token is None and self.rejected:
+                # A credential the last tries had not: asked with it at once, not a minute on,
+                # where the reader taking it up gave up on REST for good.
+                self._refresh_retry_at = 0.0
             self._bootstrap_token = bootstrap_token
 
     def sweep_claim(self, sweeps_earlier_updates: Any) -> None:
@@ -835,7 +839,17 @@ class StagingCredentialProvider:
                 # goes first, as there: the bootstrap credential lasts about two days, and
                 # a reader running longer, through a passing control-plane failure, was
                 # left on that expired credential for good while its chain was still good.
-                self._mint_through_chain(lambda error: True)
+                try:
+                    self._mint_through_chain(lambda error: True)
+                except Exception as error:
+                    if not self.rejected:
+                        raise  # the first mint: its failure says what it is (see above)
+                    # A token dropped before, asked for again: a 401 the transport falls
+                    # back on, asked again a minute on, not a transient error raised as is.
+                    self._refresh_retry_at = self._clock() + _STAGING_TOKEN_REFRESH_RETRY_SECONDS
+                    raise WorkspaceHttpError(
+                        "the snapshot-staging token could not be replaced", 401
+                    ) from error
             elif expired or (
                 now - self._minted_at >= self._refresh_after and now >= self._refresh_retry_at
             ):
@@ -850,6 +864,9 @@ class StagingCredentialProvider:
                         and error.status_code == 401
                     )
                 except Exception as error:  # noqa: BLE001 - keep a still-valid token
+                    # Measured now, after it: a chain that failed for minutes ran past the
+                    # token's end, and the retry it set was already due.
+                    now = self._clock()
                     if now - self._minted_at >= self._expires_after:
                         # Not one run out: handed out, it rode split descriptors to executors
                         # that cannot refresh it, and every read of them was refused (401).
@@ -906,8 +923,22 @@ class StagingCredentialProvider:
                 except BaseException:
                     self._token = None
                     self.rejected = True
+                    # Asked again a minute on (see bearer), not at the next Files API call.
+                    self._refresh_retry_at = self._clock() + _STAGING_TOKEN_REFRESH_RETRY_SECONDS
                     raise
             return self._token or ""
+
+    def superseded(self, token: str) -> bool:
+        # Docstring: Whether another request replaced ``token`` since it was sent.
+        return self._token is not None and self._token != token
+
+    def mark_rejected(self, token: str) -> None:
+        # Docstring: Drop a token refused once already replaced, marked ``rejected`` so that
+        # ``auto`` falls back to FUSE (asked again a minute on, see bearer).
+        with self._lock:
+            if self._token == token:
+                self._token, self.rejected = None, True
+                self._refresh_retry_at = self._clock() + _STAGING_TOKEN_REFRESH_RETRY_SECONDS
 
     def _mint(self, minting_token: str, *, rejected: bool = False) -> None:
         # Docstring: Mint the next pair through ``minting_token``: the minting token, then
@@ -1015,12 +1046,19 @@ class WorkspaceFilesApi:
 
         return getattr(self._credential, "rejected", False) is True
 
-    def _refreshed(self, rejected: str) -> bool:
+    def _refreshed(self, rejected: str, spent: bool = False) -> bool | None:
         # Docstring: Whether the credential replaced a rejected token; False when it can't (an
-        # executor's fixed bearer) or the replacement failed, so the 401 stands.
+        # executor's fixed bearer), the replacement failed, or one was ``spent`` already, so
+        # the 401 stands, the credential then marked rejected (auto falls back to FUSE). None
+        # where another request replaced it since: sent again, no replacement spent.
 
+        superseded = getattr(self._credential, "superseded", None)
+        if superseded is not None and superseded(rejected) is True:
+            return None
         refresh = getattr(self._credential, "refresh", None)
-        if refresh is None:
+        if spent or refresh is None:
+            if spent and hasattr(self._credential, "mark_rejected"):
+                self._credential.mark_rejected(rejected)
             return False
         try:
             # No token back is no replacement: another request's refresh of the same token
@@ -1093,11 +1131,15 @@ class WorkspaceFilesApi:
                         raise http.client.IncompleteRead(body, response.length)
                     return body
             except urllib.error.HTTPError as error:
-                # An expired or revoked token: replace it once and retry at once.
-                if error.code == 401 and not refreshed:
+                # An expired or revoked token: replace it once and retry at once; replaced by
+                # another request since, sent again for an attempt, not the replacement.
+                replaced = self._refreshed(bearer, refreshed) if error.code == 401 else False
+                if replaced is None:
+                    last_error, attempt = error, attempt + 1
+                    continue
+                if replaced:
                     refreshed = True
-                    if self._refreshed(bearer):
-                        continue
+                    continue
                 if error.code < 500 and error.code != 429:
                     # A bounded read: a proxy's error page can be any size.
                     detail = error.read(4096).decode("utf-8", "replace")[:400]
@@ -1158,26 +1200,24 @@ def ensure_login_role(admin_connection: Any, database: str, user: str, password:
     # Runs as the OAuth-authenticated workspace identity, which is the only caller
     # able to do this. Returns ``"created"`` or ``"reset"`` to say which happened.
     #
-    # Reset rather than drop-and-recreate, deliberately. Once the role owns the
-    # state tables -- which it does from its first run onwards -- ``DROP ROLE``
-    # fails with ``DependentObjectsStillExist``, and the forced route
-    # (``REASSIGN OWNED``/``DROP OWNED``) fails with ``InsufficientPrivilege``
-    # because this identity holds CREATEROLE rather than superuser. Dropping would
-    # also be the wrong outcome: the role owns ``conn_slots``, ``backlog_hints``
-    # and ``state_records``, so removing it would discard the shared CDC state and
-    # force every table to resnapshot. ``ALTER ROLE ... PASSWORD`` achieves the
-    # same end -- the previous password stops working immediately -- while leaving
-    # the data and its ownership untouched (all verified against a live endpoint).
+    # Reset rather than drop-and-recreate, deliberately. Once the role owns the state tables --
+    # which it does from its first run onwards -- ``DROP ROLE`` fails with
+    # ``DependentObjectsStillExist``, and the forced route (``REASSIGN OWNED``/``DROP OWNED``)
+    # fails with ``InsufficientPrivilege`` because this identity holds CREATEROLE rather than
+    # superuser. Dropping would also be the wrong outcome: the role owns ``conn_slots``,
+    # ``backlog_hints`` and ``state_records``, so removing it would discard the shared CDC state
+    # and force every table to resnapshot. ``ALTER ROLE ... PASSWORD`` achieves the same end --
+    # the previous password stops working immediately -- while leaving the data and its
+    # ownership untouched (all verified against a live endpoint).
 
     identifier = _quoted_identifier(admin_connection, user)
     database_identifier = _quoted_identifier(admin_connection, database)
     password_literal = _quoted_literal(admin_connection, password)
     with admin_connection.cursor() as cursor:
-        # The Python lock in LakebaseState.provision() is process-local, while a
-        # Lakeflow pipeline starts one Python worker per flow. Serialize the
-        # cluster-wide role tuple inside Postgres itself before inspecting or
-        # changing it. This lock needs no connector schema and is released by
-        # the commit/rollback below, so it is safe during first provisioning.
+        # The Python lock in LakebaseState.provision() is process-local, while a Lakeflow pipeline
+        # starts one Python worker per flow. Serialize the cluster-wide role tuple inside Postgres
+        # itself before inspecting or changing it. This lock needs no connector schema and is
+        # released by the commit/rollback below, so it is safe during first provisioning.
         cursor.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
             (f"lakeflow-informix-login-role:{user}",),
@@ -1198,16 +1238,18 @@ def ensure_login_role(admin_connection: Any, database: str, user: str, password:
             raced = sqlstate == "42710" or (
                 sqlstate == "23505" and constraint == "pg_authid_rolname_index"
             )
-            if exists or not raced:
+            # Or an ALTER beside another database's (its advisory lock is that database's):
+            # "tuple concurrently updated" (XX000). The winner set the same password, which
+            # the caller's login check then proves.
+            altered = exists and sqlstate == "XX000" and "concurrently" in str(error)
+            if not altered and (exists or not raced):
                 raise
-            # A caller not using this advisory-lock protocol created the global
-            # role after our pg_roles read.
-            # PostgreSQL resolves the unique-index conflict only after the
-            # winning CREATE commits, and every worker has the same configured
-            # password. The failed CREATE aborts this transaction; rolling back
-            # is sufficient. Issuing ALTER here would make all losing workers
-            # update pg_authid concurrently and can fail with "tuple concurrently
-            # updated".
+            # A caller not using this advisory-lock protocol created the global role after our
+            # pg_roles read. PostgreSQL resolves the unique-index conflict only after the
+            # winning CREATE commits, and every worker has the same configured password. The
+            # failed CREATE aborts this transaction; rolling back is sufficient. Issuing ALTER
+            # here would make all losing workers update pg_authid concurrently and can fail with
+            # "tuple concurrently updated".
             admin_connection.rollback()
             exists = True
     with admin_connection.cursor() as cursor:
@@ -1226,10 +1268,9 @@ def ensure_login_role(admin_connection: Any, database: str, user: str, password:
 # Schema for every piece of state that moved off the Volume. Written with
 # IF NOT EXISTS so concurrent provisioners converge instead of racing.
 #
-# ``conn_slots`` rows are pre-seeded per namespace, so acquisition is an UPDATE
-# of a free row rather than an INSERT. That keeps the table a fixed size and
-# makes capacity a property of how many rows exist, which cannot be exceeded by
-# any interleaving.
+# ``conn_slots`` rows are pre-seeded per namespace, so acquisition is an UPDATE of a free row
+# rather than an INSERT. That keeps the table a fixed size and makes capacity a property of how
+# many rows exist, which cannot be exceeded by any interleaving.
 _SCHEMA_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS conn_slots (
@@ -1259,13 +1300,12 @@ _SCHEMA_STATEMENTS = (
         PRIMARY KEY (namespace, slot_id)
     )
     """,
-    # Fair waiter queue: one row per reader currently blocked on a slot, carrying
-    # its eligible band [floor, ceiling). ``ticket_id`` is a global monotonic
-    # sequence, so a smaller ticket enqueued earlier -- acquisition consults it to
-    # rank live waiters for each slot (see _ACQUIRE_SLOT). ``waiter_class`` tags each
-    # ticket with its requester class so acquisition can rotate service across classes
-    # rather than serve strictly by arrival; it defaults to 0 (the consumer class) so an
-    # un-tagged ticket behaves as before.
+    # Fair waiter queue: one row per reader currently blocked on a slot, carrying its eligible
+    # band [floor, ceiling). ``ticket_id`` is a global monotonic sequence, so a smaller ticket
+    # enqueued earlier -- acquisition consults it to rank live waiters for each slot (see
+    # _ACQUIRE_SLOT). ``waiter_class`` tags each ticket with its requester class so acquisition
+    # can rotate service across classes rather than serve strictly by arrival; it defaults to 0
+    # (the consumer class) so an un-tagged ticket behaves as before.
     """
     CREATE TABLE IF NOT EXISTS slot_waiters (
         namespace    text        NOT NULL,
@@ -1278,15 +1318,14 @@ _SCHEMA_STATEMENTS = (
         PRIMARY KEY (namespace, ticket_id)
     )
     """,
-    # Add the class column in place for a slot_waiters table created by an older
-    # deployment, so a mixed-version rollout is safe: tickets written before the
-    # upgrade default to class 0. Guarded by an existence check rather than a bare
-    # ``ALTER TABLE ... ADD COLUMN IF NOT EXISTS``: that form still takes an
-    # ACCESS EXCLUSIVE lock on slot_waiters *every* time ensure_schema runs (even when
-    # the column already exists), which deadlocks against the concurrent acquire_slot
-    # transactions that read slot_waiters and write conn_slots/slot_rotation. The DO
-    # block only issues the ALTER (and takes the lock) on the one run that actually
-    # migrates; once the column exists it is a lock-free catalog read.
+    # Add the class column in place for a slot_waiters table created by an older deployment, so
+    # a mixed-version rollout is safe: tickets written before the upgrade default to class 0.
+    # Guarded by an existence check rather than a bare ``ALTER TABLE ... ADD COLUMN IF NOT
+    # EXISTS``: that form still takes an ACCESS EXCLUSIVE lock on slot_waiters *every* time
+    # ensure_schema runs (even when the column already exists), which deadlocks against the
+    # concurrent acquire_slot transactions that read slot_waiters and write
+    # conn_slots/slot_rotation. The DO block only issues the ALTER (and takes the lock) on the
+    # one run that actually migrates; once the column exists it is a lock-free catalog read.
     """
     DO $$
     BEGIN
@@ -1315,12 +1354,11 @@ _SCHEMA_STATEMENTS = (
         PRIMARY KEY (namespace)
     )
     """,
-    # Round-robin rotation cursor per slot: the requester class the slot was granted to
-    # last. The round-robin acquire reads it to rotate the slot's service to the next class;
-    # the winner stamps its own class here. One row per slot granted at least once; no row
-    # (-1 at read time) means nothing served yet, so the rotation begins at class 0. A table
-    # of its own, as slot_progress is, so a deployment gains it without an ALTER of
-    # conn_slots.
+    # Round-robin rotation cursor per slot: the requester class the slot was granted to last.
+    # The round-robin acquire reads it to rotate the slot's service to the next class; the
+    # winner stamps its own class here. One row per slot granted at least once; no row (-1 at
+    # read time) means nothing served yet, so the rotation begins at class 0. A table of its
+    # own, as slot_progress is, so a deployment gains it without an ALTER of conn_slots.
     """
     CREATE TABLE IF NOT EXISTS slot_rotation (
         namespace  text     NOT NULL,
@@ -1430,10 +1468,9 @@ def ensure_schema(connection: Any) -> None:
 def seed_slots(connection: Any, namespace: str, slot_count: int) -> None:
     # Docstring: Ensure ``slot_count`` rows exist for ``namespace``.
     #
-    # Capacity is the row count, so seeding *is* configuring the semaphore. Rows
-    # are only ever added: removing them while a holder is live would silently
-    # revoke a lease, so a reduced limit is enforced by the acquire query's
-    # ``slot_id`` bound instead.
+    # Capacity is the row count, so seeding *is* configuring the semaphore. Rows are only ever
+    # added: removing them while a holder is live would silently revoke a lease, so a reduced
+    # limit is enforced by the acquire query's ``slot_id`` bound instead.
 
     with connection.cursor() as cursor:
         cursor.execute(

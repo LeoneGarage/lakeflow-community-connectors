@@ -1143,6 +1143,32 @@ class MixedDirectionKeyTests(unittest.TestCase):
         self.assertIsNone(bridge.key_index_directions("demo.app.t", ["c"]))
 
 
+    def test_the_catalogs_indexes_are_read_in_a_set_order(self):
+        # With no ORDER BY the indexes came in the catalog's scan order: two indexes on the
+        # key's columns in other directions, or tied on nunique, went by it, and a change
+        # of it flipped key_descending (237 on a resumed copy) or the index a scan took.
+        statements = []
+
+        class CatalogTransport:
+            def execute(self, sql, parameters=(), max_result_bytes=None):
+                del parameters, max_result_bytes
+                statements.append(sql)
+                if "syscolumns" in sql:
+                    return [{"colname": "a", "colno": 1}, {"colname": "b", "colno": 2}]
+                return []
+
+        bridge = object.__new__(PurePythonInformixBridge)
+        bridge.options = {}
+        bridge.config = {"database": "demo"}
+        bridge.transport = CatalogTransport()
+        bridge._ensure_connected = lambda: None
+        bridge.key_index_directions("demo.app.t", ["a", "b"])
+        bridge.table_indexes("demo.app.t")
+        reads = [sql for sql in statements if "sysindexes" in sql]
+        self.assertEqual(len(reads), 2)
+        for sql in reads:
+            self.assertTrue(sql.endswith("ORDER BY i.idxtype DESC, i.idxname"), sql)
+
     def test_an_ansi_databases_operation_ends_the_transaction_its_statements_opened(self):
         # Every statement opens one there and it keeps what it read locked: a shard leader's
         # catalog and log position reads held systables through a whole catch-up. Once, by

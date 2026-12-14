@@ -1,8 +1,10 @@
-"""The Pipelines API reads the connector makes: an update, a pipeline's updates, its events."""
+"""The workspace API reads the connector makes: an update, a pipeline's updates, its events,
+and the calling identity's name."""
 
 from __future__ import annotations
 
 import logging
+import os
 import time
 import urllib.error
 import urllib.parse
@@ -10,6 +12,8 @@ import urllib.request
 from typing import Any
 
 from databricks.labs.community_connector.sources.informix.lakebase_workspace import (
+    LakebaseStateError,
+    _workspace_credentials,
     _WorkspaceApi,
     capture_workspace_credentials,
 )
@@ -101,3 +105,70 @@ def pipeline_events(pipeline_id: str, since: str, pages: int = 3) -> list[dict[s
         _LOGGER.debug("Cannot list the events of pipeline %s", pipeline_id, exc_info=True)
         return None
     return events
+
+
+def _current_user_from_captured_credential(
+    options: dict[str, str], deadline: float | None = None
+) -> str:
+    # Docstring: Return the calling identity's user name, or "" if it cannot be resolved.
+    #
+    # A service principal has no ``userName``, so ``id`` is accepted as the
+    # fallback: for one, that is the client id the Postgres role is named after.
+
+    try:
+        host, token = _workspace_credentials(options)
+        response = _WorkspaceApi(host, token).request(
+            "GET", "/api/2.0/preview/scim/v2/Me", tolerate_missing=True, deadline=deadline
+        )
+    except Exception:
+        _LOGGER.debug("Could not resolve the calling identity from the workspace", exc_info=True)
+        return ""
+    body = response or {}
+    # A service principal has no userName: its OAuth role in Lakebase is its application
+    # id, not the numeric id SCIM gives it.
+    return str(body.get("userName") or body.get("applicationId") or body.get("id") or "").strip()
+
+
+def _default_user(options: dict[str, str], deadline: float | None = None) -> str:
+    # Docstring: Resolve the provisioning role name, which is the caller's own identity.
+    #
+    # The last two resolutions exist because the process that needs this name has
+    # no ambient identity: ``WorkspaceClient()`` cannot be constructed there, so
+    # asking the SDK who we are is not an option. Instead the driver's captured
+    # credential is used to *ask the control plane*, which works from anywhere,
+    # with the SDK kept only for the non-pipeline case.
+
+    explicit = options.get("lakebase.admin_user", "").strip()
+    if explicit:
+        return explicit
+    if (options.get("lakebase.workspace.token") or "").strip():
+        # The admin's credential is minted through this token, so the role is its identity's:
+        # taken from DATABRICKS_CLIENT_ID, another principal's, the login failed. So did the
+        # ambient identity's, where this one could not be asked.
+        identity = _current_user_from_captured_credential(options, deadline)
+        if identity:
+            return identity
+        raise LakebaseStateError(
+            "Cannot determine the Lakebase provisioning role of lakebase.workspace.token's "
+            "identity; set lakebase.admin_user"
+        )
+    client_id = os.environ.get("DATABRICKS_CLIENT_ID", "").strip()
+    if client_id:
+        return client_id
+    identity = _current_user_from_captured_credential(options, deadline)
+    if identity:
+        return identity
+    try:
+        from databricks.sdk import WorkspaceClient  # noqa: PLC0415
+
+        user_name = WorkspaceClient().current_user.me().user_name
+    except Exception as error:  # pragma: no cover - depends on runtime
+        raise LakebaseStateError(
+            "Cannot determine the Lakebase provisioning role; set lakebase.admin_user"
+        ) from error
+    if not user_name:
+        # A service principal can have none: taken as given, the role name was None.
+        raise LakebaseStateError(
+            "Cannot determine the Lakebase provisioning role; set lakebase.admin_user"
+        )
+    return user_name

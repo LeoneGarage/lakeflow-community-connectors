@@ -368,21 +368,26 @@ class PurePythonInformixBridge(
                     _m(55, bound, completed_transactions),
                 )
 
-            def _spill_to_bound(over: Callable[[], bool]) -> None:
+            def _spill_to_bound(over: Callable[[], bool], by_bytes: bool = False) -> None:
                 # A bound reached before any transaction completed would fail the poll (54)
                 # where a spill makes room: spilled, an open transaction's changes leave
                 # this poll's records and their bytes. Largest first by the records it holds
                 # here, its changes rolled back to a savepoint too, which stay for the spill
                 # to replay: by its count of live changes, one rolled back to its start
                 # again and again held 0, filled the poll, and was never spilled. Once one
-                # has completed, the poll ends there as before.
+                # has completed, the poll ends there as before. Under the byte bound by its
+                # bytes, the record being read among them: counted by records, a wide first
+                # change, not yet in them, left its transaction at its BEGIN alone (54).
+                def held(tx_id: int) -> int:
+                    return held_bytes.get(tx_id, 0) if by_bytes else tx_records.get(tx_id, 0) - 1
+
                 while not completed_transactions and spill is not None and over():
                     largest = max(
                         (tx_id for tx_id in begins if not spill.holds(tx_id)),
-                        key=lambda tx_id: tx_records.get(tx_id, 0),
+                        key=held,
                         default=None,
                     )
-                    if largest is None or tx_records.get(largest, 0) <= 1:  # its BEGIN alone
+                    if largest is None or held(largest) <= 0:  # its BEGIN alone
                         return
                     _spill_open(largest)
 
@@ -477,7 +482,7 @@ class PurePythonInformixBridge(
                             held_bytes[held] = held_bytes.get(held, 0) + size
                     if max_poll_bytes and retained_bytes > max_poll_bytes:
                         _compact_finished()
-                        _spill_to_bound(lambda: retained_bytes > max_poll_bytes)
+                        _spill_to_bound(lambda: retained_bytes > max_poll_bytes, by_bytes=True)
                         if retained_bytes > max_poll_bytes:
                             _compact_finished(force=not completed_transactions)
                     if max_poll_bytes and retained_bytes > max_poll_bytes:

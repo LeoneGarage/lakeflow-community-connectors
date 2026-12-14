@@ -54,6 +54,7 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _STAGING_TOKEN_SWEEP_CLAIM_SECONDS,
     InformixError,
     _m,
+    _scan_pointer_names,
     _sql_name,
 )
 from databricks.labs.community_connector.sources.informix.informix_registration import (
@@ -780,8 +781,10 @@ class _StagingMixin:
         try:
             with open(pointer, encoding="utf-8") as handle:
                 record = json.load(handle)
-            names = (str(record["scope"]), str(record["schema_id"]), str(int(record["boundary"])))
-            return _is_path(os.path.join(root, *names), directory=True)
+            names = _scan_pointer_names(record)
+            if names is None:
+                return False  # a name that could reach outside the root names nothing kept
+            return _is_path(os.path.join(root, *map(str, names)), directory=True)
         except FileNotFoundError:
             return False
         except OSError:
@@ -810,8 +813,13 @@ class _StagingMixin:
                     if _created_since(child, cutoff):
                         return  # staged since the run was judged: it is in use
                 except NotADirectoryError:
-                    if os.stat(child, follow_symlinks=False).st_mtime >= cutoff:
-                        return
+                    try:
+                        if os.stat(child, follow_symlinks=False).st_mtime >= cutoff:
+                            return
+                    except FileNotFoundError:
+                        continue  # taken by another sweep since the listing
+                except FileNotFoundError:
+                    continue  # taken by another sweep since the listing: the rest still go
                 with contextlib.suppress(FileNotFoundError):
                     PurePythonInformixBridge._remove_connection_slot_tree(child)
             PurePythonInformixBridge._remove_connection_slot_tree(run, empty_only=True)
@@ -1210,8 +1218,18 @@ class _StagingMixin:
         # now: snapshot.scan=cursor, set while a copy runs, sent it to the blocking snapshot,
         # which failed the replay (428), or on one page served the whole table while Spark went
         # on copying from the cursor it logged.
-        logged = json.loads(options.get(_REPLAY_INITIAL_END_OPTION) or "{}")
-        copy = logged.get("incremental") if isinstance(logged, dict) else None
+        raw = options.get(_REPLAY_INITIAL_END_OPTION)
+        # Checked at once: its chunk_exprs went into the key bound's SQL (max_primary_key)
+        # before anything checked them, as Spark's end offset is passed in unchecked.
+        logged = _validated_offset(json.loads(raw)) if raw else {}
+        copy = logged.get("incremental")
+        if isinstance(copy, dict) and copy.get("exact"):
+            for field in ("boundary_lsn", "seed"):
+                if copy.get(field) is None:
+                    # 516: Informix incremental snapshot replay for '{}' has an exact copy's end
+                    # offset with no {}: the offset is not one this connector wrote. Run a full
+                    # refresh of the table
+                    raise ValueError(_m(516, table.exposed_name, field))
         if exact:
             index = self._scan_index(table, options)
             keys = list(table.primary_keys)

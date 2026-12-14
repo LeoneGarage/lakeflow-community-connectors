@@ -193,6 +193,8 @@ class _PageDelivery:
 
 # Query-reply messages read past by their fixed size: 55 carries 8 bytes, 99 carries 6.
 _SKIPPED_QUERY_MESSAGES = {55: 8, 99: 6}
+# PAM's informational messages (styles 3 and 4) a login takes besides its prompts.
+_PAM_BANNER_LIMIT = 64
 
 
 @dataclass(eq=False, repr=False)
@@ -283,7 +285,9 @@ class InformixSqliClient:
                             break
                         except SqliRedirect:
                             raise
-                        except SqliUnsupportedAuthentication:
+                        except (SqliUnsupportedAuthentication, ssl.SSLCertVerificationError):
+                            # A certificate that fails verification is no address to fail
+                            # over from: as one address, it fails as a configuration error.
                             raise
                         except (OSError, SqliTransportError) as error:
                             failures.append(error)
@@ -448,7 +452,11 @@ class InformixSqliClient:
         # EOT before it starts the PAM conversation.
         self._output.write(struct.pack(">hh", 128, SQ_EOT))  # SQ_ACK, SQ_EOT
         self._output.flush()
-        for _ in range(self.pam_max_rounds):
+        # The limit counts the prompts answered (authentication.pam.max.rounds): counted by
+        # message, the acceptance after the last answer and each banner took one too, and
+        # a limit of 1 refused every one-prompt login. Banners have a bound of their own.
+        prompts = banners = 0
+        while True:
             if time.monotonic() >= deadline:
                 raise SqliUnsupportedAuthentication("PAM login deadline exceeded")
             code = read_smallint(self._input)
@@ -464,21 +472,22 @@ class InformixSqliClient:
                     self._output.write(struct.pack(">hh", SQ_EXIT, SQ_EOT))
                     self._output.flush()
                 raise SqliUnsupportedAuthentication("Informix rejected PAM authentication")
+            if code == SQ_ERR:
+                # Refused with the server's reason: kept, and not a protocol error, which the
+                # readers retry as a lost connection.
+                refused = _sql_error(self._read_error(), " during PAM authentication")
+                raise SqliUnsupportedAuthentication(str(refused)) from refused
             if code != 129:
                 raise SqliProtocolError(f"unexpected PAM message {code}")
-            style = read_smallint(self._input)
-            length = read_smallint(self._input)
-            if length < 0 or length > 512:
-                raise SqliProtocolError("invalid PAM challenge length")
-            raw = read_exact(self._input, length)
-            if length & 1:
-                read_exact(self._input, 1)
-            if read_smallint(self._input) != SQ_EOT:
-                raise SqliProtocolError("PAM challenge is missing EOT")
-            if style not in {1, 2, 3, 4}:
-                raise SqliProtocolError(f"unsupported PAM challenge style {style}")
+            style, raw = self._read_pam_challenge()
             if style in {3, 4}:
+                banners += 1
+                if banners > _PAM_BANNER_LIMIT:
+                    raise SqliUnsupportedAuthentication("PAM message limit exceeded")
                 continue
+            prompts += 1
+            if prompts > self.pam_max_rounds:
+                raise SqliUnsupportedAuthentication("PAM round limit exceeded")
             challenge = _decode_text(raw, self._encoding)
             response = self.authentication_provider.respond(style, challenge)
             if isinstance(response, bytes):
@@ -495,7 +504,22 @@ class InformixSqliClient:
                 packet = encode_pam_response(response, self._encoding)
             self._output.write(packet)
             self._output.flush()
-        raise SqliUnsupportedAuthentication("PAM round limit exceeded")
+
+    def _read_pam_challenge(self) -> tuple[int, bytes]:
+        # Docstring: Read the rest of one PAM challenge message: its style and its text.
+
+        style = read_smallint(self._input)
+        length = read_smallint(self._input)
+        if length < 0 or length > 512:
+            raise SqliProtocolError("invalid PAM challenge length")
+        raw = read_exact(self._input, length)
+        if length & 1:
+            read_exact(self._input, 1)
+        if read_smallint(self._input) != SQ_EOT:
+            raise SqliProtocolError("PAM challenge is missing EOT")
+        if style not in {1, 2, 3, 4}:
+            raise SqliProtocolError(f"unsupported PAM challenge style {style}")
+        return style, raw
 
     def _resolved_addresses(self, host: str, port: int) -> tuple[str, ...]:
         try:
@@ -1189,19 +1213,19 @@ class InformixSqliClient:
         # to time out by itself, where the shutdown ends it at once.
         # Read once: an abrupt close runs on the heartbeat's thread, outside the client's
         # lock, and the worker's own close could leave None between a check and a use.
-        sock = self._socket
+        sock, input_stream, output_stream = self._socket, self._input, self._output
         if abrupt and sock is not None:
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
-        elif self.state == ConnectionState.DATABASE_OPEN and self._output is not None:
+        elif self.state == ConnectionState.DATABASE_OPEN and output_stream is not None:
             try:
-                self._output.write(struct.pack(">hh", SQ_EXIT, SQ_EOT))
-                self._output.flush()
-            except (OSError, ValueError):
+                output_stream.write(struct.pack(">hh", SQ_EXIT, SQ_EOT))
+                output_stream.flush()
+            except (OSError, ValueError, RuntimeError):
                 # Closing the underlying streams remains the fallback for a
                 # broken transport; graceful exit is best effort.
                 pass
-        for stream in (self._input, self._output):
+        for stream in (input_stream, output_stream):
             if stream is not None:
                 # A buffered stream another thread is still in can refuse with a ValueError
                 # or a RuntimeError: neither may keep the socket below from closing.

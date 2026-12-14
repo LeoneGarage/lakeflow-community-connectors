@@ -556,6 +556,26 @@ class UnloadContractTests(LakeflowContractCase):
         )
         self.assertEqual(node["schema"]["predecessor"], refreshed["schema_id"])
 
+    def test_an_initialization_at_a_start_whose_node_has_a_step_takes_a_node_of_its_own(self):
+        # The layout's own node taken (a step recorded from it), the start-salted one was
+        # used whether or not it had a step too: the layout initialized again at the same
+        # start (an extract re-run at its boundary_lsn, a full refresh on the same log page)
+        # took the node whose successor is a step the table had undone.
+        connector = self.connector(FakeBridge())
+        table = Table.parse(_table(), "demo")
+        grown_raw = _table()
+        grown_raw["columns"].append({"name": "x", "type_name": "INTEGER", "nullable": True})
+        grown = Table.parse(grown_raw, "demo")
+        layout = informix_module._schema_node_id(table)
+        salted = informix_module._schema_node_id(table, start_lsn=90)
+        self.assertEqual(connector._initial_schema_id(table, 90), layout)
+        self._recorded_successor(connector, layout, grown, "b" * 32, layout)
+        self.assertEqual(connector._initial_schema_id(table, 90), salted)
+        self._recorded_successor(connector, salted, grown, "c" * 32, salted)
+        own = connector._initial_schema_id(table, 90)
+        self.assertNotIn(own, (layout, salted))
+        self.assertRegex(own, "^[0-9a-f]{32}$")
+
     def test_schema_recovery_rejects_wrong_embedded_node_id(self):
         connector = self.connector(FakeBridge())
         table = Table.parse(_table(), "demo")
@@ -611,6 +631,43 @@ class UnloadHelperTests(unittest.TestCase):
         self.assertEqual(parse("x\\ny|"), ["x\ny"])
         # An empty (NULL) field is preserved as "".
         self.assertEqual(parse("|a|"), ["", "a"])
+
+    def test_an_escaped_delimiter_or_escape_is_itself_whatever_its_letter_names(self):
+        # With an n, r or t delimiter or escape, its escaped form became a control
+        # character; with a space delimiter, an escaped space, the delimiter itself, was
+        # taken for UNLOAD's empty value.
+        parse = informix_module._parse_unload_fields
+        self.assertEqual(parse("annb|", escape="n"), ["anb"])
+        self.assertEqual(parse("a\\tb\tc", delimiter="t"), ["atb\tc"])
+        fields = parse("a\\  b", delimiter=" ")
+        self.assertEqual(fields, ["a ", "b"])
+        self.assertNotIsInstance(fields[0], informix_module._UnloadEmpty)
+        self.assertIsInstance(parse("\\ |x|")[0], informix_module._UnloadEmpty)
+
+    def test_an_extract_integer_or_wide_decimal_out_of_its_types_range_fails(self):
+        # int() took 1_000 and other scripts' digits, and SMALLINT's -32768, which the live
+        # decoders read as NULL; a variable-scale DECIMAL took 1e400, an infinite DOUBLE.
+        value = informix_module._unload_value
+        for text, type_name in (
+            ("1_000", "INTEGER"),
+            ("١٢٣", "INTEGER"),
+            ("-32768", "SMALLINT"),
+            ("32768", "SMALLINT"),
+            ("2147483648", "INTEGER"),
+            (str(1 << 63), "BIGINT"),
+        ):
+            with self.subTest(text=text), self.assertRaises(InformixError):
+                value(text, type_name)
+        self.assertEqual(value("-32767", "SMALLINT"), -32767)
+        self.assertEqual(value(str((1 << 63) - 1), "INT8"), (1 << 63) - 1)
+        for text in ("1e400", "1e-200", "123456789012345678"):
+            with self.subTest(text=text), self.assertRaises(InformixError):
+                value(text, "DECIMAL", 0, 0xFF, 16)
+        self.assertEqual(value("1.5e100", "DECIMAL", 0, 0xFF, 16), Decimal("1.5e100"))
+
+    def test_an_escape_its_encoding_cannot_write_is_refused_by_name(self):
+        with self.assertRaisesRegex(InformixError, "single byte"):
+            informix_module._unl_escape_byte("€", "iso8859-1")
 
     def test_parse_unload_fields_supports_hpl_custom_delimiter_and_escape(self):
         parse = informix_module._parse_unload_fields

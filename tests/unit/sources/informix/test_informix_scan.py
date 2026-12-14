@@ -67,7 +67,7 @@ class ScanContractTests(LakeflowContractCase):
             "version": informix_module._SCAN_PROGRESS_VERSION,
             "table": table.native_identity,
             "scope": f"{uuid.UUID(int=1)}_@_{uuid.UUID(int=2)}",
-            "schema_id": "s",
+            "schema_id": "a" * 32,
             "boundary": 90,
         }
         connector.set_update_request("continue")
@@ -122,7 +122,7 @@ class ScanContractTests(LakeflowContractCase):
             "version": informix_module._SCAN_PROGRESS_VERSION,
             "table": table.native_identity,
             "scope": f"{uuid.UUID(int=1)}_@_{uuid.UUID(int=2)}",
-            "schema_id": "s",
+            "schema_id": "a" * 32,
             "boundary": 90,
             "initial": 80,
         }
@@ -150,6 +150,76 @@ class ScanContractTests(LakeflowContractCase):
         ):
             self.assertEqual(connector._adopted_scan_scope(table, scope, {}), scope)
         discard.assert_called_once()
+
+    def test_a_failed_scan_is_not_taken_up_across_a_log_reinitialized_since(self):
+        # A log reinitialized since numbers its positions anew, below the scan's boundary:
+        # the log's minimum still at or below where that update's capture began, the scan
+        # was taken up, and each update failed reading changes from a position the log no
+        # longer holds.
+        pipeline = uuid.UUID(int=145)
+        scopes = [f"{pipeline}_@_{uuid.UUID(int=update)}" for update in (2, 3)]
+        pointers = os.path.join(self._shared_state.name, "**", "snapshot-scan", f"{pipeline}.json")
+        bridge, options, _ = self._failed_index_scan(scopes[0])
+        later = self.connector(bridge)
+        later.set_registration_scope(scopes[1])
+        later.set_update_request("continue")
+        table = later._table("app.orders", options)
+        with (
+            mock.patch.object(bridge, "current_lsn", return_value=50),
+            mock.patch.object(bridge, "minimum_lsn", return_value=0),
+            self.assertLogs(informix_modules.LOGGER, "INFO") as logs,
+        ):
+            self.assertEqual(later._adopted_scan_scope(table, scopes[1], options), scopes[1])
+        self.assertTrue(any("reinitialized since" in line for line in logs.output))
+        self.assertEqual(glob.glob(pointers, recursive=True), [])
+
+    def test_a_scan_record_naming_paths_outside_its_root_is_not_followed(self):
+        # The scope, schema id and boundary a pointer records are joined into paths: a
+        # corrupt one could name a directory outside the table's scan records, which the
+        # sweep kept as live and a discard removed. And a record naming another pipeline's
+        # scope had that pipeline's scan progress removed.
+        names = informix_module._scan_pointer_names
+        scope = f"{uuid.UUID(int=146)}_@_{uuid.UUID(int=2)}"
+        good = {"scope": scope, "schema_id": "a" * 32, "boundary": 90}
+        self.assertEqual(names(good), (scope, "a" * 32, 90))
+        for change in (
+            {"schema_id": "../../../../x"},
+            {"schema_id": "A" * 32},
+            {"scope": "../x"},
+            {"boundary": "90"},
+            {"boundary": True},
+            {"boundary": -1},
+            {"boundary": 1 << 64},
+        ):
+            with self.subTest(change=change):
+                self.assertIsNone(names({**good, **change}))
+        self.assertIsNone(names([]))
+        with tempfile.TemporaryDirectory() as root:
+            outside = os.path.join(root, "outside")
+            os.makedirs(os.path.join(outside, "90"))
+            scans = os.path.join(root, "scans")
+            os.makedirs(scans)
+            pointer = os.path.join(scans, f"{uuid.UUID(int=146)}.json")
+            with open(pointer, "w", encoding="utf-8") as handle:
+                json.dump({**good, "schema_id": "../../outside"}, handle)
+            self.assertFalse(InformixLakeflowConnect._scan_pointer_live(scans, pointer))
+            os.makedirs(os.path.join(scans, scope, "a" * 32, "90"))
+            with open(pointer, "w", encoding="utf-8") as handle:
+                json.dump(good, handle)
+            self.assertTrue(InformixLakeflowConnect._scan_pointer_live(scans, pointer))
+        # Another pipeline's scope, recorded in this pipeline's pointer, is left alone.
+        connector = self.connector(_KeylessIndexBridge())
+        connector.set_registration_scope(scope)
+        table = Table.parse(_table(primary_keys=()), "demo")
+        other = f"{uuid.UUID(int=147)}_@_{uuid.UUID(int=2)}"
+        kept = os.path.join(connector._scan_progress_root(table), other, "a" * 32, "90")
+        os.makedirs(kept)
+        os.makedirs(os.path.dirname(connector._scan_pointer_path(table, scope)), exist_ok=True)
+        with open(connector._scan_pointer_path(table, scope), "w", encoding="utf-8") as handle:
+            json.dump({**good, "scope": other}, handle)
+        connector._discard_scan_progress(table, scope)
+        self.assertTrue(os.path.isdir(kept))
+        self.assertFalse(os.path.exists(connector._scan_pointer_path(table, scope)))
 
     def test_an_index_scan_that_cannot_record_its_progress_still_completes(self):
         bridge = _KeylessIndexBridge()
@@ -190,7 +260,7 @@ class ScanContractTests(LakeflowContractCase):
         # a later update to take up, and left an earlier scan's page records beside a new
         # one's, which a resume took for its own. The discard raises for the read's mount
         # retry, and the record stays for a later read to discard; a scan that cannot clear
-        # its directory records no progress.
+        # its directory goes to that retry too, reading nothing and recording nothing.
         pipeline = uuid.UUID(int=143)
         scopes = [f"{pipeline}_@_{uuid.UUID(int=update)}" for update in (2, 3)]
         pointers = os.path.join(self._shared_state.name, "**", "snapshot-scan", f"{pipeline}.json")
@@ -213,8 +283,10 @@ class ScanContractTests(LakeflowContractCase):
             mock.patch.object(informix_module, "_INDEX_SCAN_PROOF_SECONDS", 0),
             self.assertLogs(informix_modules.LOGGER, "WARNING") as logs,
         ):
-            fresh.read_table("app.orders", {}, dict(options))
-        self.assertTrue(any("Cannot record the progress" in line for line in logs.output))
+            rows, _ = fresh.read_table("app.orders", {}, dict(options))
+            self.assertEqual(list(rows), [])
+        self.assertTrue(any("mount is not connected" in line for line in logs.output))
+        self.assertFalse(any("Cannot record the progress" in line for line in logs.output))
         self.assertEqual(
             glob.glob(
                 os.path.join(
@@ -2249,6 +2321,33 @@ class IncrementalSnapshotTests(unittest.TestCase):
         keyless = Table.parse(_table(primary_keys=()), "demo")
         with self.assertRaisesRegex(ValueError, "incremental when it has a key"):
             connector._check_table_read_options(keyless, {"snapshot.mode": "incremental"})
+
+    def test_registration_refuses_a_zero_boundary_and_a_snapshot_only_migration(self):
+        # Both passed registration and failed only once the pipeline ran: a boundary of 0
+        # (266, as no log position), and table.migration on a table with nothing to stream
+        # (208 on the first batch).
+        connector = self.connector(FakeBridge())
+        keyed = Table.parse(_table(), "demo")
+        for value, ok in (("0", False), ("1", True)):
+            with self.subTest(boundary=value):
+                options = {
+                    "snapshot.source": "/Volumes/main/s/v/extract",
+                    "snapshot.boundary.lsn": value,
+                    "snapshot.mode": "initial",
+                }
+                if ok:
+                    connector._check_table_read_options(keyed, options)
+                else:
+                    with self.assertRaisesRegex(ValueError, "above 0"):
+                        connector._check_table_read_options(keyed, options)
+        raw = _table()
+        raw["columns"].append(
+            {"name": "doc", "type_name": "BLOB", "nullable": True, "cdc_supported": False}
+        )
+        snapshot_only = Table.parse(raw, "demo")
+        self.assertFalse(informix_module._cdc_capable(snapshot_only))
+        with self.assertRaisesRegex(ValueError, "table.migration requires a CDC-capable"):
+            connector._check_table_read_options(snapshot_only, {"table.migration": "true"})
 
     def test_a_keyed_change_log_with_no_key_to_follow_by_copies_as_initial_does(self):
         # A copy that follows the stream pages by a NOT NULL key of the table's own that the

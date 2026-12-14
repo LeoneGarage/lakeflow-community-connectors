@@ -42,11 +42,16 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
 )
 from databricks.labs.community_connector.sources.informix.informix_registration import (
     _MAX_SCHEMA_DESCENT,
+    ConnectionCapacityUnavailable,
     LogRetentionError,
     SchemaTransitionUnavailable,
+    SharedStateAccessUnavailable,
     Table,
     _open_state_connection,
     _sleep_with_backoff,
+)
+from databricks.labs.community_connector.sources.informix.informix_schema_history import (
+    _SchemaHistoryMixin,
 )
 from databricks.labs.community_connector.sources.informix.informix_shards import (
     _schema_fingerprint,
@@ -58,7 +63,6 @@ from databricks.labs.community_connector.sources.informix.informix_table_rows im
 )
 from databricks.labs.community_connector.sources.informix.informix_unload import (
     _refuse_float_key_mid_copy,
-    _schema_node_id,
     _schema_state,
     _table_from_schema_state,
 )
@@ -71,7 +75,7 @@ from databricks.labs.community_connector.sources.informix.lakebase_state import 
 from databricks.labs.community_connector.sources.informix.lakebase_state_store import LakebaseState
 
 
-class _SchemaMixin:
+class _SchemaMixin(_SchemaHistoryMixin):
     # Docstring: Schema changes, channel starts, delete floors and immutable records in the
     # connector's state.
 
@@ -185,11 +189,10 @@ class _SchemaMixin:
         if cached is not None:
             high_water, generation, cached_scope = cached
             if cached_scope == scope:
-                # Once Spark checkpoints this trigger's generation it invokes
-                # latestOffset again to prove that AvailableNow is exhausted.
-                # Keep returning the same frozen boundary in this reader
-                # instance; a new pipeline update constructs a new reader and
-                # legitimately advances from generation as its predecessor.
+                # Once Spark checkpoints this trigger's generation it invokes latestOffset
+                # again to prove that AvailableNow is exhausted. Keep returning the same
+                # frozen boundary in this reader instance; a new pipeline update constructs a
+                # new reader and legitimately advances from generation as its predecessor.
                 return max(high_water, position), generation
             self._trigger_boundaries.pop(table.identity, None)
         namespace = self._immutable_namespace(table, "triggers", "scopes", scope)
@@ -245,80 +248,6 @@ class _SchemaMixin:
                 # 296: Timed out publishing the triggered boundary for '{}' in update scope '{}'
                 raise InformixError(_m(296, table.exposed_name, scope))
             delay = _sleep_with_backoff(deadline, delay)
-
-    def _ensure_recorded_path_to_live(
-        self,
-        table: Table,
-        node_table: Table,
-        node_id: str,
-        rules: dict[str, Any],
-        *,
-        copying: bool = False,
-    ) -> None:
-        # Docstring: Check the steps a reader takes from a step's target on to the live layout.
-        #
-        # A reader that steps to a generation the live schema has moved past takes the rest
-        # one recorded step at a time, so they are checked that way here: a whole-row key
-        # may make only a drop or an add in one step, and the target and the live layout can
-        # differ by both. Where the recorded history ends short of the live layout, the
-        # owner records the rest as one step, so the last node is checked against it, with
-        # the default check that step gets when a column joins the key. A record that is
-        # not a valid successor fails as the step would, and so does history that loops
-        # (layout-only ids recorded before transition ids hashed their predecessor); one
-        # running past the bound is checked against the live layout from where it stopped.
-
-        live = _schema_fingerprint(table)
-        seen: set[str] = set()
-        while _schema_fingerprint(node_table) != live:
-            if node_id in seen:
-                # No node of a loop is left without a recorded successor, so a reader steps
-                # around it forever and never reaches the live layout.
-                # 425: Informix schema history for '{}' returns to node {} without reaching the
-                # live layout; run a full refresh
-                raise InformixError(_m(425, table.exposed_name, node_id))
-            if len(seen) >= _MAX_SCHEMA_DESCENT:
-                break
-            seen.add(node_id)
-            record = self._read_immutable_head(self._immutable_namespace(table, "schemas", node_id))
-            successor = None
-            if record is not None:
-                self._validate_immutable_record_header(
-                    record, "schema-transition", table.exposed_name
-                )
-                successor = record.get("schema")
-                if not isinstance(successor, dict):
-                    # 300: Invalid immutable Informix schema transition
-                    raise InformixError(_m(300))
-                if (
-                    not re.fullmatch(r"[0-9a-f]{32}", str(successor.get("id")))
-                    or successor.get("predecessor") != node_id
-                ):
-                    # 302: Invalid immutable schema identity for '{}'
-                    raise InformixError(_m(302, table.exposed_name))
-            following = (
-                None if successor is None else _table_from_schema_state(successor, table.database)
-            )
-            # rules: the wildcard-key growth and shrink the caller allows.
-            _ensure_compatible_schema_change(
-                node_table, following or table, wildcard_except=table.key_wildcard_except, **rules
-            )
-            if copying:
-                # Each step: one to a float key taken later failed only on the next batch.
-                _refuse_float_key_mid_copy(node_table, following or table)
-            if following is None:
-                if set(table.primary_keys) - set(node_table.primary_keys):
-                    self._ensure_added_key_columns_have_no_default(node_table, table)
-                return
-            node_table, node_id = following, str(successor["id"])
-        else:
-            return
-        _ensure_compatible_schema_change(
-            node_table, table, wildcard_except=table.key_wildcard_except, **rules
-        )
-        if copying:
-            _refuse_float_key_mid_copy(node_table, table)
-        if set(table.primary_keys) - set(node_table.primary_keys):
-            self._ensure_added_key_columns_have_no_default(node_table, table)
 
     # pylint: disable-next=too-many-branches,too-many-locals,too-many-statements
     def _schema_transition(
@@ -398,8 +327,7 @@ class _SchemaMixin:
                 except InformixError as error:
                     # The delete reader waits for this transition; record why it won't
                     # come, so that reader fails with this error instead of waiting.
-                    # Transient failures (socket timeouts) aren't InformixError and
-                    # leave nothing behind.
+                    # Passing failures leave nothing behind (_publish_schema_rejection).
                     self._publish_schema_rejection(table, checkpoint_schema_id, error)
                     raise
                 node = _schema_state(table, transition, predecessor=checkpoint_schema_id)
@@ -426,12 +354,11 @@ class _SchemaMixin:
                     # 301: Schema transition LSN {} for '{}' is outside retained/current range [{},
                     # {}]
                     raise InformixError(_m(301, transition, table.exposed_name, minimum, now))
-                # The transition LSN records when this immutable successor was
-                # first observed; it is not a replay boundary.  Another update
-                # can therefore retain the transition after this checkpoint has
-                # advanced beyond that observation.  The identity and additive
-                # successor checks below make it safe to adopt the metadata while
-                # continuing replay from checkpoint_lsn.
+                # The transition LSN records when this immutable successor was first
+                # observed; it is not a replay boundary.  Another update can therefore retain
+                # the transition after this checkpoint has advanced beyond that observation.
+                # The identity and additive successor checks below make it safe to adopt the
+                # metadata while continuing replay from checkpoint_lsn.
                 target_table = _table_from_schema_state(current, table.database)
                 if (
                     not isinstance(current.get("id"), str)
@@ -440,6 +367,7 @@ class _SchemaMixin:
                 ):
                     # 302: Invalid immutable schema identity for '{}'
                     raise InformixError(_m(302, table.exposed_name))
+                walked: list[str] = []
                 try:
                     _ensure_compatible_schema_change(
                         previous_table,
@@ -457,13 +385,17 @@ class _SchemaMixin:
                         str(current["id"]),
                         {"extend_wildcard_key": extend_key, "shrink_wildcard_key": shrink_key},
                         copying=copying,
+                        walked=walked,
                     )
                 except InformixError as error:
                     if owner:
                         # As before a step is recorded: the delete reader, whose own checks
                         # this one can pass, takes the step and waits for the next one, then
-                        # failed only at its deadline. Under both steps it may be waiting at.
-                        for waited_at in (checkpoint_schema_id, str(current["id"])):
+                        # failed only at its deadline. Under every step it may be waiting at:
+                        # it takes the recorded ones past this too, to the one refused.
+                        for waited_at in dict.fromkeys(
+                            (checkpoint_schema_id, str(current["id"]), *walked)
+                        ):
                             self._publish_schema_rejection(table, waited_at, error)
                     raise
                 schema_winner = self._publish_immutable_head(
@@ -474,15 +406,14 @@ class _SchemaMixin:
                 self._validate_schema_node_winner(schema_winner, current, table)
                 return previous_table, target_table, transition, str(current["id"])
             if not owner:
-                # Never wait here while holding a connection slot. Reaching this
-                # method already acquired one (the schema refresh in _read_stream
-                # connects before this call), so a delete reader that slept until
-                # the deadline would occupy a slot for the whole wait while doing
-                # no source work -- and the upsert reader it is waiting for needs
-                # a slot of its own to publish (current_lsn above). Because both
-                # channels can claim every slot, enough waiting delete readers hold
-                # the entire pool and the publication can never happen: a genuine deadlock,
-                # broken only by this deadline expiring and failing the flow.
+                # Never wait here while holding a connection slot. Reaching this method
+                # already acquired one (the schema refresh in _read_stream connects before
+                # this call), so a delete reader that slept until the deadline would occupy a
+                # slot for the whole wait while doing no source work -- and the upsert reader
+                # it is waiting for needs a slot of its own to publish (current_lsn above).
+                # Because both channels can claim every slot, enough waiting delete readers
+                # hold the entire pool and the publication can never happen: a genuine
+                # deadlock, broken only by this deadline expiring and failing the flow.
                 #
                 # Yield instead, as the other non-owner coordination point does
                 # (_shared_table_lsn returns None via wait=False). The
@@ -528,8 +459,11 @@ class _SchemaMixin:
         # Docstring: Record the upsert reader's refusal of a schema change; best effort.
         #
         # The refusal itself fails the upsert flow either way; if it can't be recorded,
-        # the delete reader still stops at its bounded wait.
+        # the delete reader still stops at its bounded wait. A passing failure (no slot, no
+        # shared state) is no refusal: recorded, it failed the delete flow (303) anyway.
 
+        if isinstance(error, (ConnectionCapacityUnavailable, SharedStateAccessUnavailable)):
+            return
         namespace = self._schema_rejection_namespace(table, checkpoint_schema_id)
         if namespace is None:
             return
@@ -594,12 +528,11 @@ class _SchemaMixin:
     ) -> None:
         # Docstring: Fail a triggered delete reader that has waited too long for its upsert reader.
         #
-        # A triggered update ends only when every flow has. If the upsert reader fails
-        # before publishing the transition, its flow stops but this reader keeps yielding
-        # empty batches, so the update never ends. A continuous update fails as a whole
-        # once a flow fails, so only AvailableNow is bounded, at
-        # cdc.shared.state.wait.seconds from the first yield. A healthy upsert reader
-        # publishes on its first read after the change.
+        # A triggered update ends only when every flow has. If the upsert reader fails before
+        # publishing the transition, its flow stops but this reader keeps yielding empty
+        # batches, so the update never ends. A continuous update fails as a whole once a flow
+        # fails, so only AvailableNow is bounded, at cdc.shared.state.wait.seconds from the
+        # first yield. A healthy upsert reader publishes on its first read after the change.
 
         limit = self._triggered_wait_exceeded((table.identity, checkpoint_schema_id))
         if limit is not None:
@@ -1463,23 +1396,6 @@ class _SchemaMixin:
         state = LakebaseState(self.options, identity)
         state.provision()
         return state
-
-    def _initial_schema_id(self, table: Table, start_lsn: int) -> str:
-        # Docstring: The id of the schema node an initialization at ``start_lsn`` starts.
-        #
-        # The layout's own, which every initialization of it shares, unless a step was
-        # already recorded from that node: schema records are the table's, not a
-        # pipeline's, so a layout that came back (a column added, then dropped) and was
-        # initialized again (a full refresh, another pipeline) took the node whose recorded
-        # successor is the step the table already undid. The next change then went through
-        # a layout the table no longer had, or failed once the log no longer held that step
-        # (301). Such an initialization's node hashes its start too. Every reader takes the
-        # id from the initialization record it elected, never from the layout.
-
-        layout = _schema_node_id(table)
-        if self._read_immutable_head(self._immutable_namespace(table, "schemas", layout)) is None:
-            return layout
-        return _schema_node_id(table, start_lsn=start_lsn)
 
     def _immutable_namespace(self, table: Table, *parts: str) -> str:
         # Docstring: Build the record key identifying one piece of per-table state.

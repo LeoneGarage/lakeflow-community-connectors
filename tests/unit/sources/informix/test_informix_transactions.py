@@ -624,6 +624,29 @@ class TransactionsContractTests(LakeflowContractCase):
         self.assertEqual([tx.tx_id for tx in committed], [7])
         self.assertTrue(writes)
 
+    def test_a_wide_first_change_past_the_byte_bound_spills_its_transaction(self):
+        # Under cdc.max.poll.bytes the spill went by the records a transaction held, which do
+        # not yet count the one being read: a first change wider than the bound left its
+        # transaction at its BEGIN alone, too small to spill, and the poll failed (54).
+        wide = {"op": "INSERT", "tx_id": 7, "lsn": 101, "label": 1, "row": {"id": "x" * 6000}}
+        stream = [
+            {"op": "BEGIN", "tx_id": 7, "lsn": 100},
+            wide,
+            {"op": "INSERT", "tx_id": 7, "lsn": 102, "label": 1, "row": {"id": 2}},
+            {"op": "COMMIT", "tx_id": 7, "lsn": 103},
+        ]
+        writes = []
+        records = _spill_poll(
+            stream,
+            [self._ORDERS_CAPTURE],
+            self._orders_spill(4, writes),
+            **{"cdc.max.poll.bytes": "4000"},
+        )
+        committed = _committed_transactions(records)
+        self.assertEqual([tx.tx_id for tx in committed], [7])
+        self.assertTrue(committed[0].spilled)
+        self.assertTrue(writes)
+
     def test_native_cdc_error_preserves_code_flags_and_payload(self):
         with self.assertRaisesRegex(InformixError, r"-12.*flags 5.*native detail"):
             TransactionBuffer().feed(
@@ -938,6 +961,10 @@ class TransactionsContractTests(LakeflowContractCase):
             with self.assertRaisesRegex(InformixError, "escapes"):
                 informix_module._open_state_directory(root, climbed)
             os.close(informix_module._open_state_directory(root + os.sep, os.path.join(root, "a")))
+            # A file path ending in "..": split before it was normalised, it named the
+            # entry ".." of the root's own directory, which is the root's parent.
+            with self.assertRaisesRegex(InformixError, "escapes"):
+                informix_module._open_state_file(root, os.path.join(root, ".."))
 
     def test_a_mount_lost_at_the_roots_stat_leaves_no_descriptor_open(self):
         # The root's stat came before the walk's cleanup: a Volume mount that dropped between

@@ -19,6 +19,7 @@ import random as random_module
 import tempfile
 import threading
 import time
+import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from unittest import mock
@@ -625,12 +626,14 @@ class StagingContractTests(LakeflowContractCase):
         # it by its age while the scan's progress went on being recorded, and the scan's next
         # restart began again at the first row.
         root = tempfile.mkdtemp(dir=self._shared_state.name)
-        directory = os.path.join(root, "scope1", "schema1", "1234")
+        # Names as the connector writes them: a pipeline scope and a schema id.
+        scopes = [f"{uuid.UUID(int=1)}_@_{uuid.UUID(int=update)}" for update in (2, 3)]
+        directory = os.path.join(root, scopes[0], "a" * 32, "1234")
         os.makedirs(directory)
         pointers = {}
         for name, record in (
-            ("live", {"scope": "scope1", "schema_id": "schema1", "boundary": 1234}),
-            ("gone", {"scope": "scope2", "schema_id": "schema1", "boundary": 1234}),
+            ("live", {"scope": scopes[0], "schema_id": "a" * 32, "boundary": 1234}),
+            ("gone", {"scope": scopes[1], "schema_id": "a" * 32, "boundary": 1234}),
         ):
             pointers[name] = os.path.join(root, f"{name}.json")
             with open(pointers[name], "w") as handle:
@@ -1108,6 +1111,74 @@ class StagingContractTests(LakeflowContractCase):
             with mock.patch.object(staging, "_created_since", side_effect=staged_meanwhile):
                 InformixLakeflowConnect._remove_stale_stage_run(run, time.time() - 100)
             self.assertTrue(os.path.isfile(os.path.join(page, "data.json.gz")))
+
+    def test_a_replayed_copy_end_is_checked_before_its_chunking_reaches_sql(self):
+        # The end offset Spark logged reaches a replayed first batch unchecked: its
+        # chunk_exprs went into the key bound's query before the seed made from it was
+        # checked, and an exact copy's end with no seed failed with a bare KeyError.
+        bridge = FakeBridge()
+        options = {"snapshot.mode": "incremental", "snapshot.page.size": "1"}
+        _, end = self.connector(bridge).read_table("app.orders", {}, dict(options))
+        self.assertIn("incremental", end)
+        replay = self.connector(bridge, registration_scope="replay-check")
+        table = replay._table("app.orders", options)
+        injected = json.loads(json.dumps(end))
+        injected["incremental"]["chunk_exprs"] = {"id": "id) OR (1=1"}
+        unseeded = json.loads(json.dumps(end))
+        unseeded["incremental"].update(exact=[end["pipeline_scope"], "a" * 32], seed=None)
+        for logged, expected in ((injected, "chunk_exprs"), (unseeded, "no seed")):
+            with self.subTest(expected=expected):
+                with (
+                    mock.patch.object(
+                        bridge, "max_primary_key", side_effect=AssertionError("SQL was sent")
+                    ),
+                    self.assertRaisesRegex(ValueError, expected),
+                ):
+                    replay._begin_incremental(
+                        table,
+                        None,
+                        {**options, "_informix.replay.initial.end": json.dumps(logged)},
+                    )
+
+    def test_a_stale_run_sweep_goes_on_past_a_page_another_sweep_took(self):
+        # Two sweeps over one run: a page the other took between this one's listing and its
+        # look at the page raised FileNotFoundError, which ended the whole run's sweep, and
+        # the stale pages after it stayed.
+        staging = importlib.import_module(
+            "databricks.labs.community_connector.sources.informix.informix_staging"
+        )
+        listed = os.listdir
+        with tempfile.TemporaryDirectory() as root:
+            run = os.path.join(root, "runs", "100")
+            old = time.time() - 10_000
+            for index in range(3):
+                page = os.path.join(run, f"page-{index:08d}")
+                os.makedirs(page)
+                open(os.path.join(page, "data.json.gz"), "wb").close()
+                os.utime(os.path.join(page, "data.json.gz"), (old, old))
+            open(os.path.join(run, "loose"), "wb").close()
+            os.utime(os.path.join(run, "loose"), (old, old))
+
+            def taken_meanwhile(path):
+                names = listed(path)
+                if path == run:
+                    # Taken since the listing: a page directory, and a loose file.
+                    return ["page-gone", "gone-file"] + sorted(names)
+                return names
+
+            judged = staging._created_since
+
+            def judge(path, cutoff):
+                if os.path.basename(path) == "gone-file":
+                    raise NotADirectoryError(path)
+                return judged(path, cutoff)
+
+            with (
+                mock.patch.object(os, "listdir", side_effect=taken_meanwhile),
+                mock.patch.object(staging, "_created_since", side_effect=judge),
+            ):
+                InformixLakeflowConnect._remove_stale_stage_run(run, time.time() - 100)
+            self.assertFalse(os.path.exists(run))
 
     def test_an_unpaired_before_image_on_a_spilled_page_fails_the_read(self):
         # In memory a transaction committed with an unpaired BEFORE_UPDATE fails (error 141);

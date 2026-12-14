@@ -583,6 +583,36 @@ class HostShardRetireRaceTests(unittest.TestCase):
                 self.KEY in informix_module._SHARED_CDC_SHARDS, self.KEY in endpoints.leading
             )
 
+    def test_taking_the_lead_drops_the_connection_to_the_old_leader_and_makes_none_to_itself(self):
+        # Two polls of one process failed over at once: one took the lead, and the other,
+        # with no connection left, connected to the socket again, now this process's own
+        # listener. That connection, and the thread serving it, stayed for good; so did one
+        # held to the old leader before.
+        directory = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory, True)
+        endpoints = informix_module._HostShardEndpoints(directory)
+
+        def cleanup():
+            informix_module._SHARED_CDC_SHARDS.pop(self.KEY, None)
+            informix_module._SHARED_CDC_THREADS.pop(self.KEY, None)
+            informix_module._host_shard_stop_leading(endpoints, self.KEY)
+
+        self.addCleanup(cleanup)
+        old = mock.Mock()
+        endpoints.clients[self.KEY] = old
+        with mock.patch.object(informix_module, "_run_shared_cdc_shard", lambda *_: None):
+            self.assertTrue(
+                informix_module._host_shard_try_lead(endpoints, self.KEY, lambda: None, self.CONFIG)
+            )
+        old.close.assert_called_once_with()
+        self.assertNotIn(self.KEY, endpoints.clients)
+        with (
+            mock.patch.object(socket.socket, "connect", side_effect=AssertionError("connected")),
+            self.assertRaises(ConnectionRefusedError),
+        ):
+            informix_module._host_shard_request(endpoints, self.KEY, {})
+        self.assertNotIn(self.KEY, endpoints.clients)
+
     def test_a_lead_whose_thread_cannot_start_gives_the_lead_back(self):
         # Out of threads, the accept thread's start raised after the lead was recorded: this
         # process kept the lock and a listener nobody accepted on, took itself for the

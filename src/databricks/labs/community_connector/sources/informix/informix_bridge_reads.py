@@ -73,7 +73,10 @@ class _BridgeReadMixin:
         indexes = []
         for row in self.transport.execute(
             f"SELECT {_INDEX_PARTS}, i.nunique, t.nrows FROM systables t JOIN sysindexes i "
-            "ON t.tabid = i.tabid WHERE t.tabtype = 'T' AND t.owner = ? AND t.tabname = ?",
+            "ON t.tabid = i.tabid WHERE t.tabtype = 'T' AND t.owner = ? AND t.tabname = ? "
+            # In a set order: a tie (nunique 0 before UPDATE STATISTICS) went by the
+            # catalog's scan order, which can change, and with it the index a scan took.
+            "ORDER BY i.idxtype DESC, i.idxname",
             (owner, name),
             max_result_bytes=max_bytes,
         ):
@@ -212,7 +215,10 @@ class _BridgeReadMixin:
         }
         index_rows = self.transport.execute(
             f"SELECT {_INDEX_PARTS} FROM systables t JOIN sysindexes i ON t.tabid = i.tabid "
-            "WHERE t.tabtype = 'T' AND t.owner = ? AND t.tabname = ?",
+            "WHERE t.tabtype = 'T' AND t.owner = ? AND t.tabname = ? "
+            # Unique first, then by name: two indexes on the key's columns in other
+            # directions went by scan order, and a change of it flipped key_descending.
+            "ORDER BY i.idxtype DESC, i.idxname",
             (owner, name),
             max_result_bytes=max_bytes,
         )

@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import math
-import os
 import re
 import threading
 import time
@@ -14,6 +13,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from databricks.labs.community_connector.sources.informix.lakebase_pipelines import _default_user
 from databricks.labs.community_connector.sources.informix.lakebase_workspace import (
     _AUTO_PROJECT_PREFIX,
     _CONNECT_TIMEOUT_SECONDS,
@@ -32,6 +32,7 @@ from databricks.labs.community_connector.sources.informix.lakebase_workspace imp
     _endpoint_facts,
     _stale_provisioning_error,
     _workspace_credentials,
+    _workspace_host,
     _WorkspaceApi,
     ensure_login_role,
     ensure_project,
@@ -63,64 +64,28 @@ def validate_lakebase_options(options: dict[str, str]) -> None:
         raise ValueError("Option 'lakebase.provision.timeout.seconds' must be > 0")
 
 
-def _current_user_from_captured_credential(options: dict[str, str]) -> str:
-    # Docstring: Return the calling identity's user name, or "" if it cannot be resolved.
-    #
-    # A service principal has no ``userName``, so ``id`` is accepted as the
-    # fallback: for one, that is the client id the Postgres role is named after.
+def _deadline(timeout: float | None) -> float | None:
+    # Docstring: The monotonic deadline ``timeout`` seconds from now, or None for no limit.
+    # Not ``timeout or default``: 0 became the default, a negative wait held the lock for
+    # good, and NaN failed int().
 
-    try:
-        host, token = _workspace_credentials(options)
-        response = _WorkspaceApi(host, token).request(
-            "GET", "/api/2.0/preview/scim/v2/Me", tolerate_missing=True
-        )
-    except Exception:
-        _LOGGER.debug("Could not resolve the calling identity from the workspace", exc_info=True)
-        return ""
-    body = response or {}
-    # A service principal has no userName: its OAuth role in Lakebase is its application
-    # id, not the numeric id SCIM gives it.
-    return str(body.get("userName") or body.get("applicationId") or body.get("id") or "").strip()
+    if timeout is None:
+        return None
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise LakebaseStateError(f"Lakebase state timeout {timeout!r} is not a positive time")
+    return time.monotonic() + timeout
 
 
-def _default_user(options: dict[str, str]) -> str:
-    # Docstring: Resolve the provisioning role name, which is the caller's own identity.
-    #
-    # The last two resolutions exist because the process that needs this name has
-    # no ambient identity: ``WorkspaceClient()`` cannot be constructed there, so
-    # asking the SDK who we are is not an option. Instead the driver's captured
-    # credential is used to *ask the control plane*, which works from anywhere,
-    # with the SDK kept only for the non-pipeline case.
+def _remaining(deadline: float | None, step: str) -> float | None:
+    # Docstring: The seconds left before ``deadline`` for ``step`` (None: no limit); none left
+    # raises. Each step of a provisioning takes what the steps before it left.
 
-    explicit = options.get("lakebase.admin_user", "").strip()
-    if explicit:
-        return explicit
-    if (options.get("lakebase.workspace.token") or "").strip():
-        # The admin's credential is minted through this token, so the role is its identity's:
-        # taken from DATABRICKS_CLIENT_ID, another principal's, the login failed.
-        identity = _current_user_from_captured_credential(options)
-        if identity:
-            return identity
-    client_id = os.environ.get("DATABRICKS_CLIENT_ID", "").strip()
-    if client_id:
-        return client_id
-    identity = _current_user_from_captured_credential(options)
-    if identity:
-        return identity
-    try:
-        from databricks.sdk import WorkspaceClient  # noqa: PLC0415
-
-        user_name = WorkspaceClient().current_user.me().user_name
-    except Exception as error:  # pragma: no cover - depends on runtime
-        raise LakebaseStateError(
-            "Cannot determine the Lakebase provisioning role; set lakebase.admin_user"
-        ) from error
-    if not user_name:
-        # A service principal can have none: taken as given, the role name was None.
-        raise LakebaseStateError(
-            "Cannot determine the Lakebase provisioning role; set lakebase.admin_user"
-        )
-    return user_name
+    if deadline is None:
+        return None
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise LakebaseStateError(f"Lakebase provisioning timed out before {step}")
+    return left
 
 
 class LakebaseState:
@@ -131,7 +96,7 @@ class LakebaseState:
     # a single set of control-plane calls instead of each issuing their own.
 
     # Keyed by project, database and password (see _provision_key).
-    _provisioned: dict[tuple[str, str, str], dict[str, Any]] = {}
+    _provisioned: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     # Held in a dict and built on first use rather than at class creation. Spark
     # cloudpickles the reader class, and the merged single-file deployment puts this
     # class in the same namespace the reader closes over, so a lock alive at import
@@ -185,15 +150,16 @@ class LakebaseState:
     def project_id(self) -> str:
         return self._project_id
 
-    def _provision_key(self) -> tuple[str, str, str]:
+    def _provision_key(self) -> tuple[str, str, str, str]:
         # Docstring: What one provisioning in this process covers: the project, and the
         # database and state-role password it made ready. Keyed by the project alone, a
         # second connection on the project with another lakebase.database, or a changed
         # lakebase.password in a warm process, skipped the role repair and schema setup and
-        # failed every connect. The password goes in as a digest, not as itself.
+        # failed every connect. The password goes in as a digest, not as itself. And the
+        # workspace: a project of the same id in another took this one's endpoint.
 
         digest = hashlib.sha256(self._password.encode("utf-8")).hexdigest()
-        return (self._project_id, self._database, digest)
+        return (self._project_id, self._database, digest, _workspace_host(self._options))
 
     def _api_client(self) -> _WorkspaceApi:
         # Made for each use: the ambient PAT lasts about two days, an OAuth token an hour,
@@ -211,7 +177,10 @@ class LakebaseState:
         if cached is not None:
             self._facts = cached
             return cached
-        limit = min(self._provision_timeout_seconds, timeout or self._provision_timeout_seconds)
+        _deadline(timeout)  # a positive time, or none
+        limit = self._provision_timeout_seconds
+        if timeout is not None:
+            limit = min(limit, timeout)
         deadline = time.monotonic() + limit
         lock = LakebaseState._lock()
         if not lock.acquire(timeout=limit):
@@ -237,8 +206,12 @@ class LakebaseState:
             # thread's connect() took them as provisioned, and one that failed on the role
             # being set up cleared them, so this call provisioned again under the lock it held.
             try:
-                self._ensure_password_login(facts)
-                connection = self._open(facts, self._user_id, self._password)
+                # Within the deadline too: the role's repair and the schema took as long as
+                # their calls' own limits allowed, minutes each.
+                self._ensure_password_login(facts, deadline)
+                connection = self._open(
+                    facts, self._user_id, self._password, timeout=_remaining(deadline, "schema")
+                )
                 try:
                     ensure_schema(connection)
                 finally:
@@ -259,11 +232,12 @@ class LakebaseState:
         finally:
             lock.release()
 
-    def _password_login_works(self, facts: dict[str, Any]) -> bool:
+    def _password_login_works(self, facts: dict[str, Any], deadline: float | None = None) -> bool:
         # Docstring: Return whether the configured user_id/password can actually log in.
 
+        timeout = _remaining(deadline, "the state role's login")
         try:
-            connection = self._open(facts, self._user_id, self._password)
+            connection = self._open(facts, self._user_id, self._password, timeout=timeout)
         except Exception:
             # Postgres reports an absent role and a wrong password identically
             # ("password authentication failed for user ..."), with no SQLSTATE
@@ -288,26 +262,26 @@ class LakebaseState:
         finally:
             connection.close()
 
-    def _ensure_password_login(self, facts: dict[str, Any]) -> None:
+    def _ensure_password_login(self, facts: dict[str, Any], deadline: float | None = None) -> None:
         # Docstring: Validate the state role's login, provisioning it if it fails.
 
         if not self._password:
             raise LakebaseStateError(
                 "Lakebase state needs a password for its state role; set lakebase.password"
             )
-        if self._password_login_works(facts):
+        if self._password_login_works(facts, deadline):
             _LOGGER.info(
                 "Lakebase role %s authenticated with the configured password", self._user_id
             )
             return
         # Fall back to the admin identity, the only one able to create a role or
         # reset its password.
-        admin = self._connect_as_admin(facts)
+        admin = self._connect_as_admin(facts, deadline)
         try:
             action = ensure_login_role(admin, self._database, self._user_id, self._password)
         finally:
             admin.close()
-        if not self._password_login_works(facts):
+        if not self._password_login_works(facts, deadline):
             raise LakebaseStateError(
                 f"Lakebase role {self._user_id} still cannot log in after being {action}; "
                 "check lakebase.password and that the project has native Postgres "
@@ -315,12 +289,16 @@ class LakebaseState:
             )
         _LOGGER.info("Lakebase role %s %s and validated", self._user_id, action)
 
-    def _credential(self, facts: dict[str, Any] | None = None) -> str:
+    def _credential(
+        self, facts: dict[str, Any] | None = None, deadline: float | None = None
+    ) -> str:
         # ``facts``: those of a provisioning under way, not yet published.
         now = time.monotonic()
         if self._token is None or now - self._token_minted_at > _CREDENTIAL_REFRESH_SECONDS:
             facts = facts or self._facts or self.provision()
-            self._token = generate_credential(self._api_client(), facts["endpoint"])
+            self._token = generate_credential(
+                self._api_client(), facts["endpoint"], deadline=deadline
+            )
             self._token_minted_at = now
         return self._token
 
@@ -332,15 +310,14 @@ class LakebaseState:
         # is present. ``timeout`` bounds the connect and a provisioning it needs again, for
         # a caller with less time than those take (a slot lease's renewal, after a DNS error).
 
+        deadline = _deadline(timeout)
         facts = self._facts or self.provision(timeout)
         # Always the state role: its password needs no control-plane call and cannot expire
         # mid-stream. The admin identity is reached only in provisioning (_connect_as_admin).
+        # In what the provisioning left of the time: given all of it again, it took twice.
         try:
             return self._open(
-                facts,
-                self._user_id,
-                self._password,
-                **({} if timeout is None else {"timeout": timeout}),
+                facts, self._user_id, self._password, timeout=_remaining(deadline, "the connect")
             )
         except Exception as error:
             if _stale_provisioning_error(error):
@@ -357,15 +334,15 @@ class LakebaseState:
                     self._facts, self._token = None, None
             raise
 
-    def _admin_user(self) -> str:
+    def _admin_user(self, deadline: float | None = None) -> str:
         # Docstring: Return the role name used for provisioning.
         #
         # ``_default_user`` already honours ``lakebase.admin_user`` first, so this
         # does not re-check it: two copies of the same precedence rule can disagree.
 
-        return _default_user(self._options)
+        return _default_user(self._options, deadline)
 
-    def _connect_as_admin(self, facts: dict[str, Any]) -> Any:
+    def _connect_as_admin(self, facts: dict[str, Any], deadline: float | None = None) -> Any:
         # Docstring: Connect as the provisioning identity.
         #
         # Prefers ``lakebase.admin_password`` when set, because a password works
@@ -373,9 +350,9 @@ class LakebaseState:
         # short-lived OAuth credential for the workspace identity, which is what
         # makes the zero-configuration case work.
 
-        if self._admin_password:
-            return self._open(facts, self._admin_user(), self._admin_password)
-        return self._open(facts, self._admin_user(), self._credential(facts))
+        user = self._admin_user(deadline)
+        password = self._admin_password or self._credential(facts, deadline)
+        return self._open(facts, user, password, timeout=_remaining(deadline, "the admin's login"))
 
     def _open(
         self,
@@ -397,7 +374,12 @@ class LakebaseState:
             "sslmode": "require",
             # libpq takes whole seconds, and reads 0 as no limit.
             "connect_timeout": max(
-                1, int(min(timeout or _CONNECT_TIMEOUT_SECONDS, _CONNECT_TIMEOUT_SECONDS))
+                1,
+                int(
+                    _CONNECT_TIMEOUT_SECONDS
+                    if timeout is None
+                    else min(timeout, _CONNECT_TIMEOUT_SECONDS)
+                ),
             ),
             # connect_timeout bounds the connect alone. On an open connection whose path
             # drops packets, a slot heartbeat blocked for the OS retransmission time (about

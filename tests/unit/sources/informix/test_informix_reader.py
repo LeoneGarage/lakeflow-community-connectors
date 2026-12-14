@@ -161,6 +161,11 @@ class ReaderContractTests(LakeflowContractCase):
         self.assertNotEqual(key(server="OL_INFORMIX"), key())
         self.assertEqual(key(port="09088"), key(port="9088"))
         self.assertEqual(key(**{"primary.key.from.unique.index": "1"}), key())
+        # Another user sees other tables (its own, its grants), and another locale counts a
+        # column's length in another codeset: neither shares a cached table.
+        self.assertNotEqual(key(user="other"), key(user="informix"))
+        self.assertNotEqual(key(db_locale="en_US.utf8"), key(db_locale="en_US.819"))
+        self.assertNotEqual(key(client_locale="en_US.819"), key(client_locale="en_US.utf8"))
 
     def test_floor_and_staged_snapshot_findings_go_with_their_registration(self):
         # Kept across a new registration, a floor turned down in one update stayed turned

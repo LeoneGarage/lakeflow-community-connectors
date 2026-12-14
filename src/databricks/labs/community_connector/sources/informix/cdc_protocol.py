@@ -13,7 +13,7 @@ import re
 import struct
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, localcontext
+from decimal import Decimal, InvalidOperation, localcontext
 from typing import Any, Iterable, Sequence
 
 FIXED_HEADER = 16
@@ -746,7 +746,11 @@ def decode_interval(data: memoryview, qualifier: int) -> tuple[str | None, int]:
         return None, size
     with localcontext() as context:
         context.prec = 46
-        if value != value.quantize(Decimal(1).scaleb(-fraction)):
+        try:
+            exact = value == value.quantize(Decimal(1).scaleb(-fraction))
+        except InvalidOperation as error:  # more digits than an INTERVAL has: corrupt bytes
+            raise CdcProtocolError(f"INTERVAL holds more digits than it can: {value}") from error
+        if not exact:
             # Rounded, SECOND TO SECOND's 12.60 read as 13.
             raise CdcProtocolError(f"INTERVAL holds digits below its fraction: {value}")
     negative = value < 0

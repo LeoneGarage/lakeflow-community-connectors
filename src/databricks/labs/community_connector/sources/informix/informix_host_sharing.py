@@ -334,6 +334,9 @@ def _host_shard_try_lead(
             "listener": listener,
             "reader_factory": reader_factory,
         }
+        # A connection a sibling's poll held to the leader before: kept, it reached this
+        # process's own listener next, and its socket and serving thread stayed for good.
+        _close_host_shard_client(endpoints.clients.pop(key, None))
     try:
         _shared_cdc_shard(key, reader_factory=reader_factory, **config)
         threading.Thread(
@@ -366,6 +369,13 @@ def _host_shard_try_lead(
     return True
 
 
+def _close_host_shard_client(connection) -> None:
+    # Docstring: Close a follower's connection to a shard's leader, if there is one.
+    if connection is not None:
+        with contextlib.suppress(OSError):
+            connection.close()
+
+
 def _host_shard_request(endpoints: _HostShardEndpoints, key: tuple, request: dict[str, Any]):
     # Docstring: Send one poll to the shard's leader over this process's connection to it.
     #
@@ -379,6 +389,9 @@ def _host_shard_request(endpoints: _HostShardEndpoints, key: tuple, request: dic
     try:
         connection = endpoints.clients.get(key)
         if connection is None:
+            if key in endpoints.leading:
+                # Led here since: a connection now reached this process's own listener.
+                raise ConnectionRefusedError("this process leads the shard")
             _lock_path, socket_path, key_path = endpoints.paths(key)
             with open(key_path, "rb") as handle:
                 authkey = handle.read()
@@ -393,7 +406,12 @@ def _host_shard_request(endpoints: _HostShardEndpoints, key: tuple, request: dic
                 connection.close()
                 raise
             with endpoints.lock:
-                endpoints.clients[key] = connection
+                led = key in endpoints.leading
+                if not led:
+                    endpoints.clients[key] = connection
+            if led:
+                connection.close()
+                raise ConnectionRefusedError("this process leads the shard")
         try:
             connection.send(request)
             if not connection.poll(_HOST_SHARD_REPLY_SECONDS):

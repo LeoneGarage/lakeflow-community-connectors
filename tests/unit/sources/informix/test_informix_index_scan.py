@@ -69,6 +69,7 @@ class IndexScanContractTests(LakeflowContractCase):
             with self.subTest(seed=seed):
                 self.assertNotIn("key key", " ".join(events))
         self.assertGreater(read_keys, 1)
+
     def test_a_keyed_change_log_snapshot_and_the_stream_after_it_add_up_to_the_table(self):
         # A table with a key of its own on the append path took the plain key-paged
         # snapshot, and its stream started at the snapshot's page-start LSN unfiltered: a
@@ -767,23 +768,37 @@ class IndexScanContractTests(LakeflowContractCase):
         scope = connector._pipeline_scope()
         schema_id = "a" * 32
         index = (["id"], [False])
-        begin, page = connector._scan_progress_writer(table, scope, schema_id, index, 1, 90)
-        begin(100)
-        page(
-            100,
-            0,
-            {"index": 0, "rows": 2, "bound": [1], "before": 90, "after": 100, "cursor": None},
-        )
-        page(
-            100,
-            1,
-            {"index": 1, "rows": 2, "bound": None, "before": 100, "after": 100, "cursor": None},
-        )
         runs = os.path.join(
             connector._snapshot_stage_namespace(table, scope, schema_id), "runs", "100"
         )
         for staged in ((), (1,), (0, 1)):
             with self.subTest(pages_there=staged):
+                begin, page = connector._scan_progress_writer(table, scope, schema_id, index, 1, 90)
+                begin(100)
+                page(
+                    100,
+                    0,
+                    {
+                        "index": 0,
+                        "rows": 2,
+                        "bound": [1],
+                        "before": 90,
+                        "after": 100,
+                        "cursor": None,
+                    },
+                )
+                page(
+                    100,
+                    1,
+                    {
+                        "index": 1,
+                        "rows": 2,
+                        "bound": None,
+                        "before": 100,
+                        "after": 100,
+                        "cursor": None,
+                    },
+                )
                 for number in staged:
                     os.makedirs(os.path.join(runs, f"page-{number:08d}"))
                     with open(os.path.join(runs, f"page-{number:08d}", "data.json.gz"), "wb"):
@@ -791,10 +806,88 @@ class IndexScanContractTests(LakeflowContractCase):
                 resume = connector._scan_resume_state(table, scope, schema_id, 90, index)
                 if len(staged) < 2:
                     self.assertIsNone(resume)
-                    # The scan begins again, and the pages left give way as well.
+                    # The scan begins again, and the pages left give way as well, with
+                    # the records that named them.
                     self.assertEqual(os.listdir(runs) if os.path.isdir(runs) else [], [])
+                    self.assertIsNone(
+                        connector._scan_resume_state(table, scope, schema_id, 90, index)
+                    )
                 else:
                     self.assertEqual(resume["staged"], 2)
+
+    def test_a_refused_scan_resume_takes_its_records_and_pages_with_it(self):
+        # Refused for another index, a corrupt head, the log no longer kept or reinitialized
+        # since, or no page recorded, the records and the pages staged at the boundary
+        # stayed: on a quiet log the next scan took the same boundary, its first page
+        # conflicted with the one left (218) on every retry, and the records, beside
+        # another attempt's pages, were taken for its own.
+        connector = self.connector(_KeylessIndexBridge())
+        table = Table.parse(_table(primary_keys=()), "demo")
+        scope = connector._pipeline_scope()
+        schema_id = "a" * 32
+        index = (["id"], [False])
+        runs = os.path.join(
+            connector._snapshot_stage_namespace(table, scope, schema_id), "runs", "100"
+        )
+        directory = connector._scan_progress_directory(table, scope, schema_id, 100)
+        bridge = connector._bridge
+        for refusal in ("index", "head", "log kept", "log reinitialized", "no page"):
+            with self.subTest(refusal=refusal):
+                begin, page = connector._scan_progress_writer(table, scope, schema_id, index, 1, 90)
+                begin(100)
+                if refusal != "no page":
+                    page(
+                        100,
+                        0,
+                        {
+                            "index": 0,
+                            "rows": 2,
+                            "bound": None,
+                            "before": 90,
+                            "after": 100,
+                            "cursor": None,
+                        },
+                    )
+                os.makedirs(os.path.join(runs, "page-00000000"), exist_ok=True)
+                with open(os.path.join(runs, "page-00000000", "data.json.gz"), "wb"):
+                    pass
+                if refusal == "head":
+                    with open(os.path.join(directory, "head.json"), "w", encoding="utf-8") as h:
+                        h.write("{")
+                with (
+                    mock.patch.object(
+                        bridge, "minimum_lsn", return_value=101 if refusal == "log kept" else 0
+                    ),
+                    mock.patch.object(
+                        bridge,
+                        "current_lsn",
+                        return_value=99 if refusal == "log reinitialized" else 4096,
+                    ),
+                ):
+                    resume = connector._scan_resume_state(
+                        table,
+                        scope,
+                        schema_id,
+                        90,
+                        (["id"], [True]) if refusal == "index" else index,
+                    )
+                self.assertIsNone(resume)
+                self.assertEqual(os.listdir(runs), [])
+                self.assertFalse(os.path.exists(directory))
+        # The same records, not refused, are taken up: the cleanup is the refusal's only.
+        begin, page = connector._scan_progress_writer(table, scope, schema_id, index, 1, 90)
+        begin(100)
+        page(
+            100,
+            0,
+            {"index": 0, "rows": 2, "bound": None, "before": 90, "after": 100, "cursor": None},
+        )
+        os.makedirs(os.path.join(runs, "page-00000000"), exist_ok=True)
+        with open(os.path.join(runs, "page-00000000", "data.json.gz"), "wb"):
+            pass
+        self.assertEqual(
+            connector._scan_resume_state(table, scope, schema_id, 90, index)["staged"], 1
+        )
 
     def test_a_scan_taken_by_index_is_still_dropped_from_under_a_cursor_scan_set_since(self):
         # snapshot.scan says how the next snapshot reads, not how this one did. Set to

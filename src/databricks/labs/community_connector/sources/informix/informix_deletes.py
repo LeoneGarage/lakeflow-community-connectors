@@ -168,10 +168,9 @@ class _DeleteChannelMixin:
     def _table_migration(self, table_options: dict[str, str]) -> bool:
         # Docstring: Whether this table is being migrated (``table.migration=true``).
         #
-        # Per-table first, falling back to the connection default; orthogonal to
-        # snapshot.mode, which is left unchanged while migrating. When true the read runs
-        # the record-and-stop handoff (see :meth:`_read_handoff`) instead of its normal
-        # snapshot/stream behaviour.
+        # Per-table first, falling back to the connection default; orthogonal to snapshot.mode,
+        # which is left unchanged while migrating. When true the read runs the record-and-stop
+        # handoff (see :meth:`_read_handoff`) instead of its normal snapshot/stream behaviour.
 
         if _TABLE_MIGRATION_OPTION in table_options:
             return _option_bool(table_options, _TABLE_MIGRATION_OPTION, False)
@@ -272,14 +271,13 @@ class _DeleteChannelMixin:
     ) -> tuple[Iterator[dict], dict]:
         # Docstring: Move a delete checkpoint the log no longer retains to its resnapshot.
         #
-        # auto_snapshot replaces it with a snapshot whose boundary the upsert reader
-        # publishes on its read. Until it has, this yields a retry offset at the same
-        # position: an unchanged offset reads as a drained source, which would end a
-        # triggered update with no seed, and a later update's scope never gets one. A
-        # replayed wait stays where it was; a replayed move to the boundary lands on it.
-        # A wait's logged end is the checkpoint's own position, so any other end is a move,
-        # one below the checkpoint's commit too: the floor, or a seed whose page-start
-        # boundary is below it, as an open transaction's begin can expire first.
+        # auto_snapshot replaces it with a snapshot whose boundary the upsert reader publishes on
+        # its read. Until it has, this yields a retry offset at the same position: an unchanged
+        # offset reads as a drained source, which would end a triggered update with no seed, and a
+        # later update's scope never gets one. A replayed wait stays where it was; a replayed move
+        # to the boundary lands on it. A wait's logged end is the checkpoint's own position, so
+        # any other end is a move, one below the checkpoint's commit too: the floor, or a seed
+        # whose page-start boundary is below it, as an open transaction's begin can expire first.
 
         checkpoint = _validated_offset(start_offset)
         replay_stop = self._replay_stop_lsn(table_options)
@@ -526,18 +524,17 @@ class _DeleteChannelMixin:
         # refresh before its upsert reader has published a start: this update's
         # initialization, which it takes itself if nobody has.
         #
-        # A full refresh has no snapshot floor to start at, so the reader waited for its
-        # upsert reader, and gave up after _SCHEMA_NODE_FALLBACK_RETRIES empty batches when
-        # that flow was queued behind others, or taking a blocking snapshot: the update ended
-        # it with nothing, and the deletes committed while the refresh ran, for hours
-        # perhaps, waited for the next update, replayed from the floor only while the log
-        # still held it. Either reader takes the initialization, elected once, and the
-        # upsert reader's snapshot starts there or later, so the deletes from it on are
-        # those the emptied target needs: earlier ones remove rows the snapshot does not
-        # hold. The mark names this update (floor_seed) and the floor there was beside it
-        # (seed_floor), until a snapshot publishes another floor; a start published with the
-        # floor unchanged is an upsert reader's that went on from a checkpoint the refresh
-        # left (_confirmed_own_start).
+        # A full refresh has no snapshot floor to start at, so the reader waited for its upsert
+        # reader, and gave up after _SCHEMA_NODE_FALLBACK_RETRIES empty batches when that flow was
+        # queued behind others, or taking a blocking snapshot: the update ended it with nothing,
+        # and the deletes committed while the refresh ran, for hours perhaps, waited for the next
+        # update, replayed from the floor only while the log still held it. Either reader takes
+        # the initialization, elected once, and the upsert reader's snapshot starts there or
+        # later, so the deletes from it on are those the emptied target needs: earlier ones remove
+        # rows the snapshot does not hold. The mark names this update (floor_seed) and the floor
+        # there was beside it (seed_floor), until a snapshot publishes another floor; a start
+        # published with the floor unchanged is an upsert reader's that went on from a checkpoint
+        # the refresh left (_confirmed_own_start).
 
         if not self._full_refresh_delete_start(table_options, snapshot_mode):
             return None
@@ -573,16 +570,15 @@ class _DeleteChannelMixin:
         # ``(offset to read from, floor update still to check)``.
         #
         # The upsert reader publishes a new snapshot's floor before its start
-        # (_publish_snapshot_boundary), so a start with the floor unchanged means the
-        # target still holds the snapshot the position was seeded from: the mark is
-        # dropped. A floor another update has written means the target was emptied and
-        # snapshotted again (a full refresh that ended before this table's flows ran, then
-        # this update): the position belongs to the old snapshot, on a rebuilt source
-        # perhaps to another log, and the reader starts again as one with no checkpoint.
-        # That is told from the floor alone, before this update's start: read on, the old
-        # position could fail on a log that no longer holds it. An auto_snapshot resnapshot's
-        # floor leaves the destination's rows, and stands for the snapshot before it too
-        # (_floor_scopes).
+        # (_publish_snapshot_boundary), so a start with the floor unchanged means the target
+        # still holds the snapshot the position was seeded from: the mark is dropped. A floor
+        # another update has written means the target was emptied and snapshotted again (a
+        # full refresh that ended before this table's flows ran, then this update): the
+        # position belongs to the old snapshot, on a rebuilt source perhaps to another log,
+        # and the reader starts again as one with no checkpoint. That is told from the floor
+        # alone, before this update's start: read on, the old position could fail on a log
+        # that no longer holds it. An auto_snapshot resnapshot's floor leaves the
+        # destination's rows, and stands for the snapshot before it too (_floor_scopes).
         #
         # A replay repeats the batch Spark logged, told by the end it logged: one that read
         # on from the seed carries it, or, the floor confirmed, ends on a transaction or below
@@ -661,21 +657,20 @@ class _DeleteChannelMixin:
         # Docstring: _confirmed_floor_seed for a position seeded at a full refresh's own start
         # (_full_refresh_delete_seed), whose seed_floor names the floor beside it.
         #
-        # The refresh's floor means the target holds its snapshot, taken at or above the
-        # start: the position stands, and the mark goes (also where that floor was the one
-        # beside the seed, published just before it). The floor unchanged: a start published
-        # by the refreshing update or this one is an upsert reader's that went on from a
-        # checkpoint the refresh left (a table set not to reset, one a migration brought),
-        # and the reader starts again as one with no checkpoint, at the lower of the floor
-        # and that start, or it skipped the deletes between; neither yet, it reads on. A
-        # floor of a third update is a snapshot of a target the refresh emptied and then
-        # failed to fill: the position may be past the log it kept, on a rebuilt source, or
-        # under a layout since changed, and it starts again at that floor, as a floor seed
-        # does. A start again here returns the seeded update, for the bootstrap: its start
-        # lowers the restart, and one not below the position reads on from it instead
-        # (_read_table_deletes_from). A replay does what its batch did: one that kept the
-        # mark keeps it; one that started again ended at or below its start, or seeded, and
-        # is not read (_range_emits_nothing), so with the floor unchanged the batch read on.
+        # The refresh's floor means the target holds its snapshot, taken at or above the start:
+        # the position stands, and the mark goes (also where that floor was the one beside the
+        # seed, published just before it). The floor unchanged: a start published by the
+        # refreshing update or this one is an upsert reader's that went on from a checkpoint the
+        # refresh left (a table set not to reset, one a migration brought), and the reader starts
+        # again as one with no checkpoint, at the lower of the floor and that start, or it skipped
+        # the deletes between; neither yet, it reads on. A floor of a third update is a snapshot
+        # of a target the refresh emptied and then failed to fill: the position may be past the
+        # log it kept, on a rebuilt source, or under a layout since changed, and it starts again
+        # at that floor, as a floor seed does. A start again here returns the seeded update, for
+        # the bootstrap: its start lowers the restart, and one not below the position reads on
+        # from it instead (_read_table_deletes_from). A replay does what its batch did: one that
+        # kept the mark keeps it; one that started again ended at or below its start, or seeded,
+        # and is not read (_range_emits_nothing), so with the floor unchanged the batch read on.
 
         seeded = start_offset["floor_seed"]
         scopes = self._floor_scopes(record)
@@ -697,6 +692,11 @@ class _DeleteChannelMixin:
         if self._floor_scopes(self._floor_record(table, seeded)) != scopes:
             return self._confirmed_floor_seed(table, start_offset, table_options)
         return {}, seeded
+
+    def _reads_on_retained(self, table: Table, minimum: int) -> bool:
+        # Docstring: Whether this update's upsert reader published a start the log still holds.
+        start = self._read_upsert_channel_start(table, self._pipeline_scope())
+        return start is not None and start[0] >= minimum
 
     def _start_outside_log(
         self, table, restart_from, bootstrap_lsn, bootstrap_offset, minimum=None, current=None
@@ -819,6 +819,11 @@ class _DeleteChannelMixin:
                 # until then yield a retry that does not run out, as a checkpointed reader of
                 # an expired position does (_read_resnapshotted_deletes).
                 seed = self._resnapshot_delete_seed(table, self._pipeline_scope())
+                if restart_from and not seed and self._reads_on_retained(table, minimum):
+                    # Its upsert reader reads on from the retained log: no resnapshot comes.
+                    return self._start_outside_log(
+                        table, restart_from, high_water, bootstrap_offset, minimum=minimum
+                    )
                 if restart_from and not seed:
                     # Marked, and for a triggered update a retry that keeps it waiting (427
                     # bounds it): the position back unchanged ended the flow at once.
@@ -952,14 +957,13 @@ class _DeleteChannelMixin:
         # ``owner`` is whose connection to drop: this connector's by default, or a
         # discarded bridge's.
         #
-        # A psycopg connection left open across a long, idle wait -- worse, left
-        # idle inside the implicit read transaction that a bare SELECT starts --
-        # is reaped by Lakebase's ``idle_in_transaction_session_timeout``, and
-        # ``.closed`` stays False until the next query fails, so
-        # ``_lakebase_connection`` cannot tell it is dead and hands it back. The
-        # snapshot-drain consumer blocks for the whole drain without touching
-        # state, so it closes the connection here and lets the post-wait manifest
-        # read reopen a guaranteed-live one.
+        # A psycopg connection left open across a long, idle wait -- worse, left idle inside
+        # the implicit read transaction that a bare SELECT starts -- is reaped by Lakebase's
+        # ``idle_in_transaction_session_timeout``, and ``.closed`` stays False until the next
+        # query fails, so ``_lakebase_connection`` cannot tell it is dead and hands it back.
+        # The snapshot-drain consumer blocks for the whole drain without touching state, so
+        # it closes the connection here and lets the post-wait manifest read reopen a
+        # guaranteed-live one.
 
         owner = self if owner is None else owner
         connection = getattr(owner, "_lakebase_conn", None)
@@ -1060,10 +1064,9 @@ class _DeleteChannelMixin:
         # Docstring: Best-effort, one-shot drop of a handoff token left behind after Restore.
         #
         # The committed seed drops the token from inside ``_read_handoff`` /
-        # ``_read_handoff_deletes`` -- but only while ``table.migration`` is still set.
-        # If a cutover run committed the seed without a later same-mode read to consume it
-        # (and Restore then cleared table.migration, so reads no longer enter those methods),
-        # the
+        # ``_read_handoff_deletes`` -- but only while ``table.migration`` is still set. If a
+        # cutover run committed the seed without a later same-mode read to consume it (and
+        # Restore then cleared table.migration, so reads no longer enter those methods), the
         # token would linger: it has no TTL, and a *future* cutover of the same table could
         # adopt it. So when a post-Restore read still carries the ``handoff_seeded`` marker,
         # drop the token here. This is one-shot -- the marker is not carried onto this read's
@@ -1122,14 +1125,14 @@ class _DeleteChannelMixin:
     def _read_handoff(self, table: Table, effective_start: dict) -> tuple[Iterator[dict], dict]:
         # Docstring: Both sides of ``table.migration`` for a **keyed** (merge) CDC flow.
         #
-        # A keyed table keeps its ``scd_type`` across a destination relocation, so both
-        # the capture (old flow) and the cutover (new flow) reach here -- unlike the
-        # SCD1->append switch, whose cutover changes ingestion type and lands in
+        # A keyed table keeps its ``scd_type`` across a destination relocation, so both the
+        # capture (old flow) and the cutover (new flow) reach here -- unlike the SCD1->append
+        # switch, whose cutover changes ingestion type and lands in
         # :meth:`_read_append_only`. Migration **never streams and never snapshots**: every
         # read records a checkpoint, emits no rows, and stops, or fails closed. Streaming
         # (and finishing an in-flight snapshot) resumes only once the operator clears
-        # ``table.migration`` (the "Restore" step), after which the flow reads
-        # normally from the checkpoint recorded here. The states:
+        # ``table.migration`` (the "Restore" step), after which the flow reads normally from
+        # the checkpoint recorded here. The states:
         #
         # * **Capture** (old flow) -- a stream-phase offset (steady-state CDC, or an
         #   in-flight incremental copy whose ``incremental`` block fully describes a
@@ -1149,11 +1152,10 @@ class _DeleteChannelMixin:
         #   a fresh capture and re-parked; the flow idles here until Restore clears
         #   table.migration.
         # * **Fail closed** -- an empty checkpoint with no parked token means the flow has
-        #   not reached a hand-off-able position (steady-state streaming, an in-flight
-        #   incremental copy, or a mid-serve blocking snapshot). There is nothing to record,
-        #   so raise rather than silently snapshotting: the operator must run the flow
-        #   without table.migration until it is streaming (or mid initial snapshot), then
-        #   set it.
+        # not reached a hand-off-able position (steady-state streaming, an in-flight incremental
+        # copy, or a mid-serve blocking snapshot). There is nothing to record, so raise rather
+        # than silently snapshotting: the operator must run the flow without table.migration until
+        # it is streaming (or mid initial snapshot), then set it.
 
         if not _cdc_capable(table):
             # 208: table.migration requires a CDC-capable table; '{}' is snapshot-only
@@ -1205,14 +1207,13 @@ class _DeleteChannelMixin:
     ) -> tuple[Iterator[dict], dict]:
         # Docstring: Delete-channel side of ``table.migration``.
         #
-        # Mirrors :meth:`_read_handoff` on the independently checkpointed delete reader,
-        # so a keyed relocation that keeps its ``scd_type`` records the delete position
-        # across the seam too -- so that, after Restore, the delete reader resumes at
-        # *exactly* where the old flow's delete reader stopped, rather than restarting from
-        # the upsert boundary (which could skip deletes that lay between the two readers'
-        # independent positions). Like :meth:`_read_handoff`, it never streams: it records a
-        # checkpoint, emits no rows, and stops. The delete token uses a separate channel
-        # from the upsert token.
+        # Mirrors :meth:`_read_handoff` on the independently checkpointed delete reader, so a
+        # keyed relocation that keeps its ``scd_type`` records the delete position across the seam
+        # too -- so that, after Restore, the delete reader resumes at *exactly* where the old
+        # flow's delete reader stopped, rather than restarting from the upsert boundary (which
+        # could skip deletes that lay between the two readers' independent positions). Like
+        # :meth:`_read_handoff`, it never streams: it records a checkpoint, emits no rows, and
+        # stops. The delete token uses a separate channel from the upsert token.
         #
         # The SCD1->append switch has no delete flow at all, so this is only reached for
         # a table that keeps a delete channel; a snapshot-only or append table freezes.
@@ -1287,11 +1288,10 @@ class _DeleteChannelMixin:
     def _table_state_keys(self, table: Table) -> tuple[str, str]:
         # Docstring: Return the (connection, table) key pair that identifies a table's state.
         #
-        # The single source of truth for both. ``_shared_table_state_root`` joins
-        # these under the shared state location; snapshot staging joins the same two
-        # under the staging location. Deriving them here rather than recovering them
-        # by relpath is what lets staging stand alone once the shared state location
-        # is gone.
+        # The single source of truth for both. ``_shared_table_state_root`` joins these under
+        # the shared state location; snapshot staging joins the same two under the staging
+        # location. Deriving them here rather than recovering them by relpath is what lets
+        # staging stand alone once the shared state location is gone.
 
         return self._table_state_keys_for(table.native_identity)
 
@@ -1322,10 +1322,9 @@ class _DeleteChannelMixin:
     def _snapshot_stage_namespace_for(
         self, native_identity: str, pipeline_scope: str, schema_id: str
     ) -> str:
-        # Computed directly from the table's identity rather than recovered by
-        # relpath against the shared state location, so staging no longer depends
-        # on that location existing at all. The resulting path is byte-identical
-        # to what the relpath form produced.
+        # Computed directly from the table's identity rather than recovered by relpath against the
+        # shared state location, so staging no longer depends on that location existing at all.
+        # The resulting path is byte-identical to what the relpath form produced.
         connection_key, table_key = self._table_state_keys_for(native_identity)
         return os.path.join(
             self._snapshot_staging_location,

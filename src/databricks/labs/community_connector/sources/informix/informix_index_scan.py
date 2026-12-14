@@ -1282,7 +1282,9 @@ class _IndexScanMixin:
             if not raw or not (raw.isascii() and raw.isdigit()):
                 # 258: Option '{}' must be a non-negative integer
                 raise ValueError(_m(258, _SNAPSHOT_BOUNDARY_LSN_OPTION))
-            _strict_lsn(raw, _SNAPSHOT_BOUNDARY_LSN_OPTION)  # an LSN, below 2^64, as read (336)
+            if not _strict_lsn(raw, _SNAPSHOT_BOUNDARY_LSN_OPTION):  # below 2^64 (336)
+                # 517: Option '{}' must be a log position above 0, the one the extract was taken at
+                raise ValueError(_m(517, _SNAPSHOT_BOUNDARY_LSN_OPTION))
 
     def _table_snapshot_source(self, table_options: dict[str, str]) -> str | None:
         # Docstring: The table's ``snapshot.source`` Volume path (table option, then connection).
@@ -1355,6 +1357,7 @@ class _IndexScanMixin:
         effective_start: dict,
         table_name: str | None = None,
         table: Table | None = None,
+        end_offset: dict | None = None,
     ) -> bool:
         # Docstring: Whether this read belongs to a file-source initial snapshot's split serve.
         #
@@ -1376,6 +1379,10 @@ class _IndexScanMixin:
         if self._table_snapshot_source(table_options) is None:
             return False
         if not effective_start:
+            if end_offset and table is not None and self._unl_extract_pinned_at(table, end_offset):
+                # A first batch re-planned after a restart serves as it did, whatever the mode
+                # says now: changed to incremental, it opened a live copy at the extract's end.
+                return True
             if (
                 table is None
                 and table_name is not None
@@ -1396,6 +1403,19 @@ class _IndexScanMixin:
             table_name is not None
             and self._staged_snapshot_offset(table_name, table_options, effective_start)
         )
+
+    def _unl_extract_pinned_at(self, table: Table, end_offset: dict) -> bool:
+        # Docstring: Whether ``end_offset`` ends a first batch served from an extract, one
+        # pinned under its scope at its LSN.
+
+        try:
+            end = _validated_offset(end_offset)
+        except (TypeError, ValueError):
+            return False
+        record = self._read_immutable_head(
+            self._unl_extract_namespace(table, self._offset_scopes(end)[1], str(end["schema_id"]))
+        )
+        return record is not None and str(record.get("snapshot_lsn")) == str(end["commit_lsn"])
 
     def _staged_snapshot_offset(
         self, table_name: str, table_options: dict[str, str], offset: dict

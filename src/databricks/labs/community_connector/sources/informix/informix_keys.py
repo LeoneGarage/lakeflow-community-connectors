@@ -154,15 +154,18 @@ def _serialized_sqli_operation(method: Callable[..., Any]) -> Callable[..., Any]
             return method(self, *args, **kwargs)
         with lock:
             lease_lost = getattr(self, "_connection_lease_lost", None)
+            depth = self.__dict__.get("_operation_depth", 0)
 
             def lost() -> bool:
                 # Whether the lease is lost. A shutdown that gave up waiting for this
                 # lock leaves the loss standing for an operation to see (see
                 # _poison_connection_slot_lease): the one that sees it after the shutdown
-                # is over takes it down, so that the next can connect afresh.
+                # is over takes it down, so that the next can connect afresh. The outermost
+                # one: taken down by a nested one, its transaction's rollback went out on
+                # the session the lease no longer covers.
                 if lease_lost is None or not lease_lost.is_set():
                     return False
-                if getattr(self, "_lease_loss_unseen", False):
+                if not depth and getattr(self, "_lease_loss_unseen", False):
                     self._lease_loss_unseen = False
                     lease_lost.clear()
                 return True
@@ -170,7 +173,6 @@ def _serialized_sqli_operation(method: Callable[..., Any]) -> Callable[..., Any]
             if lost():
                 # 12: Informix connection-capacity lease was lost before the SQLI operation
                 raise ConnectionCapacityUnavailable(_m(12))
-            depth = self.__dict__.get("_operation_depth", 0)
             self._operation_depth = depth + 1
             try:
                 result = method(self, *args, **kwargs)

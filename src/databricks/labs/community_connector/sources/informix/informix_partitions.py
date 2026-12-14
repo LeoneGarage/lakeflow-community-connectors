@@ -68,6 +68,7 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _MAX_EMBEDDED_PARTITION_BYTES,
     _OFFSET_ADVISORY_FIELDS,
     _REPLAY_CONNECTION_WAIT_BUDGET_OPTION,
+    _REPLAY_INITIAL_END_OPTION,
     _REPLAY_STOP_LSN_OPTION,
     _SHARED_STATE_ACCESS_MAX_RETRIES,
     _TRANSIENT_VOLUME_IN_PROCESS_ATTEMPTS,
@@ -125,7 +126,9 @@ class _PartitionMixin:
         # Volume and Lakebase, so a dropped mount is retried in place. The embedded replay in
         # get_partitions stays outside, as a real read that handles the mount itself.
 
-        if self._unl_snapshot_serve(table_options, effective_start, table.identity, table):
+        if self._unl_snapshot_serve(
+            table_options, effective_start, table.identity, table, end_offset=end_offset
+        ):
             # File source: fan this microbatch's split window across executors -- one
             # unl_split descriptor per byte split in [start_split, start_split+window). The
             # boundary was pinned by latest_offset; take snapshot_lsn from end_offset and
@@ -273,7 +276,8 @@ class _PartitionMixin:
             # fall back to read_table (a single non-partitioned batch).
             # 175: Informix does not support partitioned batch reads
             raise NotImplementedError(_m(175))
-        self._scope_from_checkpoint(start_offset)
+        # A first batch re-planned has only its end to name the scope it ran under.
+        self._scope_from_checkpoint(start_offset or end_offset)
         if start_offset == end_offset or _range_emits_nothing(start_offset, end_offset):
             # The staged pages and .unl splits a plan serves come before the replay below,
             # which would emit nothing for such a range too.
@@ -496,11 +500,20 @@ class _PartitionMixin:
         # 176: Unknown Informix partition descriptor kind: {!r}
         raise InformixError(_m(176, kind))
 
+    @staticmethod
+    def _replayed_end(table_options: dict[str, str]) -> Any:
+        # Docstring: The end offset a replayed first batch logged, as given, or None.
+
+        try:
+            return json.loads(table_options.get(_REPLAY_INITIAL_END_OPTION) or "null")
+        except ValueError:
+            return None
+
     def read_table_deletes(
         self, table_name: str, start_offset: dict, table_options: dict[str, str]
     ) -> tuple[Iterator[dict], dict]:
         table_options = _options_set(table_options)
-        self._scope_from_checkpoint(start_offset)
+        self._scope_from_checkpoint(start_offset or self._replayed_end(table_options))
         rows, offset = self._read_deletes(table_name, start_offset, table_options)
 
         def columns():

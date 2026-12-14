@@ -31,6 +31,7 @@ from databricks.labs.community_connector.sources.informix.informix_filters impor
 from databricks.labs.community_connector.sources.informix.informix_host_sharing import (
     _cdc_capable,
     _client_encoding,
+    _database_encoding,
     _DeferredStagedPage,
     _ensure_materializable,
     _options_set,
@@ -487,7 +488,11 @@ class _ReaderMixin:
         _unl_escape_byte(escape, _client_encoding(self.options))
         append = self._append_only_table(table, table_options)
         if migration and not append:
-            # A migrating table records and stops whatever its mode (see _read_handoff).
+            # A migrating table records and stops whatever its mode (see _read_handoff), and
+            # only one it can stream: a snapshot-only one failed its first batch.
+            if not _cdc_capable(table):
+                # 208: table.migration requires a CDC-capable table; '{}' is snapshot-only
+                raise ValueError(_m(208, table.exposed_name))
             return
         if not migration:
             # A cutover seeds from the parked token and reads no extract.
@@ -637,6 +642,10 @@ class _ReaderMixin:
             self.options.get("table.exclude.list", ""),
             # Discovery keys a table by its unique index only when this is on.
             str(_option_bool(self.options, _PROMOTE_UNIQUE_INDEX_OPTION, True)),
+            # Another user sees other tables, and lengths count in the locales' codesets.
+            self.options.get("user", ""),
+            _database_encoding(self.options),
+            _client_encoding(self.options),
         )
 
     def _scope_from_checkpoint(self, offset: Any) -> None:
@@ -644,7 +653,7 @@ class _ReaderMixin:
         # scope a resumed checkpoint names, so that every step of the read runs under it.
         #
         # Each step asks for the scope on its own, and a few had the checkpoint to fall back
-        # to: the others, earlier on the same read, failed it with 168.
+        # to: the others, earlier on the same read, failed it with 168. Or a replay's end.
 
         scope = offset.get("pipeline_scope") if isinstance(offset, dict) else None
         if (
@@ -658,7 +667,7 @@ class _ReaderMixin:
         self, table_name: str, start_offset: dict, table_options: dict[str, str]
     ) -> tuple[Iterator[dict], dict]:
         table_options = _options_set(table_options)
-        self._scope_from_checkpoint(start_offset)
+        self._scope_from_checkpoint(start_offset or self._replayed_end(table_options))
         rows, offset = self._read_upserts(table_name, start_offset, table_options)
 
         def columns():
@@ -917,7 +926,12 @@ class _ReaderMixin:
                     result = (iter(()), dict(effective_start))
                 elif snapshot_mode == "cdc_only" and not effective_start:
                     result = self._read_cdc_only(table, table_options)
-                elif snapshot_mode in {"incremental", "auto_snapshot"} and not effective_start:
+                elif (
+                    snapshot_mode in {"incremental", "auto_snapshot"}
+                    and not effective_start
+                    # A replayed first batch served from an extract serves it again.
+                    and self._replayed_unl_boundary(table, table_options) is None
+                ):
                     result = self._read_incremental(table, None, table_options)
                 elif not effective_start or effective_start.get("phase", "snapshot") == "snapshot":
                     result = self._read_snapshot(table, effective_start, table_options)
@@ -950,15 +964,14 @@ class _ReaderMixin:
     # ------------------------------------------------------------------
     # SupportsPartitionedStream -- partitioned snapshot-page reader
     # ------------------------------------------------------------------
-    # Default on (see _PARTITIONED_STREAM_OPTION). Only the staged-snapshot
-    # page-serve phase fans out: a microbatch spans up to pages-per-batch staged
-    # pages, each read+decoded on its own Spark executor via read_partition, and so
-    # is the bootstrap microbatch's page 0. Every other phase (live CDC/incremental
-    # stream, transitions, deletes) is embedded partitions whose rows the driver
-    # computed via read_table / read_table_deletes -- byte-for-byte the simple
-    # reader's output, just wrapped. The delicate phase machine (read_table,
-    # _read_stream, _read_snapshot, transitions, _recover) is reused verbatim; only
-    # its (rows, offset) output is reshaped into the partitioned contract.
+    # Default on (see _PARTITIONED_STREAM_OPTION). Only the staged-snapshot page-serve phase fans
+    # out: a microbatch spans up to pages-per-batch staged pages, each read+decoded on its own
+    # Spark executor via read_partition, and so is the bootstrap microbatch's page 0. Every other
+    # phase (live CDC/incremental stream, transitions, deletes) is embedded partitions whose rows
+    # the driver computed via read_table / read_table_deletes -- byte-for-byte the simple reader's
+    # output, just wrapped. The delicate phase machine (read_table, _read_stream, _read_snapshot,
+    # transitions, _recover) is reused verbatim; only its (rows, offset) output is reshaped into
+    # the partitioned contract.
 
     def _partitioned_stream_enabled(self) -> bool:
         return _option_bool(self.options, _PARTITIONED_STREAM_OPTION, True)
@@ -1030,18 +1043,17 @@ class _ReaderMixin:
                     table = self._registration_table(table_name, options)
                 return bool(_cdc_capable(table) or self._append_only_table(table, options))
             except (SqliProtocolError, OSError) as error:
-                # A dropped connection, or a session the server refused (-25571, its
-                # connections used up while a pipeline starts), on a stream runner that
-                # starts cold: taken for a failed lookup, it left the flow on the simple
-                # reader for the whole update, and a file snapshot part-way through a serve
-                # then failed with 423, which asks for stream.partitioned=true. Retried as a
-                # snapshot read is; a source that stays down fails the flow, as its reads
-                # would. Any OSError, a file's too, but not a certificate, a login or a type
-                # no retry helps. ssl.ca.file on a refusing mount (ENOTCONN, EPERM) is waited
-                # out by the connect itself, for 30 s, and then fails as configuration
-                # (SqliInvalidCaFile), so it isn't waited out again on every retry here.
-                # Nor a missing database or privilege (statement_sql_error), which slept
-                # through every retry before the table's registration failed.
+                # A dropped connection, or a session the server refused (-25571, its connections
+                # used up while a pipeline starts), on a stream runner that starts cold: taken for
+                # a failed lookup, it left the flow on the simple reader for the whole update, and
+                # a file snapshot part-way through a serve then failed with 423, which asks for
+                # stream.partitioned=true. Retried as a snapshot read is; a source that stays down
+                # fails the flow, as its reads would. Any OSError, a file's too, but not a
+                # certificate, a login or a type no retry helps. ssl.ca.file on a refusing mount
+                # (ENOTCONN, EPERM) is waited out by the connect itself, for 30 s, and then fails
+                # as configuration (SqliInvalidCaFile), so it isn't waited out again on every
+                # retry here. Nor a missing database or privilege (statement_sql_error), which
+                # slept through every retry before the table's registration failed.
                 if (
                     isinstance(error, CONFIGURATION_ERRORS)
                     or statement_sql_error(error)
@@ -1071,14 +1083,13 @@ class _ReaderMixin:
     ) -> tuple[str, str, int, int, int, int] | None:
         # Docstring: Resolve a staged-snapshot page-serve microbatch, else None.
         #
-        # Returns ``(stage_scope, schema_id, snapshot_lsn, start_page, end_page,
-        # page_count)`` for a snapshot-phase checkpoint whose staged manifest exists,
-        # where ``stage_scope`` is the scope the pages are stored under (the capturing
-        # flow's, for a handoff relocation; otherwise the offset's own scope),
-        # mirroring the resume resolution in :meth:`_read_snapshot`. Deterministic
-        # given the start offset + immutable manifest + pages-per-batch, so
-        # ``latest_offset`` and ``get_partitions`` agree without sharing state. None
-        # means "not a page-serve" -> the embedded path. Never a page-serve for the
+        # Returns ``(stage_scope, schema_id, snapshot_lsn, start_page, end_page, page_count)`` for
+        # a snapshot-phase checkpoint whose staged manifest exists, where ``stage_scope`` is the
+        # scope the pages are stored under (the capturing flow's, for a handoff relocation;
+        # otherwise the offset's own scope), mirroring the resume resolution in
+        # :meth:`_read_snapshot`. Deterministic given the start offset + immutable manifest +
+        # pages-per-batch, so ``latest_offset`` and ``get_partitions`` agree without sharing
+        # state. None means "not a page-serve" -> the embedded path. Never a page-serve for the
         # delete channel (deletes stage no pages).
 
         if self._is_delete_flow():
@@ -1144,16 +1155,15 @@ class _ReaderMixin:
     ) -> tuple[str, str, int, int, int, int] | None:
         # Docstring: Resolve a table's first microbatch as a serve of staged page 0, else None.
         #
-        # The first microbatch drains the snapshot to the stage, then serves page 0 from it:
-        # an immutable page an executor can stream like every later page. Embedded in the
-        # descriptor instead, the executor parses the whole page at once, which passes
-        # serverless's 1 GB Python limit for a wide table. Recognised from the (start, end)
-        # pair alone, so a batch re-planned after a driver restart is served the same way:
-        # an empty start, and the end _staged_snapshot_result emits after page 0 of the
-        # manifest pinned at that LSN. Same tuple as _snapshot_page_batch. So is
-        # auto_snapshot's resnapshot of an expired checkpoint, whose start is that checkpoint:
-        # re-planned in a later update, it took another snapshot, newer than the end Spark
-        # goes on from.
+        # The first microbatch drains the snapshot to the stage, then serves page 0 from it: an
+        # immutable page an executor can stream like every later page. Embedded in the descriptor
+        # instead, the executor parses the whole page at once, which passes serverless's 1 GB
+        # Python limit for a wide table. Recognised from the (start, end) pair alone, so a batch
+        # re-planned after a driver restart is served the same way: an empty start, and the end
+        # _staged_snapshot_result emits after page 0 of the manifest pinned at that LSN. Same
+        # tuple as _snapshot_page_batch. So is auto_snapshot's resnapshot of an expired
+        # checkpoint, whose start is that checkpoint: re-planned in a later update, it took
+        # another snapshot, newer than the end Spark goes on from.
 
         if not end_offset or "incremental" in end_offset:
             return None
@@ -1265,12 +1275,11 @@ class _ReaderMixin:
     ) -> dict | None:
         # Docstring: The end of a ``.unl`` split window or staged page batch, else None.
         #
-        # Both serves plan from metadata without a read, so they run under _metadata_access:
-        # no wait behind running reads for a slot, and the session a catalog lookup opened
-        # is given back whether planning succeeds or fails; the ``.unl`` boundary pin takes a
-        # slot (see below). A
-        # delete flow or a stream-phase offset never serves, so it skips the lookup, which
-        # for a delete reader would take a slot its upsert reader may need. A dropped Volume
+        # Both serves plan from metadata without a read, so they run under _metadata_access: no
+        # wait behind running reads for a slot, and the session a catalog lookup opened is given
+        # back whether planning succeeds or fails; the ``.unl`` boundary pin takes a slot (see
+        # below). A delete flow or a stream-phase offset never serves, so it skips the lookup,
+        # which for a delete reader would take a slot its upsert reader may need. A dropped Volume
         # mount is retried in place (_plan_with_mount_retry).
 
         unl = self._unl_snapshot_serve(table_options, effective_start, table_name)
@@ -1401,12 +1410,11 @@ class _ReaderMixin:
             rows, next_offset = self._embedded_read(table_name, start_offset, table_options)
         finally:
             self._defer_staged_rows = False
-        # F1: cache the JSON-safe encoded rows (they are the descriptor payload).
-        # F6: keep only this microbatch's entry, so a latest_offset call Spark never
-        # follows with get_partitions (speculative discovery, or an empty start==end
-        # batch) cannot leak driver memory. A later cache miss recomputes -- safe
-        # because partitioned mode requires the shared CDC session, whose reads are
-        # idempotent for a committed start.
+        # F1: cache the JSON-safe encoded rows (they are the descriptor payload). F6: keep only
+        # this microbatch's entry, so a latest_offset call Spark never follows with get_partitions
+        # (speculative discovery, or an empty start==end batch) cannot leak driver memory. A later
+        # cache miss recomputes -- safe because partitioned mode requires the shared CDC session,
+        # whose reads are idempotent for a committed start.
         self._partition_embedded_rows.clear()
         self._partition_page_batches.clear()
         if isinstance(rows, _DeferredStagedPage):
@@ -1434,15 +1442,14 @@ class _ReaderMixin:
     ) -> dict:
         # Docstring: Build the end offset for a page-serve microbatch spanning [start,end) pages.
         #
-        # Mirrors :meth:`_staged_snapshot_result`'s offset construction: a
-        # snapshot-phase offset that advances ``page_index`` to ``end_page`` and
-        # carries the boundary page's ``upper_pk`` as ``last_pk``, or the stream-phase
-        # transition offset once the last page is served. The schema fingerprint is
-        # carried forward from the checkpoint rather than recomputed from a live
-        # catalog read -- staged pages are frozen as-of ``snapshot_lsn`` so a
-        # mid-snapshot schema change cannot invalidate them, and drift is still caught
-        # at the snapshot->CDC transition by ``_read_stream``. In the (overwhelming)
-        # no-drift case this is byte-identical to what the simple reader commits.
+        # Mirrors :meth:`_staged_snapshot_result`'s offset construction: a snapshot-phase offset
+        # that advances ``page_index`` to ``end_page`` and carries the boundary page's
+        # ``upper_pk`` as ``last_pk``, or the stream-phase transition offset once the last page is
+        # served. The schema fingerprint is carried forward from the checkpoint rather than
+        # recomputed from a live catalog read -- staged pages are frozen as-of ``snapshot_lsn`` so
+        # a mid-snapshot schema change cannot invalidate them, and drift is still caught at the
+        # snapshot->CDC transition by ``_read_stream``. In the (overwhelming) no-drift case this
+        # is byte-identical to what the simple reader commits.
 
         stage_scope, schema_id, snapshot_lsn, start_page, end_page, page_count = batch
         expected_fingerprint = effective_start.get("schema_fingerprint")

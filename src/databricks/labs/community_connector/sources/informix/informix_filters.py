@@ -1177,7 +1177,7 @@ _RENAME_COLUMNS_OPTION = "rename_columns"
 # option still names source columns. The renames apply together, so two columns may
 # swap names, and a destination name may not clash (ignoring case, as Delta does) with
 # another reported column or a connector metadata column.
-_RENAME_FORBIDDEN = re.compile(r"[ ,;{}()\n\t=]")
+_RENAME_FORBIDDEN = re.compile(r"[ ,;{}()=\x00-\x1f\x7f]")  # and every control character
 
 
 def _column_renames(options: dict[str, str]) -> tuple[tuple[str, str], ...] | None:
@@ -1274,8 +1274,14 @@ def _column_transforms(options: dict[str, str]) -> tuple[tuple[str, str, Any], .
     except ValueError as error:
         # 83: Option '{}' is not a valid JSON object
         raise ValueError(_m(83, option)) from error
-    if not isinstance(pairs, list) or not all(
-        isinstance(pair, tuple) and all(isinstance(value, str) for value in pair) for pair in pairs
+    if (
+        not isinstance(pairs, list)
+        # [] parses as {} does here: no object, and no transform, said nothing of it.
+        or not text.lstrip().startswith("{")
+        or not all(
+            isinstance(pair, tuple) and all(isinstance(value, str) for value in pair)
+            for pair in pairs
+        )
     ):
         # 91: Option '{}' must map column names to expressions
         raise ValueError(_m(91, option))

@@ -1728,7 +1728,7 @@ class LakebaseProjectNamingTests(unittest.TestCase):
                 {"lakebase.project.id": "shared", "lakebase.password": "pw", **options}, "id"
             )
             made._api_client = mock.Mock()
-            made._ensure_password_login = lambda facts: logins.append(made._password)
+            made._ensure_password_login = lambda facts, *_: logins.append(made._password)
             made._open = mock.Mock(return_value=mock.MagicMock())
             return made
 
@@ -1742,9 +1742,16 @@ class LakebaseProjectNamingTests(unittest.TestCase):
             state().provision()
             state(**{"lakebase.database": "other"}).provision()
             state(**{"lakebase.password": "rotated"}).provision()
+            # A project of the same id in another workspace is another project.
+            state(
+                **{
+                    "lakebase.workspace.host": "https://other.example",
+                    "lakebase.workspace.token": "t",
+                }
+            ).provision()
 
-        self.assertEqual(logins, ["pw", "pw", "rotated"])
-        self.assertEqual(len(schemas), 3)
+        self.assertEqual(logins, ["pw", "pw", "rotated", "pw"])
+        self.assertEqual(len(schemas), 4)
         # The cache holds the password only as a digest.
         self.assertNotIn("rotated", repr(lakebase_state.LakebaseState._provisioned))
 
@@ -2418,6 +2425,49 @@ class LakebaseLoginRoleTests(unittest.TestCase):
                 self.assertIn("pg_advisory_xact_lock", statements[0])
                 self.assertEqual(sum("GRANT" in statement for statement in statements), 2)
 
+    def test_an_alter_beside_another_databases_converges_and_grants_under_the_lock(self):
+        # Two databases' provisioners each hold their own database's advisory lock, so both
+        # reset the role at once: the loser's ALTER failed with "tuple concurrently updated"
+        # (XX000) and failed provisioning. The winner set the same password.
+        class Concurrent(Exception):
+            sqlstate = "XX000"
+
+        connection = mock.MagicMock()
+        initial, grants = mock.MagicMock(), mock.MagicMock()
+        connection.cursor.side_effect = [initial, grants]
+        initial.__enter__.return_value.fetchone.return_value = (1,)
+        initial.__enter__.return_value.execute.side_effect = [
+            None,
+            None,
+            Concurrent("tuple concurrently updated"),
+        ]
+        with (
+            mock.patch.object(
+                lakebase_state, "_quoted_identifier", side_effect=['"informix_state_user"', '"db"']
+            ),
+            mock.patch.object(lakebase_state, "_quoted_literal", return_value="'pw'"),
+        ):
+            action = lakebase_state.ensure_login_role(connection, "db", "informix_state_user", "pw")
+        self.assertEqual(action, "reset")
+        connection.rollback.assert_called_once_with()
+        statements = [c.args[0] for c in grants.__enter__.return_value.execute.call_args_list]
+        self.assertIn("pg_advisory_xact_lock", statements[0])
+        self.assertEqual(sum("GRANT" in statement for statement in statements), 2)
+        # Any other failure of the ALTER still fails.
+        connection = mock.MagicMock()
+        initial = mock.MagicMock()
+        connection.cursor.side_effect = [initial]
+        initial.__enter__.return_value.fetchone.return_value = (1,)
+        initial.__enter__.return_value.execute.side_effect = [None, None, Concurrent("other")]
+        with (
+            mock.patch.object(
+                lakebase_state, "_quoted_identifier", side_effect=['"informix_state_user"', '"db"']
+            ),
+            mock.patch.object(lakebase_state, "_quoted_literal", return_value="'pw'"),
+            self.assertRaises(Concurrent),
+        ):
+            lakebase_state.ensure_login_role(connection, "db", "informix_state_user", "pw")
+
     def test_advisory_lock_serializes_role_provisioning_across_connections(self):
         def provision(_: int) -> str:
             return lakebase_state.ensure_login_role(
@@ -2473,7 +2523,7 @@ class LakebasePasswordValidationTests(unittest.TestCase):
         # honour the fake role table when deciding whether a login succeeds.
         self.attempts: list[tuple[str, str]] = []
 
-        def open_connection(_facts, user, password):
+        def open_connection(_facts, user, password, **_kwargs):
             self.attempts.append((user, password))
             if user == "admin@example.com":
                 # The admin may authenticate with an OAuth credential or with its
@@ -2521,7 +2571,7 @@ class LakebasePasswordValidationTests(unittest.TestCase):
         state._facts = None
         seen = []
 
-        def ensure_login(facts):
+        def ensure_login(facts, *_):
             seen.append(state._facts)
             self.database.roles[lakebase_state.STATE_ROLE] = {"password": "pw", "can_login": True}
 
@@ -2533,6 +2583,44 @@ class LakebasePasswordValidationTests(unittest.TestCase):
             self.assertEqual(state.provision(), self.facts)
         self.assertEqual(seen, [None])
         self.assertIs(state._facts, self.facts)
+
+    def test_a_timed_provisioning_and_connect_keep_to_one_deadline(self):
+        # provision(timeout) bounded the project's calls only: the role's repair and the
+        # schema's connects took their own limits after it. connect(timeout) then gave the
+        # connect the whole timeout again. And 0 became the default, a negative wait held
+        # the provisioning lock for good, and NaN failed int().
+        state = self._state(**{"lakebase.password": "pw"})
+        state._facts = None
+        state._api_client = mock.Mock
+        self.database.roles[lakebase_state.STATE_ROLE] = {"password": "pw", "can_login": True}
+        clock = [1000.0]
+        opened = []
+
+        def project(*_args, **_kwargs):
+            clock[0] += 7.0  # the project's calls take most of the time
+            return self.facts
+
+        def open_connection(_facts, user, password, **kwargs):
+            opened.append(kwargs.get("timeout"))
+            return _FakeConnection(self.database)
+
+        state._open = open_connection
+        key = state._provision_key()
+        self.addCleanup(lakebase_state.LakebaseState._provisioned.pop, key, None)
+        with (
+            mock.patch.object(lakebase_state.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(lakebase_state, "ensure_project", side_effect=project),
+        ):
+            state.connect(timeout=10.0)
+        # The login check, the schema's connect and the connect itself: 3 s left for each.
+        self.assertEqual(len(opened), 3)
+        self.assertTrue(all(timeout is not None and timeout <= 3.0 for timeout in opened))
+        for bad in (0, -1.0, float("nan"), float("inf")):
+            with self.subTest(timeout=bad):
+                lakebase_state.LakebaseState._provisioned.pop(key, None)
+                state._facts = None
+                with self.assertRaisesRegex(lakebase_state.LakebaseStateError, "positive"):
+                    state.connect(timeout=bad)
 
     def test_a_provisioning_found_stale_drops_its_admin_credential_too(self):
         # A project made again under the same id: its old endpoint's credential, minted
@@ -2947,6 +3035,27 @@ class LakebaseProjectCreationTests(unittest.TestCase):
         # The one DELETE right after the GET that showed the tombstone; then only polls.
         self.assertEqual(sent, ["GET", "DELETE", "GET", "GET"])
 
+    def test_an_operation_polled_with_an_answer_that_names_none_is_polled_again(self):
+        # Each poll took the operation's name from the answer before it: one answered empty,
+        # or without the name, failed the next poll with KeyError 'name'.
+        api = lakebase_state._WorkspaceApi("https://workspace.example", "t")
+        polls = iter([{}, {"done": False}, {"done": True, "response": {"uid": "p"}}])
+        paths = []
+
+        def request(method, path, body=None, **kwargs):
+            paths.append((method, path))
+            return next(polls)
+
+        with (
+            mock.patch.object(api, "request", side_effect=request),
+            mock.patch.object(lakebase_state.time, "sleep"),
+        ):
+            result = api.await_operation({"name": "projects/p/operations/o1", "done": False})
+        self.assertEqual(result, {"uid": "p"})
+        self.assertEqual(
+            {path for _, path in paths}, {"/api/2.0/postgres/projects/p/operations/o1"}
+        )
+
     def test_a_project_made_again_while_a_tombstone_is_polled_is_not_purged(self):
         # Another process's purge done and its project made between this one's polls: a
         # purge sent at each poll landed on that live project.
@@ -3074,7 +3183,7 @@ class LakebaseAdminIdentityTests(unittest.TestCase):
         self.paths: list[str] = []
         original = lakebase_state._WorkspaceApi.request
 
-        def fake_request(_self, method, path, body=None, tolerate_missing=False):
+        def fake_request(_self, method, path, body=None, tolerate_missing=False, **_kwargs):
             self.paths.append(path)
             return self.responses.pop(0) if self.responses else None
 
@@ -3117,6 +3226,34 @@ class LakebaseAdminIdentityTests(unittest.TestCase):
             self.assertEqual(state._admin_user(), "token-owner@example.com")
         self.assertEqual(self.paths, ["/api/2.0/preview/scim/v2/Me"])
 
+    def test_an_explicit_token_whose_identity_cannot_be_asked_names_no_other_one(self):
+        # The workspace not answering for lakebase.workspace.token's identity, the role fell
+        # back to DATABRICKS_CLIENT_ID's, another principal's, and the admin's login failed
+        # as a bad credential rather than as the identity that could not be asked.
+        self.responses = [None]
+        with mock.patch.dict(os.environ, {"DATABRICKS_CLIENT_ID": "env-sp"}, clear=True):
+            state = self._state(**{"lakebase.workspace.token": "explicit-token"})
+            with self.assertRaisesRegex(
+                lakebase_state.LakebaseStateError, "lakebase.workspace.token.*admin_user"
+            ):
+                state._admin_user()
+
+    def test_the_identity_lookup_keeps_to_the_provisioning_deadline(self):
+        # Asked with no deadline, it could take its retries' whole time after a project
+        # that had used up the provisioning's.
+        deadlines = []
+
+        def request(_self, method, path, body=None, tolerate_missing=False, deadline=None):
+            deadlines.append(deadline)
+            return {"userName": "user@example.com"}
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(lakebase_state._WorkspaceApi, "request", request),
+        ):
+            self.assertEqual(self._state()._admin_user(123.0), "user@example.com")
+        self.assertEqual(deadlines, [123.0])
+
     def test_unresolvable_identity_names_the_option_that_fixes_it(self):
         self.responses = [None]
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -3141,7 +3278,7 @@ class LakebaseAdminIdentityTests(unittest.TestCase):
             def close(self):
                 return None
 
-        def opener(_facts, user, _password):
+        def opener(_facts, user, _password, **_kwargs):
             attempted.append(user)
             if user == lakebase_state.STATE_ROLE:
                 raise RuntimeError("password authentication failed")
@@ -3868,6 +4005,7 @@ class StagingCredentialProviderTests(unittest.TestCase):
                 self.assertEqual(provider.bearer(), "dapi-1")  # still in its lifetime
                 if recovered:
                     api.dead_credentials.clear()
+
                 def tries():
                     return sum(path == "/api/2.0/token/create" for _, path, _ in api.calls)
 
@@ -3917,7 +4055,8 @@ class StagingCredentialProviderTests(unittest.TestCase):
         # The starting credential lasts about two days; after that a rejected token can't
         # be replaced, and resending it would only repeat the 401.
         api = _StagingTokenApi()
-        provider, _ = self._provider(api, clock=lambda: 0.0)
+        now = {"t": 0.0}
+        provider, _ = self._provider(api, clock=lambda: now["t"])
         self.assertEqual(provider.bearer(), "dapi-1")
         api.create_error = 401  # the bootstrap credential has expired too
 
@@ -3927,6 +4066,11 @@ class StagingCredentialProviderTests(unittest.TestCase):
         self.assertTrue(lakebase_state.WorkspaceFilesApi("https://ws", provider).rejected)
 
         api.create_error = None
+        calls = len(api.calls)
+        with self.assertRaises(lakebase_state.WorkspaceHttpError):  # within the minute
+            provider.bearer()
+        self.assertEqual(len(api.calls), calls)
+        now["t"] = 61.0
         self.assertEqual(provider.bearer(), "dapi-2")  # a fresh mint, not the old token
         self.assertFalse(provider.rejected)
 
@@ -3936,7 +4080,8 @@ class StagingCredentialProviderTests(unittest.TestCase):
         # through the expired bootstrap credential alone, every time, while the minting
         # token it still held was good: the reader stayed off REST for good.
         api = _StagingTokenApi()
-        provider, _ = self._provider(api, clock=lambda: 0.0)
+        now = {"t": 0.0}
+        provider, _ = self._provider(api, clock=lambda: now["t"])
         self.assertEqual(provider.bearer(), "dapi-1")
         api.dead_credentials.add("bootstrap-token")
         api.create_error = 503
@@ -3945,8 +4090,123 @@ class StagingCredentialProviderTests(unittest.TestCase):
         self.assertTrue(provider.rejected)
 
         api.create_error = None
+        now["t"] = 61.0  # asked again a minute on, not at the next call
         self.assertEqual(provider.bearer(), "dapi-2")
         self.assertEqual(api.minter_tokens, ["bootstrap-token", "mint-1"])
+        self.assertFalse(provider.rejected)
+
+    def test_a_refresh_that_fails_past_the_tokens_end_does_not_hand_it_out(self):
+        # The clock was read before a proactive refresh: one begun before the token's end
+        # and failing after it (its retries take minutes) kept the run-out token and handed
+        # it out, into split descriptors, and set its next try in the past.
+        api = _StagingTokenApi()
+        now = {"t": 0.0}
+        provider, _ = self._provider(api, clock=lambda: now["t"], lifetime_seconds=1000)
+        self.assertEqual(provider.bearer(), "dapi-1")
+        real = api.request
+
+        def slow(method, path, body=None, tolerate_missing=False):
+            if path == "/api/2.0/token/create":
+                now["t"] += 400.0  # the chain's retries outlast the token
+                raise lakebase_state.WorkspaceHttpError("unavailable", 503)
+            return real(method, path, body, tolerate_missing)
+
+        api.request = slow
+        now["t"] = 700.0
+        with self.assertRaisesRegex(lakebase_state.WorkspaceHttpError, "expired"):
+            provider.bearer()
+        self.assertTrue(provider.rejected)
+        calls = len(api.calls)
+        now["t"] += 30.0  # within the minute from the failure's end
+        with self.assertRaises(lakebase_state.WorkspaceHttpError):
+            provider.bearer()
+        self.assertEqual(len(api.calls), calls)
+
+    def test_a_dropped_token_asked_for_again_fails_as_its_401_and_waits(self):
+        # Past the minute, the mint for a dropped token ran unguarded: a 503 escaped as itself,
+        # not the 401 an auto transport falls back on, and with no next try set every later
+        # call made the whole chain's requests again.
+        api = _StagingTokenApi()
+        now = {"t": 0.0}
+        provider, _ = self._provider(api, clock=lambda: now["t"])
+        self.assertEqual(provider.bearer(), "dapi-1")
+        api.create_error = 401
+        with self.assertRaises(lakebase_state.WorkspaceHttpError):
+            provider.refresh("dapi-1")
+        api.create_error = 503
+        now["t"] = 61.0
+        with self.assertRaises(lakebase_state.WorkspaceHttpError) as raised:
+            provider.bearer()
+        self.assertEqual(raised.exception.status_code, 401)
+        calls = len(api.calls)
+        now["t"] = 90.0
+        with self.assertRaises(lakebase_state.WorkspaceHttpError):
+            provider.bearer()
+        self.assertEqual(len(api.calls), calls)
+
+    def test_a_new_starting_credential_is_tried_at_once_for_a_dropped_token(self):
+        # A reader taking up a newer starting credential met the minute's wait the failed
+        # refresh set (401), and moved to FUSE for good, its credential never tried.
+        api = _StagingTokenApi()
+        now = {"t": 0.0}
+        provider, _ = self._provider(api, clock=lambda: now["t"], lifetime_seconds=1000)
+        self.assertEqual(provider.bearer(), "dapi-1")
+        api.dead_credentials.update({"bootstrap-token", "mint-1"})
+        now["t"] = 1001.0  # run out, and nothing can replace it: dropped, asked again in 60 s
+        with self.assertRaises(lakebase_state.WorkspaceHttpError):
+            provider.bearer()
+        self.assertTrue(provider.rejected)
+        now["t"] = 1010.0
+        provider.take_bootstrap("bootstrap-new")
+        self.assertEqual(provider.bearer(), "dapi-2")
+        self.assertFalse(provider.rejected)
+
+    def _files_401(self, provider, script):
+        # A Files API client whose urlopen answers by ``script(call, bearer)``: True for a
+        # body, False for a 401.
+        sent = []
+
+        def urlopen(request, timeout=None):
+            bearer = request.unredirected_hdrs["Authorization"].removeprefix("Bearer ")
+            sent.append(bearer)
+            if script(len(sent), bearer):
+                return _FakeHttpResponse(b"body")
+            raise lakebase_state.urllib.error.HTTPError(
+                request.full_url, 401, "refused", {}, io.BytesIO(b"expired")
+            )
+
+        return lakebase_state.WorkspaceFilesApi("https://ws", provider), urlopen, sent
+
+    def test_a_replaced_token_the_files_api_refuses_too_marks_the_credential_rejected(self):
+        # A freshly minted token refused as well (401) was raised with the credential not
+        # marked rejected: an auto transport never fell back to FUSE.
+        api = _StagingTokenApi()
+        provider, _ = self._provider(api, clock=lambda: 0.0)
+        client, urlopen, sent = self._files_401(provider, lambda call, bearer: False)
+        with mock.patch.object(lakebase_state.urllib.request, "urlopen", urlopen):
+            with self.assertRaises(lakebase_state.WorkspaceHttpError) as raised:
+                client.get("/Volumes/c/s/v/x")
+        self.assertEqual(raised.exception.status_code, 401)
+        self.assertEqual(sent, ["dapi-1", "dapi-2"])
+        self.assertTrue(provider.rejected)
+        self.assertTrue(client.rejected)
+
+    def test_a_401_on_a_token_another_request_replaced_keeps_its_one_replacement(self):
+        # Another request replaced the token while this one was in flight: this one's
+        # refresh returned that token without minting and spent its one replacement, and a
+        # 401 on it then stood.
+        api = _StagingTokenApi()
+        provider, _ = self._provider(api, clock=lambda: 0.0)
+
+        def script(call, bearer):
+            if call == 1:
+                provider.refresh("dapi-1")  # another request's, meanwhile: dapi-2
+            return bearer == "dapi-3"  # dapi-2 is refused as well, its successor is not
+
+        client, urlopen, sent = self._files_401(provider, script)
+        with mock.patch.object(lakebase_state.urllib.request, "urlopen", urlopen):
+            self.assertEqual(client.get("/Volumes/c/s/v/x"), b"body")
+        self.assertEqual(sent, ["dapi-1", "dapi-2", "dapi-3"])
         self.assertFalse(provider.rejected)
 
     def test_a_refresh_whose_minting_token_is_refused_mints_through_the_starting_one(self):

@@ -908,6 +908,7 @@ def _open_state_directory(root: str, path: str) -> int:
 
 
 def _open_state_file(root: str, path: str) -> int:
+    path = os.path.normpath(path)  # before the split: one ending in /.. named root's parent
     parent = os.path.dirname(path)
     directory = _open_state_directory(root, parent)
     try:

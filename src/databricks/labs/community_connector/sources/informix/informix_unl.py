@@ -326,10 +326,16 @@ class _UnlMixin:
         self._resolve_unl_commit_time(self._table_snapshot_source(options))
         boundary = self._resolve_unl_boundary_lsn(options, self._table_snapshot_source(options))
         if boundary is None:
-            high_water = self._initial_lsn(table, scope=pipeline_scope)
-            schema_id = self._snapshot_schema_ids[(pipeline_scope, table.identity)]
+            # Refreshed and checked before the initialization is published: after it, that
+            # record named a stale layout (316), or options fixed by then with a boundary LSN
+            # met an initialization at another position (265).
             table = self._refresh_table_schema(table, _schema_fingerprint(table))
             self._check_unl_read_options(table, options)
+            high_water = self._initial_lsn(table, scope=pipeline_scope)
+            schema_id = self._snapshot_schema_ids[(pipeline_scope, table.identity)]
+            # The extract pinned, and checked against a manifest pinned before, ahead of
+            # the boundary, the delete floor and the upsert start it publishes.
+            self._pin_unl_extract(table, options, pipeline_scope, schema_id, high_water)
             self._publish_snapshot_boundary(
                 table,
                 schema_id,
@@ -338,7 +344,6 @@ class _UnlMixin:
                 pipeline_scope,
                 floor=not _replay_keeps_floor(options),
             )
-            self._pin_unl_extract(table, options, pipeline_scope, schema_id, high_water)
             return table, schema_id, high_water
         minimum = self._bridge.minimum_lsn()
         current = self._bridge.current_lsn()
@@ -356,10 +361,14 @@ class _UnlMixin:
             raise InformixError(
                 _m(
                     266,
-                    # Named where it was given: the manifest's, with no option set.
+                    # Named where it was given: the manifest's, with no option set (blank, as
+                    # _resolve_unl_boundary_lsn takes it, the manifest's too).
                     _SNAPSHOT_BOUNDARY_LSN_OPTION
-                    if options.get(_SNAPSHOT_BOUNDARY_LSN_OPTION)
-                    or self.options.get(_SNAPSHOT_BOUNDARY_LSN_OPTION)
+                    if str(
+                        options.get(_SNAPSHOT_BOUNDARY_LSN_OPTION)
+                        or self.options.get(_SNAPSHOT_BOUNDARY_LSN_OPTION)
+                        or ""
+                    ).strip()
                     else f"{_SNAPSHOT_MANIFEST_NAME} boundary_lsn",
                     boundary,
                     table.exposed_name,
@@ -374,6 +383,7 @@ class _UnlMixin:
         schema_id = self._publish_unl_initialization(
             table, pipeline_scope, boundary, capture=boundary >= minimum
         )
+        self._pin_unl_extract(table, options, pipeline_scope, schema_id, boundary)
         self._publish_snapshot_boundary(
             table,
             schema_id,
@@ -382,7 +392,6 @@ class _UnlMixin:
             pipeline_scope,
             floor=not _replay_keeps_floor(options),
         )
-        self._pin_unl_extract(table, options, pipeline_scope, schema_id, boundary)
         return table, schema_id, boundary
 
     def _check_unl_read_options(self, table: Table, options: dict[str, str]) -> None:
@@ -392,6 +401,8 @@ class _UnlMixin:
 
         _unl_snapshot_filter(table, options)
         _unl_escape_byte(self._unl_field_format(options)[1], _client_encoding(self.options))
+        self._table_int_option(options, _UNL_SPLIT_BYTES_OPTION, _UNL_SPLIT_TARGET_BYTES, minimum=1)
+        self._table_int_option(options, _UNL_GZIP_RECORDS_OPTION, 0, minimum=0)
 
     def _replayed_unl_boundary(
         self, table: Table, options: dict[str, str]

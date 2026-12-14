@@ -1268,6 +1268,62 @@ class SharedCdcShardTests(unittest.TestCase):
         self.assertIs(shard.subscribe(self.id_a, self.table_a, capture, 0, 0), False)
         self.assertTrue(shard.subscribe(self.id_a, dropped, _capture_descriptor(dropped), 0, 0))
 
+    def test_a_table_subscribed_again_while_a_read_is_prepared_waits_for_the_next(self):
+        # The subscribers were sampled before the catalog and log reads, and the tables to
+        # read filtered after them by name alone: a table evicted and subscribed again in
+        # between (a new capture, a new floor) was read with its old capture, which Informix
+        # refuses for every table, and its new checkpoint pulled read_after back.
+        class Stop(BaseException):
+            pass
+
+        reads = []
+        shard = self._shard_with_two_tables()
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+
+        def minimum():
+            # Meanwhile, its consumer starts table a over below the shard's read.
+            shard.evict(self.id_a)
+            shard.subscribe(self.id_a, self.table_a, _capture_descriptor(self.table_a), 2, 2)
+            return 1
+
+        class Reader:
+            _bridge = types.SimpleNamespace(minimum_lsn=minimum, current_lsn=lambda: 500)
+
+            def _read_changes_with_reconnect(self, captures, restart, *_args, table, after=None):
+                reads.append(([capture["identity"] for capture in captures], after))
+                raise Stop
+
+            def close(self):
+                pass
+
+        shard.reader_factory = Reader
+        with (
+            mock.patch.object(
+                informix_module, "_shard_schema_map", return_value=(self._schema_map(), [])
+            ),
+            self.assertRaises(Stop),
+        ):
+            informix_module._run_shared_cdc_shard(shard, None)
+        self.assertEqual(reads, [([self.id_b], 105)])
+
+    def test_a_read_position_no_covered_table_holds_is_dropped(self):
+        # Kept while any table was subscribed, the position the reads had left the covered
+        # tables at held the restart below a newly subscribed table's floor (read again)
+        # and, once the log no longer held it, fit_restart evicted that table as well.
+        shard = self._shard_with_two_tables()
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        self.assertIsNotNone(shard.read_position)
+        shard.evict(self.id_a)
+        self.assertTrue(
+            shard.subscribe(self.id_a, self.table_a, _capture_descriptor(self.table_a), 300, 300)
+        )
+        shard.evict(self.id_b)  # the last table a read covered
+
+        self.assertIsNone(shard.read_position)
+        self.assertEqual(shard.shared_restart, 300)
+        self.assertEqual(shard.fit_restart(200, 500), 300)
+        self.assertIn(self.id_a, shard.subscribers)
+
     def test_the_shard_daemon_reads_past_what_it_offered(self):
         class Stop(BaseException):
             pass

@@ -517,6 +517,18 @@ class LakebaseWorkspaceContractTests(LakeflowContractCase):
             ),
         ):
             self.assertEqual(informix_module._last_reset("p"), 0.02)
+            # A retry that went on from what the refresh it retried began never shows
+            # RESETTING; one of a refresh that failed before it does, and emptied the
+            # targets itself (cause RETRY_ON_FAILURE alone passed it over).
+            events["retry"] = [progress("retry", "RUNNING"), progress("retry", "FAILED")]
+            self.assertEqual(informix_module._last_reset("p"), 0.02)
+            events["retry"] = [
+                progress("retry", "RESETTING"),
+                progress("retry", "SETTING_UP_TABLES"),
+                progress("retry", "FAILED"),
+            ]
+            self.assertEqual(informix_module._last_reset("p"), 0.04)
+            del events["retry"]
             updates.remove(updates[3])
             self.assertEqual(informix_module._last_reset("p"), 0.01)
         with mock.patch.object(informix_module, "pipeline_updates", return_value=None):

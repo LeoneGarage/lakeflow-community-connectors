@@ -1056,7 +1056,18 @@ class SqliPacketTests(unittest.TestCase):
         # An SQ_ERR was a bare SqliProtocolError, which the reconnect loops took for a lost
         # connection: a missing table or a filter's syntax error was reconnected and failed
         # again before the read did. A locked row's is still retried on a new session.
-        for code, retried in ((-206, False), (-201, False), (-272, False), (-244, True)):
+        # Nor a locale the database does not match or the server cannot load, or a user or
+        # password it does not know: each was reconnected through every backoff.
+        for code, retried in (
+            (-206, False),
+            (-201, False),
+            (-272, False),
+            (-23197, False),
+            (-23101, False),
+            (-951, False),
+            (-952, False),
+            (-244, True),
+        ):
             with self.subTest(code=code):
                 error = _sqli._sql_error((code, -111, 7, "text"))
                 self.assertIsInstance(error, _sqli.SqliProtocolError)
@@ -2752,6 +2763,104 @@ class DatetimeChunkCastTests(unittest.TestCase):
         for end in (1, 3, 5, 7, 9):
             with self.subTest(end=end):
                 self.assertIsNone(datetime_order_preserving_cast("c", end))
+
+    def test_an_interval_too_wide_for_any_qualifier_is_a_protocol_error(self):
+        # Its value rounded to the fraction raised decimal.InvalidOperation, an error direct
+        # callers of decode_interval did not expect from a malformed value.
+        from databricks.labs.community_connector.sources.informix import cdc_protocol
+
+        qualifier = (8 << 8) | (4 << 4) | 10  # DAY(2) TO SECOND
+        # A corrupt exponent byte puts the digits far above the fields' grid.
+        data = bytes([0xD8, 0x09, 0x09, 0x09, 0x09])
+        with self.assertRaisesRegex(CdcProtocolError, "more digits than it can"):
+            cdc_protocol.decode_interval(memoryview(data), qualifier)
+
+    def _pam_client(self, rounds, wire):
+        client = InformixSqliClient(
+            "host",
+            9088,
+            "db",
+            "user",
+            "secret",
+            client_locale="en_US.utf8",
+            authentication_mode="pam",
+            authentication_provider=PasswordAuthenticationProvider("secret"),
+            pam_max_rounds=rounds,
+        )
+        client._input, client._output = io.BytesIO(wire), io.BytesIO()
+        return client
+
+    def test_the_pam_round_limit_counts_the_prompts_answered(self):
+        # The acceptance after the last answer, and each informational message, took a
+        # round too: a limit of 1 refused every one-prompt login.
+        prompt = struct.pack(">hhh", 129, 1, 9) + b"Password:\0" + struct.pack(">h", SQ_EOT)
+        banner = struct.pack(">hhh", 129, 4, 4) + b"info" + struct.pack(">h", SQ_EOT)
+        accept = struct.pack(">hh", 127, SQ_EOT)
+        self._pam_client(1, prompt + accept)._authenticate_pam(float("inf"))
+        self._pam_client(1, banner + prompt + accept)._authenticate_pam(float("inf"))
+        with self.assertRaisesRegex(SqliUnsupportedAuthentication, "round limit"):
+            self._pam_client(1, prompt + prompt + accept)._authenticate_pam(float("inf"))
+
+    def test_a_pam_refusal_with_a_reason_is_an_authentication_failure_with_it(self):
+        # SQ_ERR was an unexpected message, retried as a lost connection, its reason lost.
+        wire = (
+            struct.pack(">h", 13)
+            + struct.pack(">hhh", -951, 0, 0)
+            + encode_char("Incorrect password or user name")
+        )
+        with self.assertRaisesRegex(SqliUnsupportedAuthentication, "Incorrect password"):
+            self._pam_client(16, wire)._authenticate_pam(float("inf"))
+
+    def test_a_close_is_not_undone_by_an_abrupt_close_beside_it(self):
+        # The heartbeat's abrupt close runs outside the client's lock; between the check
+        # and the flush it left the goodbye's stream None, and close raised.
+        client = InformixSqliClient("host", 9088, "db", "user", "password")
+        client.state = ConnectionState.DATABASE_OPEN
+        client._socket = Mock()
+        client._input = io.BytesIO(b"")
+        fired = []
+
+        class Output(io.BytesIO):
+            def write(self, data):
+                if not fired:
+                    fired.append(True)
+                    client.close(abrupt=True)
+                return len(data)
+
+        client._output = Output()
+        client.close()
+        self.assertIsNone(client._output)
+
+    def test_a_redirect_address_whose_certificate_fails_is_no_failover(self):
+        # The verification error was taken for a lost address: a later refused one was
+        # raised in its place, a retryable error for what is a configuration's.
+        client = InformixSqliClient(
+            "origin",
+            9088,
+            "db",
+            "user",
+            "secret",
+            server_name="origin",
+            tls=False,
+            redirect_enabled=True,
+            redirect_allowlist=frozenset({("target", 9089), ("origin", 9088)}),
+            redirect_max=10,
+        )
+
+        def connect_once(host, port, server, deadline, validated_address=None, context=None):
+            if validated_address is None:
+                raise SqliRedirect("redirect:x:srv:target:9089")
+            if validated_address == "8.8.8.8":
+                raise ssl.SSLCertVerificationError(1, "certificate verify failed")
+            raise ConnectionRefusedError(111, "Connection refused")
+
+        with (
+            patch.object(client, "_connect_once", side_effect=connect_once),
+            patch.object(client, "_resolved_addresses", return_value=("8.8.8.8", "8.8.4.4")),
+            patch.object(_sqli, "parse_redirect_detail", return_value=("srv", "target", 9089)),
+            self.assertRaises(ssl.SSLCertVerificationError),
+        ):
+            client.connect()
 
     def test_a_partial_datetime_takes_only_a_qualifier_a_datetime_has(self):
         # The SQL literal built for a keyset bound took any qualifier the catalog gave:

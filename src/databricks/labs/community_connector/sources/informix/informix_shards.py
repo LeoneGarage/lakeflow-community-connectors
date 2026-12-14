@@ -503,6 +503,11 @@ class _SharedCdcShard:
         candidates = [
             entry["floor"] for entry in self.subscribers.values() if not self._covered(entry)
         ]
+        if len(candidates) == len(self.subscribers):
+            # No table a read covers is left: where the reads left those is no one's. Kept,
+            # it held the restart below the floors (read again), and once the log no longer
+            # held it, fit_restart evicted every table as unreadable.
+            self.read_position = None
         if self.read_position is not None:
             candidates.append(self.read_position)
         self.shared_restart = min(candidates) if candidates else None
@@ -1107,6 +1112,9 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
             with shard.condition:
                 subscribers = shard.live_subscribers()
                 have_subscribers = bool(subscribers)
+                # With the subscribers: a table started over while its catalog entry was read
+                # (below) published that read's options and fingerprint for its new start.
+                sampled = {identity: shard.generations.get(identity, 0) for identity in subscribers}
             if have_subscribers:
                 idle_since = None
             elif key is not None:
@@ -1143,15 +1151,21 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
                 _refuse_captures_gone(shard, subscribers, schema_map)
                 min_lsn = reader._bridge.minimum_lsn()
                 current_lsn = reader._bridge.current_lsn()
-                # Taken after the evictions (before them, the restart was still an evicted
-                # floor), fitted to the log's bounds, for the tables still subscribed then.
-                restart = shard.fit_restart(min_lsn, current_lsn)
+                # One hold: in separate ones a table evicted and subscribed again between
+                # them sent its old capture (refused, failing the read for every table) or
+                # pulled read_after back. The tables are those subscribed as sampled.
                 with shard.condition:
+                    # After the evictions (before them, the restart was still an evicted
+                    # floor), fitted to the log's bounds, for the tables still subscribed.
+                    restart = shard.fit_restart(min_lsn, current_lsn)
                     schema_map = {
                         identity: table
                         for identity, table in schema_map.items()
                         if identity in shard.subscribers
+                        and shard.generations.get(identity, 0) == sampled.get(identity)
                     }
+                    generations = {key: sampled[key] for key in schema_map}
+                    after = shard.read_after(schema_map)
                 if not schema_map or restart is None:
                     _close_shared_cdc_reader(reader)
                     reader = None
@@ -1159,9 +1173,6 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
                         shard.condition.wait(timeout=_SHARED_CDC_IDLE_POLL_SECONDS)
                     continue
                 captures = {identity: subscribers[identity]["capture"] for identity in schema_map}
-                with shard.condition:
-                    generations = {key: shard.generations.get(key, 0) for key in schema_map}
-                after = shard.read_after(schema_map)
                 raw = reader._read_changes_with_reconnect(
                     list(captures.values()),
                     restart,

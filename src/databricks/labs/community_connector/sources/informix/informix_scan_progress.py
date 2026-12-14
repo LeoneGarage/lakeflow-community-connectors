@@ -17,6 +17,7 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _PIPELINE_SCOPE,
     COMMIT_TIME,
     _m,
+    _scan_pointer_names,
 )
 from databricks.labs.community_connector.sources.informix.informix_registration import (
     _SCAN_PROGRESS_VERSION,
@@ -122,7 +123,12 @@ class _ScanProgressMixin:
         recorded = pointer.get("scope")
         # Missing alone counts as removed: under a dropped mount the record stayed for a
         # later update to take up, so the failure goes to the caller.
-        if isinstance(recorded, str) and _PIPELINE_SCOPE.fullmatch(recorded) is not None:
+        # Only this pipeline's: a corrupt record naming another's took its scan's progress.
+        if (
+            isinstance(recorded, str)
+            and _PIPELINE_SCOPE.fullmatch(recorded) is not None
+            and recorded.partition("_@_")[0] == scope.partition("_@_")[0]
+        ):
             _remove_tree(os.path.join(self._scan_progress_root(table), recorded))
         with contextlib.suppress(FileNotFoundError):
             os.remove(path)
@@ -155,8 +161,8 @@ class _ScanProgressMixin:
         elif (
             pointer.get("version") != _SCAN_PROGRESS_VERSION
             or pointer.get("table") != table.native_identity
-            or not isinstance(recorded, str)
-            or _PIPELINE_SCOPE.fullmatch(recorded) is None
+            # Its names make a path: checked first, the recorded scope among them.
+            or _scan_pointer_names(pointer) is None
             or recorded.partition("_@_")[0] != scope.partition("_@_")[0]
         ):
             why = "its record is not one this version reads"
@@ -192,6 +198,9 @@ class _ScanProgressMixin:
                 elif self._bridge.minimum_lsn() > int(pointer["initial"]):
                     # That update's capture began there, and its changes are read again.
                     why = "the log it began in is no longer kept"
+                elif int(pointer["boundary"]) > self._bridge.current_lsn():
+                    # Past the log's end: reinitialized since, its positions numbered anew.
+                    why = "the log it began in was reinitialized since"
                 elif self._scan_pages_missing(
                     table, recorded, str(pointer["schema_id"]), int(pointer["boundary"]), directory
                 ):
@@ -230,28 +239,38 @@ class _ScanProgressMixin:
             or pointer.get("table") != table.native_identity
         ):
             return None
+        names = _scan_pointer_names(pointer)
+        if names is None:
+            return None
+        boundary = names[2]
+        directory = self._scan_progress_directory(table, scope, schema_id, boundary)
         try:
-            boundary = int(pointer["boundary"])
-            directory = self._scan_progress_directory(table, scope, schema_id, boundary)
             head = self._read_progress_file(os.path.join(directory, "head.json")) or {}
             keys, descending = index
-            if (
-                boundary < high_water
-                or head.get("keys") != list(keys)
-                or head.get("descending") != list(descending)
-                # The changes since the snapshot LSN are read again: they must still be there.
-                or self._bridge.minimum_lsn() > boundary
-            ):
-                return None
-            recorded = self._recorded_scan_pages(directory)
-            if recorded is None or not recorded[0]:
-                # Begun and no page recorded (the scan gave way to a plain snapshot, or failed
-                # before its first): nothing to go on from, and taken up, its boundary and
-                # commit time stood for a snapshot that read none of it.
-                return None
-            pages, staged, rows = recorded
+            recorded = (
+                None
+                if (
+                    boundary < high_water
+                    or head.get("keys") != list(keys)
+                    or head.get("descending") != list(descending)
+                    # The changes since the snapshot LSN are read again: they must still be
+                    # there; and the log not reinitialized since, numbered anew below it.
+                    or self._bridge.minimum_lsn() > boundary
+                    or boundary > self._bridge.current_lsn()
+                )
+                else self._recorded_scan_pages(directory)
+            )
         except (KeyError, TypeError, ValueError):
+            recorded = None
+        if recorded is None or not recorded[0]:
+            # Refused (another index, a corrupt head, the log gone; or begun and no page
+            # recorded, the scan given way to a plain snapshot or failed before its first):
+            # its records and pages go with it. Left, the next scan at the same boundary
+            # (a quiet log) met them: the pages conflicted (218), and the records, beside
+            # another attempt's pages, were taken for their own.
+            self._refuse_scan_progress(table, scope, schema_id, boundary, directory)
             return None
+        pages, staged, rows = recorded
         # A page staged after the last one recorded is read again: its file gives way, and
         # so do any after it, or staging that page again conflicted with what was there.
         runs = os.path.join(
@@ -277,6 +296,7 @@ class _ScanProgressMixin:
                 with contextlib.suppress(FileNotFoundError):
                     PurePythonInformixBridge._remove_connection_slot_tree(os.path.join(runs, name))
         if missing:
+            _remove_tree(directory)
             return None
         # 439: Informix snapshot of '{}' continues the index-ordered scan an earlier
         # update of this pipeline began: {} staged pages with {} rows are kept
@@ -288,6 +308,23 @@ class _ScanProgressMixin:
             "staged": staged,
             "rows": rows,
         }
+
+    def _refuse_scan_progress(self, table, scope, schema_id, boundary, directory) -> None:
+        # Docstring: Remove a refused scan's records and the pages it staged at ``boundary``.
+        # A dropped mount raises, for the read's retry: kept, they met the next scan.
+
+        runs = os.path.join(
+            self._snapshot_stage_namespace(table, scope, schema_id), "runs", str(boundary)
+        )
+        try:
+            names = os.listdir(runs)
+        except FileNotFoundError:
+            names = []
+        for name in names:
+            if name.startswith("page-"):
+                with contextlib.suppress(FileNotFoundError):
+                    PurePythonInformixBridge._remove_connection_slot_tree(os.path.join(runs, name))
+        _remove_tree(directory)
 
     def _recorded_scan_pages(self, directory: str) -> tuple[list, int, int] | None:
         # Docstring: The page notes a scan's progress ``directory`` holds, how many name a
@@ -368,15 +405,10 @@ class _ScanProgressMixin:
 
         def begin(boundary: int) -> None:
             directory = self._scan_progress_directory(table, scope, schema_id, boundary)
-            try:
-                _remove_tree(directory)
-            except OSError as error:
-                # Its pages left beside this scan's, a resume took them for its own.
-                failed.append(error)
-                # 441: Cannot record the progress of the index-ordered snapshot of
-                # '{}' ({}); a restart reads the table from its first row again
-                logging.getLogger(__name__).warning(_m(441, table.exposed_name, error))
-                return
+            # Not taken for a scan recording no progress: the records left, beside this
+            # scan's pages (staged over REST, the mount down), a resume took for its own.
+            # Raised, a dropped mount goes to the read's retry.
+            _remove_tree(directory)
             try:
                 os.makedirs(directory, mode=0o700, exist_ok=True)
             except OSError:

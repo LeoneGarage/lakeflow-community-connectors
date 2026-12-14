@@ -695,6 +695,22 @@ _SNAPSHOT_DRAIN_STALL_GRACE_SECONDS = 30.0
 # positional pagination is required because the transaction and cursor remain open.
 _UUID_TEXT = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _PIPELINE_SCOPE = re.compile(rf"(?:[0-9a-f]{{32}}|{_UUID_TEXT}_@_{_UUID_TEXT})")
+
+
+def _scan_pointer_names(record: Any) -> tuple[str, str, int] | None:
+    # Docstring: An index scan pointer's scope, schema id and boundary, or None: checked
+    # before they name a path, which a corrupt one could have pointed outside its root.
+
+    try:
+        scope, schema_id, boundary = record["scope"], record["schema_id"], record["boundary"]
+    except (KeyError, TypeError):
+        return None
+    named = isinstance(scope, str) and _PIPELINE_SCOPE.fullmatch(scope) is not None
+    named = named and isinstance(schema_id, str) and re.fullmatch(r"[0-9a-f]{32}", schema_id)
+    lsn = isinstance(boundary, int) and not isinstance(boundary, bool) and 0 <= boundary < 1 << 64
+    return (scope, schema_id, boundary) if named and lsn else None
+
+
 _DEFAULT_STATE_GC_RETENTION_DAYS = 30
 _DEFAULT_STATE_GC_INTERVAL_HOURS = 24.0
 _IMMUTABLE_STATE_VERSION = 1

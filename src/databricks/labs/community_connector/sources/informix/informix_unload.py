@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 import zlib
 from datetime import date, datetime
@@ -110,32 +111,9 @@ def _unload_value(
     if upper == "DATETIME" and qualifier is not None:
         return datetime_from_text(text, qualifier)
     if upper in _UNLOAD_INT_TYPES:
-        return int(text)
+        return _unload_int(text, type_name)
     if upper.startswith(("DECIMAL", "NUMERIC", "MONEY")):
-        value = Decimal(text)
-        if not value.is_finite():
-            # 470: UNLOAD value {!r} in snapshot.source is not a finite number, which no
-            # Informix {} column holds
-            raise InformixError(_m(470, text, type_name))
-        if scale is None or scale == 0xFF:
-            return value
-        with localcontext() as decimal_context:
-            # Not the default context's 28 digits, which a DECIMAL(32) passes.
-            decimal_context.prec = 80
-            try:
-                quantized = value.quantize(Decimal(1).scaleb(-scale))
-            except InvalidOperation:
-                quantized = None  # more digits than 80: no DECIMAL holds it either
-        if (
-            quantized is None
-            or quantized != value
-            or (precision is not None and quantized and quantized.adjusted() >= precision - scale)
-        ):
-            # 514: UNLOAD value {!r} in snapshot.source does not fit its {} column (precision {},
-            # scale {}), which holds no such value: the extract does not match the column.
-            # Re-extract it, or check snapshot.unl.delimiter
-            raise InformixError(_m(514, text, type_name, precision, scale))
-        return quantized
+        return _unload_decimal(text, type_name, scale, precision)
     if upper in _UNLOAD_FLOAT_TYPES:
         return _unload_float(text, type_name, upper in {"SMALLFLOAT", "REAL"})
     if upper == "DATE":
@@ -169,6 +147,66 @@ def _unload_value(
 _UNL_DEFAULT_ESCAPE_BYTE = b"\\"
 
 
+def _unload_int(text: str, type_name: str) -> int:
+    # Docstring: An UNLOAD integer field, held to its type's range (see _unload_value).
+
+    upper = type_name.upper()
+    # ASCII digits, within the type: int() took 1_000 and other scripts' digits, and
+    # SMALLINT's -32768, which the live decoders read as NULL (UNLOAD writes NULL empty).
+    bits = 63
+    if upper in {"SMALLINT", "INT2"}:
+        bits = 15
+    elif upper in {"INTEGER", "INT", "SERIAL"}:
+        bits = 31
+    bound = (1 << bits) - 1
+    if not re.fullmatch(r"[+-]?[0-9]+", text) or abs(int(text)) > bound:
+        # 515: UNLOAD value {!r} in snapshot.source is no {} value, a whole number from {}
+        # to {}: the extract does not match the column. Re-extract it, or check
+        # snapshot.unl.delimiter
+        raise InformixError(_m(515, text, type_name, -bound, bound))
+    return int(text)
+
+
+def _unload_decimal(text: str, type_name: str, scale: int | None, precision: int | None) -> Decimal:
+    # Docstring: An UNLOAD DECIMAL, NUMERIC or MONEY field, held to its column (see
+    # _unload_value).
+
+    value = Decimal(text)
+    if not value.is_finite():
+        # 470: UNLOAD value {!r} in snapshot.source is not a finite number, which no
+        # Informix {} column holds
+        raise InformixError(_m(470, text, type_name))
+    if scale is None or scale == 0xFF:
+        # A variable-scale DECIMAL holds a magnitude from 1e-130 to 1e125 in no more
+        # digits than its precision: unchecked, 1e400 landed as an infinite DOUBLE.
+        if value and (
+            not Decimal("1e-130") <= value.copy_abs() <= Decimal("1e125")
+            or (precision is not None and len(value.normalize().as_tuple().digits) > precision)
+        ):
+            # 514: UNLOAD value {!r} in snapshot.source does not fit its {} column (precision
+            # {}, scale {}), which holds no such value: the extract does not match the
+            # column. Re-extract it, or check snapshot.unl.delimiter
+            raise InformixError(_m(514, text, type_name, precision, scale))
+        return value
+    with localcontext() as decimal_context:
+        # Not the default context's 28 digits, which a DECIMAL(32) passes.
+        decimal_context.prec = 80
+        try:
+            quantized = value.quantize(Decimal(1).scaleb(-scale))
+        except InvalidOperation:
+            quantized = None  # more digits than 80: no DECIMAL holds it either
+    if (
+        quantized is None
+        or quantized != value
+        or (precision is not None and quantized and quantized.adjusted() >= precision - scale)
+    ):
+        # 514: UNLOAD value {!r} in snapshot.source does not fit its {} column (precision {},
+        # scale {}), which holds no such value: the extract does not match the column.
+        # Re-extract it, or check snapshot.unl.delimiter
+        raise InformixError(_m(514, text, type_name, precision, scale))
+    return quantized
+
+
 def _unl_escape_byte(escape: str, encoding: str) -> bytes:
     # Docstring: Encode the record escape character for the byte-level record splitter.
     #
@@ -179,7 +217,10 @@ def _unl_escape_byte(escape: str, encoding: str) -> bytes:
 
     if not escape:
         return b""
-    encoded = escape.encode(encoding)
+    try:
+        encoded = escape.encode(encoding)
+    except UnicodeEncodeError:
+        encoded = b""  # not in the encoding at all: 361 too
     if len(encoded) != 1:
         # 361: Option '{}' must encode to a single byte in {!r}; got {!r}
         raise InformixError(_m(361, _UNL_ESCAPE_OPTION, encoding, escape))

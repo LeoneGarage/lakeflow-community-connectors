@@ -623,6 +623,65 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
             connector._pin_unl_boundary(table, options, connector._pipeline_scope())
         published.assert_not_called()
 
+    def test_a_file_snapshot_checks_its_layout_and_extract_before_it_publishes(self):
+        # A self-pinned boundary published the initialization before the table was
+        # refreshed and the options checked (316 on a stale layout; 265 once the options
+        # were fixed with a boundary LSN). And both ways the boundary, the delete floor and
+        # the upsert start were published before the extract was pinned and checked
+        # against a manifest pinned before. snapshot.split.bytes and
+        # snapshot.gzip.records.per.batch were not checked at all until the splits.
+        source = self._source(self._FIVE_RECORDS)
+        for name, value in (
+            ("snapshot.split.bytes", "0"),
+            ("snapshot.gzip.records.per.batch", "-1"),
+            ("snapshot.split.bytes", "lots"),
+        ):
+            with self.subTest(option=name, value=value):
+                connector = self.connector(FakeBridge(), registration_scope=f"opt-{value}")
+                options = {"snapshot.source": source, name: value}
+                table = connector._table("app.orders", options)
+                with (
+                    mock.patch.object(connector, "_initial_lsn") as initial,
+                    mock.patch.object(connector, "_publish_snapshot_boundary") as published,
+                    self.assertRaisesRegex((InformixError, ValueError), name),
+                ):
+                    connector._pin_unl_boundary(table, options, connector._pipeline_scope())
+                initial.assert_not_called()
+                published.assert_not_called()
+        for boundary in (None, "90"):
+            with self.subTest(boundary=boundary):
+                connector = self.connector(FakeBridge(), registration_scope=f"pin-{boundary}")
+                options = {"snapshot.source": source}
+                if boundary:
+                    options["snapshot.boundary.lsn"] = boundary
+                table = connector._table("app.orders", options)
+                order = []
+                refresh, initial = connector._refresh_table_schema, connector._initial_lsn
+
+                def refreshed(*args, **kwargs):
+                    order.append("refresh")
+                    return refresh(*args, **kwargs)
+
+                def initialized(*args, **kwargs):
+                    order.append("initial")
+                    return initial(*args, **kwargs)
+
+                with (
+                    mock.patch.object(connector, "_refresh_table_schema", side_effect=refreshed),
+                    mock.patch.object(connector, "_initial_lsn", side_effect=initialized),
+                    mock.patch.object(
+                        connector,
+                        "_compare_unl_extract",
+                        side_effect=InformixError("the extract changed"),
+                    ),
+                    mock.patch.object(connector, "_publish_snapshot_boundary") as published,
+                    self.assertRaisesRegex(InformixError, "the extract changed"),
+                ):
+                    connector._pin_unl_boundary(table, options, connector._pipeline_scope())
+                published.assert_not_called()
+                if boundary is None:
+                    self.assertEqual(order[:2], ["refresh", "initial"])
+
     def test_a_snapshot_filter_changed_while_an_extract_is_served_fails(self):
         # Each batch of an extract applies snapshot.filter as the options name it then: one
         # changed while the extract was served landed its rows partly under each, silently.
@@ -674,6 +733,42 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
 
         self.assertEqual(end["phase"], "stream")
         self.assertEqual([row["id"] for row in rows], [2])
+
+    def test_a_replayed_first_file_batch_serves_the_extract_under_a_changed_mode(self):
+        # snapshot.mode changed from initial to incremental before the first batch of a file
+        # snapshot committed: the replay of that batch took the mode as it is now and opened
+        # a live copy at the extract's boundary (one window), or failed (423), on both the
+        # partitioned reader's re-plan and the simple reader's replay.
+        source = self._source("7|alpha|\n8|beta|\n")
+        options = {"snapshot.source": source}
+        changed = {**options, "snapshot.mode": "incremental"}
+        end = self.connector(FakeBridge()).latest_offset("app.orders", options, {})
+        restarted = self.connector(FakeBridge())
+        partitions = restarted.get_partitions("app.orders", changed, {}, end)
+        rows = [
+            row
+            for partition in partitions
+            for row in restarted.read_partition("app.orders", partition, changed)
+        ]
+        self.assertEqual(sorted(row["id"] for row in rows), [7, 8])
+
+        bridge = FakeBridge()
+        _, end = self.connector(bridge, registration_scope="simple").read_table(
+            "app.orders", {}, dict(options)
+        )
+        bridge.now = 120
+        later = self.connector(bridge, registration_scope="simple")
+        replay_options = dict(changed)
+        replayed = list(
+            informix_module._replay_between_offsets(
+                {},
+                end,
+                lambda offset: later.read_table("app.orders", offset, replay_options),
+                replay_options,
+                later.options,
+            )
+        )
+        self.assertEqual([row["id"] for row in replayed], [7, 8])
 
     def test_a_replanned_file_window_follows_the_window_spark_logged(self):
         # The window an uncommitted batch logged decides how its re-plan serves it, not the
@@ -1928,6 +2023,13 @@ class UnloadSnapshotSourceTests(LakeflowContractCase):
                 "app.orders", {}, {"snapshot.source": source}
             )
             list(rows)
+        # A blank option is none: the boundary is the manifest's, and named as it.
+        connector = self.connector(bridge, registration_scope="blank-boundary")
+        options = {"snapshot.source": source, "snapshot.boundary.lsn": "   "}
+        with self.assertRaisesRegex(InformixError, "_manifest.json boundary_lsn=55"):
+            connector._pin_unl_boundary(
+                connector._table("app.orders", options), options, connector._pipeline_scope()
+            )
         options = {"snapshot.source": source, "snapshot.mode": "initial_only"}
         # The server refuses a CDC session below its log's minimum (-83713, probed on
         # 14.10): checked there, initial_only's exemption failed all the same.
