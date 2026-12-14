@@ -517,5 +517,8 @@ null,
 "UNLOAD value {!r} in snapshot.source is no {} value, a whole number from {} to {}: the extract does not match the column. Re-extract it, or check snapshot.unl.delimiter",
 "Informix incremental snapshot replay for '{}' has an exact copy's end offset with no {}: the offset is not one this connector wrote. Run a full refresh of the table",
 "Option '{}' must be a log position above 0, the one the extract was taken at",
-"Option '{}' must be a JSON array of column names: {!r}"
+"Option '{}' must be a JSON array of column names: {!r}",
+"Informix CDC could not read sysmaster:systxptab ({}); keeping CDC restart positions at activation LSN until readable",
+"Informix CDC restart position is held back {} behind current log by open transaction {} (age {}s, BEGIN LSN {})",
+"Informix CDC restart position stayed at activation LSN {} across {} consecutive reads without covering a server frontier sample"
 ]

@@ -26,6 +26,7 @@ PARTS = {
         "informix_keys",
         "informix_filters",
         "informix_transactions",
+        "informix_frontier",
         "informix_table_rows",
         "informix_shards",
         "informix_host_sharing",

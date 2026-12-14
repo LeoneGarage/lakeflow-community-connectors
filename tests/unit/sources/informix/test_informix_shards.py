@@ -910,7 +910,7 @@ class SharedCdcShardTests(unittest.TestCase):
         capture = _capture_descriptor(self.table_a)
         self.assertTrue(shard.subscribe(self.id_a, self.table_a, capture, 0, 0, "one"))
         shard.subscribe(self.id_b, self.table_b, _capture_descriptor(self.table_b), 0, 0)
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         filtered = dataclasses.replace(self.table_a, row_filter="id > 1")
         narrowed = informix_module._apply_column_selection(self.table_a, ("include", ("id",)))
 
@@ -961,7 +961,7 @@ class SharedCdcShardTests(unittest.TestCase):
         # reads past what every table it captures was offered, or holds at its checkpoint.
         shard = self._shard_with_two_tables()
         self.assertEqual(shard.read_after(self._schema_map()), 0)
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         self.assertEqual(shard.read_after(self._schema_map()), 105)
         late = Table.parse(_table(name="late"), "demo")
         shard.subscribe(late.native_identity, late, _capture_descriptor(late), 50, 40)
@@ -1059,7 +1059,7 @@ class SharedCdcShardTests(unittest.TestCase):
         # The generation a read is judged by is the one before the read: a table started
         # over during it is stale for it.
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         capture = _capture_descriptor(self.table_a)
         shard.subscribe(self.id_a, self.table_a, capture, 200, 200)
 
@@ -1145,7 +1145,7 @@ class SharedCdcShardTests(unittest.TestCase):
         # log's minimum (an expired checkpoint) held it there after it was evicted, or
         # resnapshotted higher, and every read failed, for every table of the shard.
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         self.assertEqual(shard.shared_restart, 106)
         late = Table.parse(_table(name="late"), "demo")
         capture = _capture_descriptor(late)
@@ -1177,7 +1177,7 @@ class SharedCdcShardTests(unittest.TestCase):
 
         shard_self = self
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         shard.reader_factory = Reader
         with (
             mock.patch.object(
@@ -1214,7 +1214,7 @@ class SharedCdcShardTests(unittest.TestCase):
 
         shard_self = self
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         shard.reader_factory = Reader
         with (
             mock.patch.object(
@@ -1248,7 +1248,7 @@ class SharedCdcShardTests(unittest.TestCase):
                 pass
 
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         dropped = dataclasses.replace(
             self.table_a,
             columns=tuple(column for column in self.table_a.columns if column.name != "value"),
@@ -1278,7 +1278,7 @@ class SharedCdcShardTests(unittest.TestCase):
 
         reads = []
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
 
         def minimum():
             # Meanwhile, its consumer starts table a over below the shard's read.
@@ -1311,7 +1311,7 @@ class SharedCdcShardTests(unittest.TestCase):
         # tables at held the restart below a newly subscribed table's floor (read again)
         # and, once the log no longer held it, fit_restart evicted that table as well.
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         self.assertIsNotNone(shard.read_position)
         shard.evict(self.id_a)
         self.assertTrue(
@@ -1341,7 +1341,7 @@ class SharedCdcShardTests(unittest.TestCase):
                 pass
 
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         shard.shared_restart = 100  # held back by a transaction still open
         shard.reader_factory = Reader
         with (
@@ -1388,7 +1388,7 @@ class SharedCdcShardTests(unittest.TestCase):
         # minimum (283): its floor held the shard there, and every read failed, for every
         # table, while its flow retried. Its direct read reports it.
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         late = Table.parse(_table(name="late"), "demo")
         shard.subscribe(late.native_identity, late, _capture_descriptor(late), 50, 40)
         self.assertEqual(shard.shared_restart, 40)
@@ -1400,7 +1400,7 @@ class SharedCdcShardTests(unittest.TestCase):
         # Throttled or idle, the shard left its position behind as the log recycled past it:
         # every read was activated there and failed, for good.
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         for identity, table in self._schema_map().items():
             shard.subscribe(identity, table, _capture_descriptor(table), 250, 250)
         self.assertEqual(shard.shared_restart, 106)
@@ -1419,7 +1419,7 @@ class SharedCdcShardTests(unittest.TestCase):
 
     def test_the_last_subscriber_leaving_takes_the_shards_position_with_it(self):
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         shard.evict(self.id_a)
         shard.evict(self.id_b)
         late = Table.parse(_table(name="late"), "demo")
@@ -1430,7 +1430,7 @@ class SharedCdcShardTests(unittest.TestCase):
         # It took the restart, which a table subscribing meanwhile had lowered to its floor:
         # that floor stayed the shard's position after the table went.
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         late = Table.parse(_table(name="late"), "demo")
         shard.subscribe(late.native_identity, late, _capture_descriptor(late), 50, 40)
         shard.ingest([], self._schema_map(), 1, 106, 106)
@@ -1464,7 +1464,7 @@ class SharedCdcShardTests(unittest.TestCase):
             raise Read
 
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         large = informix_module.CommittedTransaction(
             9, 200, 210, 200, tuple({"op": "INSERT", "lsn": 201 + i} for i in range(5))
         )
@@ -1489,7 +1489,7 @@ class SharedCdcShardTests(unittest.TestCase):
         # and taken as authoritative, held a continuous flow where it was for as long as the
         # other did not take its own (a delete reader waiting on a schema change, say).
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         shard.buffer_cap = 1
 
         self.assertIsNone(shard.snapshot(self.id_b, 105))
@@ -1506,7 +1506,7 @@ class SharedCdcShardTests(unittest.TestCase):
         shard = _SharedCdcShard()
         shard.subscribe(self.id_a, self.table_a, _capture_descriptor(self.table_a), 0, 0)
         shard.subscribe(self.id_b, self.table_b, _capture_descriptor(self.table_b), 105, 105)
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         self.assertEqual([tx.tx_id for tx in shard.buffers[self.id_a]], [1])
         self.assertEqual(list(shard.buffers.get(self.id_b, ())), [])
 
@@ -1729,7 +1729,9 @@ class SharedCdcShardTests(unittest.TestCase):
 
     def test_multiplexes_two_tables_to_their_own_buffers(self):
         shard = self._shard_with_two_tables()
-        caught_up = shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        caught_up = shard.ingest(
+            self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106
+        )
         self.assertTrue(caught_up)
         view_a = shard.snapshot(self.id_a, 0)
         view_b = shard.snapshot(self.id_b, 0)
@@ -1802,7 +1804,7 @@ class SharedCdcShardTests(unittest.TestCase):
         # A bounded read tells a scan stopped short from the log reader's end by where the
         # shard's idle read started; a read that did not go idle names no start.
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         self.assertEqual(shard.snapshot(self.id_a, 0).read_start_lsn, 0)
         busy = [record for record in self._two_table_stream() if record["op"] != "TIMEOUT"]
         shard.ingest(busy, self._schema_map(), 1, 106, 105)
@@ -1818,7 +1820,7 @@ class SharedCdcShardTests(unittest.TestCase):
         # one resumes there rather than re-reading the log in between (and swinging back
         # and forth between the two positions as a commit in between moves it on again).
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         self.assertEqual(shard.shared_restart, 106)
 
         shard.ingest([{"op": "TIMEOUT", "lsn": 80}], self._schema_map(), 1, 106, 106)
@@ -1833,7 +1835,7 @@ class SharedCdcShardTests(unittest.TestCase):
         # the second one reads directly, rather than each re-subscribing over the other and
         # both losing the view (and the one behind resetting the buffer every time).
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         filtered = dataclasses.replace(self.table_a, row_filter="id > 1")
         self.assertNotEqual(_schema_fingerprint(filtered), _schema_fingerprint(self.table_a))
 
@@ -1851,7 +1853,7 @@ class SharedCdcShardTests(unittest.TestCase):
         # served by the shard. The shard keeps the first one's, and the other reads
         # directly; a real schema change of the first flow still starts the table over.
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         narrowed = informix_module._apply_column_selection(self.table_a, ("include", ("id",)))
         self.assertNotEqual(_capture_descriptor(narrowed), _capture_descriptor(self.table_a))
 
@@ -1880,7 +1882,7 @@ class SharedCdcShardTests(unittest.TestCase):
 
     def test_snapshot_peeks_without_removing_until_checkpoint_advances(self):
         shard = self._shard_with_two_tables()
-        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0)
+        shard.ingest(self._two_table_stream(), self._schema_map(), 1, 106, 0, safe_restart=106)
         self.assertEqual([tx.tx_id for tx in shard.snapshot(self.id_a, 0).committed], [1])
         # A second poll at the same checkpoint still sees the un-consumed transaction.
         self.assertEqual([tx.tx_id for tx in shard.snapshot(self.id_a, 0).committed], [1])
@@ -1911,7 +1913,7 @@ class SharedCdcShardTests(unittest.TestCase):
                 "row": {"id": 2, "value": "b"},
             },
         ]  # opened, not committed
-        caught_up = shard.ingest(stream, self._schema_map(), 1, 201, 0)
+        caught_up = shard.ingest(stream, self._schema_map(), 1, 201, 0, safe_restart=205)
         self.assertFalse(caught_up)
         self.assertEqual(shard.snapshot(self.id_a, 0).open_begin, 200)
         self.assertIsNone(shard.snapshot(self.id_b, 0).open_begin)
@@ -1970,7 +1972,7 @@ class SharedCdcShardTests(unittest.TestCase):
         # B's history is delivered and only then does B get a view.
         raw = self._tx(3, 610, self.table_b, 700) + self._tx(1, 810, self.table_a, 850)
         raw += self._tx(2, 860, self.table_a, 900) + [{"op": "TIMEOUT", "lsn": 901}]
-        shard.ingest(raw, self._schema_map(), 1, 901, shard.shared_restart)
+        shard.ingest(raw, self._schema_map(), 1, 901, shard.shared_restart, safe_restart=901)
         self.assertEqual([tx.tx_id for tx in shard.snapshot(self.id_b, 600).committed], [3])
         # A's already-delivered transactions were not re-delivered.
         self.assertEqual([tx.tx_id for tx in shard.snapshot(self.id_a, 0).committed], [1, 2])
@@ -1980,7 +1982,14 @@ class SharedCdcShardTests(unittest.TestCase):
     def test_an_idle_read_resumes_where_the_log_reader_stopped(self):
         shard = _SharedCdcShard()
         shard.subscribe(self.id_a, self.table_a, _capture_descriptor(self.table_a), 500, 500)
-        shard.ingest([{"op": "TIMEOUT", "lsn": 700}], {self.id_a: self.table_a}, 1, 900, 500)
+        shard.ingest(
+            [{"op": "TIMEOUT", "lsn": 700}],
+            {self.id_a: self.table_a},
+            1,
+            900,
+            500,
+            safe_restart=700,
+        )
         # Nothing open: the next read starts at 700 rather than rescanning from 500, and
         # consumers learn the log reader is only at 700 of the current 900.
         self.assertEqual(shard.shared_restart, 700)
@@ -1990,7 +1999,7 @@ class SharedCdcShardTests(unittest.TestCase):
             {"op": "BEGIN", "tx_id": 4, "lsn": 710, "table": self.table_a.identity},
             {"op": "TIMEOUT", "lsn": 800},
         ]
-        shard.ingest(open_tx, {self.id_a: self.table_a}, 1, 900, 700)
+        shard.ingest(open_tx, {self.id_a: self.table_a}, 1, 900, 700, safe_restart=800)
         self.assertEqual(shard.shared_restart, 710)  # back to the open BEGIN
         self.assertIsNone(shard.snapshot(self.id_a, 500).reached_lsn)
 
@@ -2288,6 +2297,7 @@ class ShardReadPositionTests(unittest.TestCase):
             1,
             106,
             0,
+            safe_restart=106,
         )
 
         class Stop(BaseException):

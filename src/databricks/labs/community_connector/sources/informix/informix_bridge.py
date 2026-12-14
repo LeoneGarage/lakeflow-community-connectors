@@ -26,6 +26,13 @@ from databricks.labs.community_connector.sources.informix.informix_bridge_reads 
 from databricks.labs.community_connector.sources.informix.informix_bridge_session import (
     _BridgeSessionMixin,
 )
+from databricks.labs.community_connector.sources.informix.informix_frontier import (
+    _NON_DATA_FRONTIER_OPS,
+    CdcReadResult,
+    _note_frontier_hold,
+    _resolve_safe_restart,
+    _sample_bridge_frontier,
+)
 from databricks.labs.community_connector.sources.informix.informix_host_sharing import (
     _column_descriptor,
     _expect_zero,
@@ -56,6 +63,7 @@ from databricks.labs.community_connector.sources.informix.informix_registration 
     _stale_capture_label_error,
 )
 from databricks.labs.community_connector.sources.informix.informix_transactions import (
+    TransactionBuffer,
     _redirect_allowlist,
 )
 from databricks.labs.community_connector.sources.informix.informix_unload import _deep_size
@@ -198,8 +206,8 @@ class PurePythonInformixBridge(
         # steady-state polls and reconnects are never delayed.
         self._startup_jitter_applied = False
 
-    @_serialized_sqli_operation
-    # pylint: disable-next=too-many-branches,too-many-locals,too-many-statements
+    supports_cdc_chunking = True
+
     def read_changes(
         self,
         tables,
@@ -209,17 +217,55 @@ class PurePythonInformixBridge(
         budget=None,
         until=None,
         seconds=None,
+        on_chunk=None,
     ):
+        return self.read_changes_with_frontier(
+            tables,
+            start_lsn,
+            timeout_seconds,
+            max_records,
+            budget=budget,
+            until=until,
+            seconds=seconds,
+            on_chunk=on_chunk,
+        ).records
+
+    @_serialized_sqli_operation
+    # pylint: disable-next=too-many-branches,too-many-locals,too-many-statements
+    def read_changes_with_frontier(
+        self,
+        tables,
+        start_lsn,
+        timeout_seconds,
+        max_records,
+        budget=None,
+        until=None,
+        seconds=None,
+        after=None,
+        pending_frontier=None,
+        on_chunk=None,
+    ) -> CdcReadResult:
         # ``max_records`` is Informix's cap on one read, and the records a poll stops at;
         # ``budget`` raises the latter, for a caller that wants a backlog in one session.
         # Such a caller names where the poll stops sooner: at a commit above ``until``, or
         # after ``seconds``. A table that changes steadily never lets the session go idle,
         # so without them the poll would run until the budget is read. Unlike the budget,
         # these stop it with transactions still open, as a table with writers that overlap
-        # always has: the caller resumes from the oldest of them.
+        # always has: the caller resumes from the oldest of them. When ``on_chunk`` is set,
+        # the session stays open across chunks and yields committed transactions in O(N)
+        # linear time without re-activating until TIMEOUT or ``on_chunk`` returns False.
         budget = budget or max_records
         poll_started = time.monotonic()
         self._ensure_connected()
+        pre_frontier = _sample_bridge_frontier(self)
+        # Reconnect cleanly if probing sysmaster encountered a SQL error and reset SQLI.
+        self._ensure_connected()
+        pending_in = (
+            pending_frontier
+            if pending_frontier is not None
+            else getattr(self, "cdc_pending_frontier", None)
+        )
+        frontiers = [item for item in (pending_in, pre_frontier) if item is not None]
         set_socket_timeout = getattr(self.transport, "set_socket_timeout", None)
         previous_socket_timeout = getattr(self.transport, "socket_timeout", None)
         server_row = self.transport.execute(
@@ -286,14 +332,20 @@ class PurePythonInformixBridge(
             # nothing it could serve and stayed where it was for good. Such a poll reads on
             # until a later commit, or until the log goes idle, a poll bound stopping it as
             # before.
-            after = getattr(self, "cdc_read_after", None)
+            after = after if after is not None else getattr(self, "cdc_read_after", None)
             passed = after is None
             records = []
             budget_records = 0
             halted = False
-            max_seen_begin = start_lsn
-            lookahead = False
-            horizon_reached = False
+            max_non_begin_lsn = 0
+            max_commit_time: int | None = None
+            reached: int | None = None
+            last_lsn = 0
+            safe_restart = start_lsn
+            next_pending = pending_in
+            chunk_buffer = TransactionBuffer() if on_chunk is not None else None
+            chunk_committed: list[Any] = []
+            chunk_flushed_timeout = False
             open_transactions = OpenTransactionRecords()
             max_transaction_records = int(self.options.get("cdc.max.transaction.records", "100000"))
             max_poll_records = int(self.options.get("cdc.max.poll.records", "200000"))
@@ -351,6 +403,12 @@ class PurePythonInformixBridge(
                     for table, live in spill.start(tx_id, begin_lsn, own).items()
                 ]
                 records.extend(marks)
+                if chunk_buffer is not None and tx_id in chunk_buffer.open:
+                    open_tx = chunk_buffer.open[tx_id]
+                    open_tx.records.clear()
+                    open_tx.pending_before = None
+                    for mark in marks:
+                        chunk_buffer.feed(mark)
                 # What is left of its counts: its BEGIN, and the SPILLING records, which
                 # compaction drops with it as it does the transaction's other records.
                 held_popped = held_bytes.pop(tx_id, 0)
@@ -436,14 +494,42 @@ class PurePythonInformixBridge(
                 finished.clear()
                 finished_records = finished_bytes = 0
 
+            def _flush_stream_chunk(is_timeout: bool) -> bool:
+                nonlocal budget_records, safe_restart, next_pending, chunk_flushed_timeout
+                clock_ok = getattr(self, "_frontier_clock_ok", True)
+                safe_restart, next_pending = _resolve_safe_restart(
+                    safe_restart,
+                    max_non_begin_lsn,
+                    max_commit_time,
+                    reached if is_timeout else None,
+                    frontiers,
+                    clock_ok=clock_ok,
+                )
+                _compact_finished(force=True)
+                to_emit = list(chunk_committed)
+                chunk_committed.clear()
+                budget_records = 0
+                if is_timeout:
+                    chunk_flushed_timeout = True
+                return bool(
+                    on_chunk(
+                        to_emit,
+                        chunk_buffer,
+                        is_timeout,
+                        reached if is_timeout else None,
+                        last_lsn,
+                        safe_restart,
+                        next_pending,
+                    )
+                )
+
             # cdc.max.records is a soft boundary: once crossed, finish every
             # transaction already observed so a transaction larger than the
             # native boundary can make progress. An idle open transaction is
             # still bounded by Informix's TIMEOUT control frame.
             while (
-                (budget_records < budget or open_transactions or not passed or lookahead)
+                (on_chunk is not None or budget_records < budget or open_transactions or not passed)
                 and not halted
-                and not horizon_reached
                 and empty_reads < 1
                 and not timed_out
                 and not truncated
@@ -507,6 +593,13 @@ class PurePythonInformixBridge(
                         # condition for this finite poll instead of waiting for
                         # max_records timeout frames.
                         timed_out = True
+                        if "lsn" in record:
+                            reached = int(record["lsn"])
+                    if "lsn" in record:
+                        rec_lsn = int(record["lsn"])
+                        last_lsn = max(last_lsn, rec_lsn)
+                        if record["op"] not in _NON_DATA_FRONTIER_OPS:
+                            max_non_begin_lsn = max(max_non_begin_lsn, rec_lsn)
                     label = record.get("label", record.get("capture_label"))
                     if record["op"] == "METADATA" and label in labels:
                         if label in metadata_labels:
@@ -544,20 +637,28 @@ class PurePythonInformixBridge(
                     spilling = spill is not None and spill.holds(tx_id)
                     if spilling and record["op"] in _DATA_OPS:
                         if spill.add(record):
-                            records.append(
-                                {
-                                    "op": "SPILLING",
-                                    "tx_id": tx_id,
-                                    "lsn": int(record["lsn"]),
-                                    "table": record.get("table"),
-                                }
-                            )
+                            mark = {
+                                "op": "SPILLING",
+                                "tx_id": tx_id,
+                                "lsn": int(record["lsn"]),
+                                "table": record.get("table"),
+                            }
+                            records.append(mark)
+                            if chunk_buffer is not None:
+                                chunk_buffer.feed(mark)
                     else:
                         records.append(record)
                         if "tx_id" in record:
                             tx_records[tx_id] = tx_records.get(tx_id, 0) + 1
                             tx_bytes[tx_id] = tx_bytes.get(tx_id, 0) + size
+                        if chunk_buffer is not None and record["op"] != "COMMIT":
+                            chunk_buffer.feed(record)
                     if record["op"] == "COMMIT":
+                        if record.get("timestamp") is not None:
+                            ts = int(record["timestamp"])
+                            max_commit_time = (
+                                ts if max_commit_time is None else max(max_commit_time, ts)
+                            )
                         # Progress is a commit past the one the poll must read past: those
                         # at or below it were served, and the stream drops them. Counted,
                         # a bound reached on them ended the poll with nothing it could
@@ -573,21 +674,11 @@ class PurePythonInformixBridge(
                     if passed and record["op"] not in {"METADATA", "TIMEOUT"}:
                         budget_records += 1
                     if record["op"] == "BEGIN":
-                        begin_lsn_value = int(record["lsn"])
-                        max_seen_begin = max(max_seen_begin, begin_lsn_value)
                         open_transactions.begin(tx_id)
                         held_bytes.pop(tx_id, None)
-                        begins[tx_id] = begin_lsn_value
+                        begins[tx_id] = int(record["lsn"])
                         # A new transaction under a reused ID: only its BEGIN so far.
                         tx_records[tx_id], tx_bytes[tx_id] = 1, size
-                        if lookahead and begin_lsn_value > start_lsn:
-                            # We already finished at least one transaction past ``after``
-                            # and stayed open only so the restart horizon could advance
-                            # past ``start_lsn``. Recording this BEGIN puts it into
-                            # buffer.open (bounding restart safely) without reading the
-                            # new transaction's body in this poll.
-                            horizon_reached = True
-                            break
                     elif record["op"] in _DATA_OPS and not spilling:
                         open_transactions.append(tx_id, int(record["lsn"]))
                         if spill is not None and open_transactions.held(tx_id) > spill.threshold:
@@ -609,9 +700,17 @@ class PurePythonInformixBridge(
                             pages = spill.finish(tx_id, int(record["lsn"]))
                             records[-1:-1] = pages
                             held += len(pages)
+                            if chunk_buffer is not None:
+                                for page in pages:
+                                    chunk_buffer.feed(page)
+                        if chunk_buffer is not None and record["op"] == "COMMIT":
+                            done = chunk_buffer.feed(record)
+                            if done is not None:
+                                chunk_committed.append(done)
                         # A spilled transaction finishes the same way: nobody uses it.
                         if begin is not None and (
-                            record["op"] == "ROLLBACK"
+                            chunk_buffer is not None
+                            or record["op"] == "ROLLBACK"
                             or (after is not None and int(record["lsn"]) <= after)
                         ):
                             finished.add((tx_id, begin))
@@ -637,34 +736,58 @@ class PurePythonInformixBridge(
                         # As far as the caller asked: what follows is the next poll's.
                         break
                 halted = halted or (
-                    seconds is not None and time.monotonic() - poll_started > seconds
+                    passed and seconds is not None and time.monotonic() - poll_started > seconds
                 )
-                if (
-                    budget_records >= budget
-                    and passed
-                    and not open_transactions
-                    and not (halted or timed_out or truncated or horizon_reached)
-                    and max_seen_begin <= start_lsn
-                ):
-                    # Every committed transaction in this poll began at or below start_lsn
-                    # (e.g. a single large transaction starting at start_lsn), so closing
-                    # without TIMEOUT would pin the restart horizon back at start_lsn and
-                    # re-read it whole on the next poll. Read ahead to the next BEGIN past
-                    # start_lsn (or TIMEOUT).
-                    lookahead = True
+                if on_chunk is not None:
+                    if timed_out:
+                        _flush_stream_chunk(True)
+                    elif (
+                        budget_records >= budget
+                        and passed
+                        and chunk_committed
+                        and not (halted or truncated)
+                    ):
+                        if not _flush_stream_chunk(False):
+                            halted = True
+            safe_restart, next_pending = _resolve_safe_restart(
+                safe_restart,
+                max_non_begin_lsn,
+                max_commit_time,
+                reached if timed_out else None,
+                frontiers,
+                clock_ok=getattr(self, "_frontier_clock_ok", True),
+            )
+            if (
+                on_chunk is not None
+                and not chunk_flushed_timeout
+                and (chunk_committed or timed_out)
+            ):
+                _flush_stream_chunk(timed_out)
+            self.last_safe_restart = safe_restart
+            self.last_pending_frontier = next_pending
+            _note_frontier_hold(
+                self.__dict__.setdefault("_frontier_hold_tracker", {}),
+                start_lsn,
+                safe_restart,
+                pre_frontier,
+            )
             # A poll that reached cdc.max.records with every transaction complete stops on
             # purpose, so its last cdc.read.bytes read can end inside the next record. Like a
             # truncated poll, it leaves that partial frame for the next poll, which
             # replays from the last complete transaction.
-            stopped_at_budget = horizon_reached or (
-                budget_records >= budget and not open_transactions and passed
+            stopped_at_budget = (budget_records >= budget and not open_transactions and passed) or (
+                on_chunk is not None and halted
             )
             if parser.buffered_bytes and not (
                 timed_out or truncated or stopped_at_budget or halted
             ):
                 # 59: CDC read ended with an incomplete native frame
                 raise InformixError(_m(59))
-            return records
+            return CdcReadResult(
+                records=records,
+                safe_restart=safe_restart,
+                pending_frontier=next_pending,
+            )
         except BaseException as error:
             active_error = error
             raise

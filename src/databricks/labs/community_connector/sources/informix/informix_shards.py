@@ -16,6 +16,11 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator
 
+from databricks.labs.community_connector.sources.informix.informix_frontier import (
+    FrontierSample,
+    _shard_publish_batch,
+    _shard_run_read,
+)
 from databricks.labs.community_connector.sources.informix.informix_options import (
     _DEFAULT_CDC_MAX_RECORDS,
     _DEFAULT_SHARED_CDC_BUFFER,
@@ -112,8 +117,10 @@ class _SharedCdcSnapshot:
     # shown so far, or None: one can still hold changes to this table it hasn't read yet,
     # so a checkpoint's restart stays at or below it (see _read_stream_batch).
     open_floor: int | None = None
-    # Lower bound on a safe restart position: min(open_floor, unseen_begin_floor).
+    # Lower bound on a safe restart position: min(open_floor, frontier safe_restart).
     restart_floor: int | None = None
+    # Advisory uncovered server frontier ``(safe_lsn, upper_lsn)`` carried for quiet tables.
+    pending_frontier: tuple[int, int] | None = None
 
 
 def _table_id(table: Table) -> int | None:
@@ -271,21 +278,6 @@ def _schema_fingerprint(table: Table) -> str:
     return hashlib.sha256(repr(parts).encode("utf-8")).hexdigest()
 
 
-def _unseen_begin_floor(records, read_start: int, timed_out: bool) -> int | None:
-    # Docstring: Lower bound on the BEGIN LSN of any transaction Informix has not yet
-    # delivered when a poll ends without TIMEOUT, or None once TIMEOUT proved none is left.
-    #
-    # Informix orders BEGINTX and COMMTX only among themselves: a poll ended mid-backlog
-    # (cdc.max.records or a poll bound) after COMMIT C can still have an unseen transaction
-    # whose BEGIN and early DML lie between the highest BEGIN seen and C. Never advance a
-    # restart position past that horizon without a TIMEOUT.
-
-    if timed_out:
-        return None
-    seen = max((_lsn(record) for record in records if _operation(record) == "BEGIN"), default=None)
-    return read_start if seen is None else max(read_start, seen)
-
-
 class _ShardBuffer(deque):
     # Docstring: A table's buffered transactions, with the change records they hold counted
     # (at least one each), for cdc.shared.buffer.max.records.
@@ -361,6 +353,7 @@ class _SharedCdcShard:
         # the commits its buffer holds (see ingest).
         self.open_floors: dict[str, int | None] = {}
         self.restart_floors: dict[str, int | None] = {}
+        self.pending_frontier: FrontierSample | None = None
         self.ready = False
         # daemon configuration, set by the first subscriber
         self.reader_factory: Callable[[], Any] | None = None
@@ -594,8 +587,12 @@ class _SharedCdcShard:
                 return None
             # Drop durably-consumed transactions; keep the rest (peek, don't pop) so a
             # poll that consumes only part of its budget re-serves the remainder.
+            popped = False
             while buf and buf[0].commit_lsn <= checkpoint_commit_lsn:
                 buf.popleft()
+                popped = True
+            if popped and not self.throttled_locked():
+                self.condition.notify_all()
             reach = (self.read_reach, self.reached_lsn, self.read_start_lsn)
             if not buf and max([0, *(lsn for lsn in reach if lsn is not None)]) < int(
                 checkpoint_commit_lsn
@@ -627,6 +624,11 @@ class _SharedCdcShard:
                 read_start_lsn=self.read_start_lsn if caught_up else None,
                 open_floor=self.open_floors.get(identity),
                 restart_floor=self.restart_floors.get(identity),
+                pending_frontier=(
+                    None
+                    if self.pending_frontier is None
+                    else (self.pending_frontier.safe_lsn, self.pending_frontier.upper_lsn)
+                ),
             )
 
     def throttled_locked(self) -> bool:
@@ -714,13 +716,12 @@ class _SharedCdcShard:
             return self.shared_restart
 
     def _note_open_state(
-        self, raw, buffer, schema_map, stale, global_open, restart_floor=None
+        self, last: int | None, buffer, schema_map, stale, global_open, restart_floor=None
     ) -> None:
         # Docstring: Record, for each table the read took to its commits, the transactions
         # it saw open: the BEGIN of each that showed the table a change, and the read's
         # floor (see ingest). Called under the shard's condition.
 
-        last = max((int(record["lsn"]) for record in raw if "lsn" in record), default=None)
         for identity, sub in self.subscribers.items():
             if (
                 identity not in schema_map
@@ -768,125 +769,80 @@ class _SharedCdcShard:
         captures=None,
         after=None,
         generations=None,
+        safe_restart=None,
+        pending_frontier=None,
     ):
         # Docstring: Assemble one read's records into transactions, fan them out per table, and
         # publish the coherent snapshot. Returns whether the shard is caught up.
-        #
-        # ``schema_map`` names the tables the read captured and ``read_start`` the LSN
-        # it was activated at; together they record which subscribers it covered.
-        # ``captures`` maps each to the capture the read used: a subscriber that has
-        # re-subscribed with another since gets nothing from this read.
 
         buffer = TransactionBuffer()
         committed = []
         timed_out = False
         reached = None
+        last_lsn = 0
         for record in raw:
+            if "lsn" in record:
+                last_lsn = max(last_lsn, int(record["lsn"]))
             if _operation(record) == "TIMEOUT":
                 timed_out = True
                 reached = _lsn(record)
             done = buffer.feed(record)
             if done is not None:
                 committed.append(done)
-        committed.sort(key=lambda tx: (tx.commit_lsn, tx.tx_id))
-        with self.condition:
-            stale = {
-                identity
-                for identity, capture in (captures or {}).items()
-                if (self.subscribers.get(identity) or {}).get("capture") != capture
-            }
-            # Started over or evicted since the read began (``generations``, see there).
-            stale |= {
-                identity
-                for identity, generation in (generations or {}).items()
-                if self.generations.get(identity, 0) != generation
-            }
-            # A subscriber started over (or joined) while this read was in flight, with a
-            # floor below where the read began, gets nothing from it: a partial delivery
-            # would move its cursor past the transactions the covering read must add.
-            stale |= {
-                identity
-                for identity, sub in self.subscribers.items()
-                if not self._covered(sub) and read_start > sub["floor"]
-            }
-            # The read left out what committed at or below ``after`` (read_after): a table
-            # started over since, now short of it, needs those, and gets none of this read.
-            # Offered the rest, and covered, it lost them for good.
-            if after is not None:
-                stale |= {
-                    identity
-                    for identity, sub in self.subscribers.items()
-                    if max(self.examined.get(identity, 0), int(sub["checkpoint"])) < after
-                }
-            self._offer_locked(committed, schema_map, stale)
-            # A subscriber is covered once a read that captured it was activated at or
-            # below its floor: from then on its buffer holds everything above the floor.
-            for identity in schema_map:
-                entry = self.subscribers.get(identity)
-                if entry is None or identity in stale:
-                    continue
-                previous = entry.get("covered_from")
-                entry["covered_from"] = (
-                    read_start if previous is None else min(previous, read_start)
-                )
-            # Resume the next read from the oldest open BEGIN so open transactions are
-            # recaptured; per-table cursors above dedup the resulting re-delivery. Without
-            # TIMEOUT, also never advance past the highest BEGIN seen (clamped at
-            # read_start), since an unseen concurrent transaction can still hold changes
-            # below the last COMMIT and down to that BEGIN.
-            global_open = min((item.begin_lsn for item in buffer.open.values()), default=None)
-            horizon = _unseen_begin_floor(raw, read_start, timed_out)
-            restart_floor = min((v for v in (global_open, horizon) if v is not None), default=None)
-            if global_open is not None:
-                advanced = global_open
-            elif timed_out and reached is not None:
-                # Idle with nothing open: everything the shard captures up to where the
-                # log reader stopped has been delivered, so resume from there. Resuming
-                # from the last commit instead rescans the same stretch of a busy log on
-                # every poll and can time out before ever passing it. A position held back
-                # short of where the read started (a quiet log, see _shared_cdc_snapshot)
-                # resumes from the start: the read had nothing to deliver short of it.
-                advanced = max(
-                    read_start, reached, committed[-1].commit_lsn if committed else reached
-                )
-            elif committed:
-                advanced = committed[-1].commit_lsn
-            else:
-                # Nothing read: on from where the read started. The restart, which a table
-                # subscribing meanwhile lowered to its floor, stayed the position after it.
-                advanced = read_start
-            if horizon is not None:
-                advanced = min(advanced, horizon)
-            # Never advance past the floor of a table this read did not cover. A
-            # subscriber that joined (or re-joined after TTL eviction) while the read
-            # was in flight lowered shared_restart to its floor; overwriting that here
-            # left its log between the floor and this read's end unread forever, and
-            # its first view then skipped that range silently.
-            self.read_position = advanced
-            # The same rule as every other change of the restart: with no covered subscriber
-            # left, the read's position is no one's (see _recompute_restart_locked).
-            self._recompute_restart_locked()
-            # Where this read's scan got to, for the reach check in snapshot: the open
-            # transactions pin read_position to their oldest BEGIN, below where the scan went.
-            last_lsn = max((int(record["lsn"]) for record in raw if "lsn" in record), default=0)
-            self.read_reach = max(
-                read_start, reached or 0, last_lsn, committed[-1].commit_lsn if committed else 0
-            )
-            self._note_open_state(raw, buffer, schema_map, stale, global_open, restart_floor)
-            self.schema = dict(schema_map)
-            self.min_lsn = min_lsn
-            # current_lsn was sampled before the read, which can then reach further, into the
-            # next logical log: a view must not report a log position older than the commits
-            # it hands out, or a consumer that took them reads as being ahead of the log.
-            self.current_lsn = max(
-                current_lsn, reached or 0, committed[-1].commit_lsn if committed else 0
-            )
-            self.caught_up = timed_out and not buffer.open
-            self.reached_lsn = reached if self.caught_up else None
-            self.read_start_lsn = read_start if self.caught_up else None
-            self.ready = True
-            self.condition.notify_all()
-        return self.caught_up
+        return self.ingest_chunk(
+            committed,
+            buffer,
+            schema_map,
+            min_lsn,
+            current_lsn,
+            read_start,
+            captures=captures,
+            after=after,
+            generations=generations,
+            timed_out=timed_out,
+            reached=reached,
+            last_lsn=last_lsn or None,
+            safe_restart=safe_restart,
+            pending_frontier=pending_frontier,
+        )
+
+    def ingest_chunk(
+        self,
+        committed,
+        buffer,
+        schema_map,
+        min_lsn,
+        current_lsn,
+        read_start,
+        *,
+        captures=None,
+        after=None,
+        generations=None,
+        timed_out=False,
+        reached=None,
+        last_lsn=None,
+        safe_restart=None,
+        pending_frontier=None,
+    ):
+        # Docstring: Publish one assembled batch (or streaming chunk) into the shard.
+
+        return _shard_publish_batch(
+            self,
+            committed,
+            buffer,
+            schema_map,
+            min_lsn,
+            current_lsn,
+            read_start,
+            captures=captures,
+            after=after,
+            generations=generations,
+            timed_out=timed_out,
+            reached=reached,
+            last_lsn=last_lsn,
+            safe_restart=safe_restart,
+            pending_frontier=pending_frontier,
+        )
 
     def _offer_locked(self, committed, schema_map, stale) -> None:
         # Docstring: Hand each table the read captured its transactions past its cursor,
@@ -1208,23 +1164,18 @@ def _run_shared_cdc_shard(shard: _SharedCdcShard, key: tuple | None = None) -> N
                         shard.condition.wait(timeout=_SHARED_CDC_IDLE_POLL_SECONDS)
                     continue
                 captures = {identity: subscribers[identity]["capture"] for identity in schema_map}
-                raw = reader._read_changes_with_reconnect(
-                    list(captures.values()),
-                    restart,
-                    shard.timeout_seconds,
-                    shard.max_records,
-                    table=subscribers[next(iter(schema_map))]["table"],
-                    after=after,
-                )
-                caught_up = shard.ingest(
-                    raw,
+                caught_up = _shard_run_read(
+                    shard,
+                    reader,
+                    subscribers,
                     schema_map,
                     min_lsn,
                     current_lsn,
                     restart,
                     captures,
-                    after=after,
-                    generations=generations,
+                    after,
+                    generations,
+                    _SNAPSHOT_SCHEMA_REFRESH_INTERVAL_SECONDS,
                 )
             except Exception as error:  # noqa: BLE001 - surfaced by degrading to direct reads
                 # 155: Shared CDC shard read failed; consumers fall back to direct reads until it
@@ -1417,10 +1368,13 @@ def _wire_view(view: "_SharedCdcSnapshot") -> dict[str, Any]:
         "read_start_lsn": view.read_start_lsn,
         "open_floor": view.open_floor,
         "restart_floor": view.restart_floor,
+        "pending_frontier": view.pending_frontier,
     }
 
 
 def _unwire_view(data: dict[str, Any]) -> "_SharedCdcSnapshot":
+    raw_pf = data.get("pending_frontier")
+    pending = (int(raw_pf[0]), int(raw_pf[1])) if raw_pf else None
     return _SharedCdcSnapshot(
         table=_unwire_table(data["table"]),
         fingerprint=data["fingerprint"],
@@ -1433,6 +1387,7 @@ def _unwire_view(data: dict[str, Any]) -> "_SharedCdcSnapshot":
         read_start_lsn=data.get("read_start_lsn"),
         open_floor=data.get("open_floor", data["open_begin"]),
         restart_floor=data.get("restart_floor", data.get("open_floor", data["open_begin"])),
+        pending_frontier=pending,
     )
 
 

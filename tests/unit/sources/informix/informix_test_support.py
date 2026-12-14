@@ -261,6 +261,16 @@ def _table(owner="app", name="orders", cdc=True, primary_keys=("id",)):
     }
 
 
+def _fake_safe_restart(start_lsn: int, records) -> int:
+    # A FakeBridge poll that ended on TIMEOUT had no invisible uncaptured transactions, so
+    # it explicitly reports its reached/max LSN as safe_restart; a non-TIMEOUT poll stays
+    # at start_lsn (fail closed).
+    reached = [int(r["lsn"]) for r in records if r.get("op") == "TIMEOUT" and "lsn" in r]
+    if not reached:
+        return start_lsn
+    return max([start_lsn, *reached, *(int(r["lsn"]) for r in records if "lsn" in r)])
+
+
 class FakeBridge:
     def __init__(self):
         self.tables = [_table(), _table("sysadmin", "jobs"), _table(name="audit")]
@@ -456,6 +466,46 @@ class FakeBridge:
     def read_changes(self, tables, start_lsn, timeout_seconds, max_records):
         self.change_reads.append((tables, start_lsn))
         return list(self.changes)
+
+    def read_changes_with_frontier(
+        self,
+        tables,
+        start_lsn,
+        timeout_seconds,
+        max_records,
+        *,
+        budget=None,
+        until=None,
+        seconds=None,
+        after=None,
+        pending_frontier=None,
+        on_chunk=None,
+    ):
+        del pending_frontier, on_chunk
+        self.cdc_read_after = after
+        try:
+            import inspect
+
+            params = (
+                {}
+                if isinstance(self.read_changes, mock.Mock)
+                else inspect.signature(self.read_changes).parameters
+            )
+            has_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            extra = {
+                name: value
+                for name, value in (("budget", budget), ("until", until), ("seconds", seconds))
+                if value is not None and (has_kwargs or name in params)
+            }
+            records = self.read_changes(tables, start_lsn, timeout_seconds, max_records, **extra)
+        finally:
+            self.cdc_read_after = None
+        safe = (
+            self.explicit_safe_restart
+            if hasattr(self, "explicit_safe_restart")
+            else _fake_safe_restart(start_lsn, records)
+        )
+        return informix_module.CdcReadResult(records=records, safe_restart=safe)
 
     def release_connection(self):
         self.released_connections += 1
@@ -904,13 +954,15 @@ class _IndexScanSource:
         # A backlog: the poll fills its budget and goes on in the next one. It stops only
         # where no transaction it has read is open, as a poll past its budget reads on
         # until then.
+        after = getattr(self, "cdc_read_after", None)
         take, open_now = self.random.randint(1, 4), set()
         for at, record in enumerate(records[:-1]):
             if record["op"] == "BEGIN":
                 open_now.add(record["tx_id"])
             elif record["op"] == "COMMIT":
                 open_now.discard(record["tx_id"])
-                take -= 1
+                if after is None or record["lsn"] > after:
+                    take -= 1
                 if take <= 0 and not open_now and not self.pending:
                     return records[: at + 1]
         # An idle session reports the last checkpoint's position; one happens here, unless

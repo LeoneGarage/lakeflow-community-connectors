@@ -2668,6 +2668,7 @@ class ReaderContractTests(LakeflowContractCase):
             {"op": "BEGIN", "tx_id": 7, "lsn": 124},
             {"op": "DELETE", "tx_id": 7, "lsn": 125, "row": {"id": 1, "value": "a"}},
             {"op": "COMMIT", "tx_id": 7, "lsn": 126},
+            {"op": "TIMEOUT", "lsn": 126},
         ]
         _, ahead = later.read_table_deletes("app.orders", seeded, options)
         self.assertEqual((ahead["commit_lsn"], ahead["floor_seed"]), ("126", seeded["floor_seed"]))

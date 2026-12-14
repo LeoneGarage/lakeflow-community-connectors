@@ -1020,6 +1020,7 @@ class StreamRestartContractTests(LakeflowContractCase):
             200,
             floor,
             {identity: capture},
+            safe_restart=170,
         )
         return shard
 
@@ -1277,7 +1278,8 @@ class StreamRestartContractTests(LakeflowContractCase):
             ends.append(nxt)
             current = nxt
         self.assertEqual(direct_rows, [1, 2, 3, 4, 5, 6])
-        self.assertEqual((ends[0]["commit_lsn"], ends[0]["begin_lsn"]), ("180", "110"))
+        # Without a proven server frontier (no TIMEOUT), restart stays at activation (90).
+        self.assertEqual((ends[0]["commit_lsn"], ends[0]["begin_lsn"]), ("180", "90"))
 
         # Shared shard path: multiple internal daemon polls before Spark consumes one batch
         # (reproducing non-boundary losses inside a single Spark micro-batch).
@@ -1511,38 +1513,32 @@ class StreamPollPastCheckpointTests(unittest.TestCase):
             [102, 105, 108, 111, 114],
         )
 
-    def test_single_large_tx_at_start_lsn_reads_ahead_past_start_lsn(self):
-        # A single transaction starting at start_lsn=100 exceeds cdc.max.records=3. Without
-        # lookahead, closing at its COMMIT would pin unseen_begin_floor at 100 and force the
-        # next poll to re-read the entire transaction. Lookahead reads just to the next
-        # BEGIN > 100 (on a busy stream) or TIMEOUT (on an idle stream).
-        big_tx = [
-            {"op": "BEGIN", "tx_id": 1, "lsn": 100},
-            {"op": "INSERT", "tx_id": 1, "lsn": 101, "row": {"id": 1}},
-            {"op": "INSERT", "tx_id": 1, "lsn": 102, "row": {"id": 2}},
-            {"op": "INSERT", "tx_id": 1, "lsn": 103, "row": {"id": 3}},
-            {"op": "COMMIT", "tx_id": 1, "lsn": 110},
-        ]
-        busy = big_tx + [
-            {"op": "BEGIN", "tx_id": 2, "lsn": 120},
-            {"op": "INSERT", "tx_id": 2, "lsn": 121, "row": {"id": 4}},
-            {"op": "COMMIT", "tx_id": 2, "lsn": 125},
-        ]
-        idle = big_tx + [{"op": "TIMEOUT", "lsn": 150}]
-
-        busy_out = self._poll(busy, max_records=3, start_lsn=100)
-        idle_out = self._poll(idle, max_records=3, start_lsn=100)
-
-        self.assertEqual(
-            [(r["op"], r["lsn"]) for r in busy_out][-2:],
-            [("COMMIT", 110), ("BEGIN", 120)],
-        )
-        self.assertEqual(informix_module._unseen_begin_floor(busy_out, 100, False), 120)
-        self.assertEqual(
-            [(r["op"], r["lsn"]) for r in idle_out][-2:],
-            [("COMMIT", 110), ("TIMEOUT", 150)],
-        )
-        self.assertIsNone(informix_module._unseen_begin_floor(idle_out, 100, True))
+    def test_seconds_limit_does_not_halt_a_poll_before_passing_after(self):
+        # Index-scan followers set both ``after`` and ``seconds``. If ``seconds`` halted the
+        # poll while still replaying already-served commits <= after, the follower would
+        # make zero progress and time out with error 435.
+        records = []
+        for tx_id, lsn in ((1, 100), (2, 103), (3, 106), (4, 109)):
+            records += [
+                {"op": "BEGIN", "tx_id": tx_id, "lsn": lsn},
+                {"op": "INSERT", "tx_id": tx_id, "lsn": lsn + 1, "row": {"id": tx_id}},
+                {"op": "COMMIT", "tx_id": tx_id, "lsn": lsn + 2},
+            ]
+        bridge = object.__new__(PurePythonInformixBridge)
+        bridge.options = {}
+        bridge.transport = FakeCdcTransport([[record] for record in records])
+        bridge.cdc_spill = None
+        bridge.cdc_read_after = 105
+        ticks = iter([float(i) for i in range(1, 50)])
+        with (
+            mock.patch.object(informix_module, "CdcFrameParser", RecordParser),
+            mock.patch.object(
+                informix_module, "decode_frame", side_effect=lambda frame, labels, **_: dict(frame)
+            ),
+            mock.patch.object(informix_module.time, "monotonic", side_effect=lambda: next(ticks)),
+        ):
+            out = bridge.read_changes([], 90, 1, 10, seconds=0.5)
+        self.assertEqual([r["lsn"] for r in out if r["op"] == "COMMIT"], [102, 105, 108])
 
 
 class SnapshotReconnectTests(unittest.TestCase):

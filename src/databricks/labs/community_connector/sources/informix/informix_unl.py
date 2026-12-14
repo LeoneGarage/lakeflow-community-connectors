@@ -19,6 +19,10 @@ from databricks.labs.community_connector.sources.informix.informix_filters impor
     _snapshot_filter,
     _snapshot_predicate,
 )
+from databricks.labs.community_connector.sources.informix.informix_frontier import (
+    CdcReadResult,
+    _reconnectable_cdc_read,
+)
 from databricks.labs.community_connector.sources.informix.informix_host_sharing import (
     _capture_descriptor,
     _client_encoding,
@@ -35,9 +39,6 @@ from databricks.labs.community_connector.sources.informix.informix_offsets impor
     _validated_offset,
 )
 from databricks.labs.community_connector.sources.informix.informix_options import (
-    _CDC_RECONNECT_BASE_SECONDS,
-    _CDC_RECONNECT_MAX_RETRIES,
-    _CDC_RECONNECT_MAX_SECONDS,
     _HANDOFF_CHANNEL_DELETE,
     _HANDOFF_KEYED,
     _REPLAY_INITIAL_END_OPTION,
@@ -88,10 +89,6 @@ from databricks.labs.community_connector.sources.informix.informix_unload import
 from databricks.labs.community_connector.sources.informix.lakebase_workspace import (
     StagingTokenUnavailable,
     WorkspaceHttpError,
-)
-from databricks.labs.community_connector.sources.informix.sqli_codec import (
-    SqliProtocolError,
-    reconnectable_error,
 )
 
 # 9999-12-31T23:59:59Z, the last second a commit-time timestamp holds.
@@ -1427,10 +1424,21 @@ class _UnlMixin:
         )
 
     # pylint: disable-next=too-many-arguments
-    def _read_changes_with_reconnect(
-        self, captures, restart, timeout_seconds, max_records, *, table: Table, after=None
-    ):
-        # Docstring: Run one bounded CDC poll, retrying in place on a mid-read drop.
+    def _read_cdc_with_reconnect(
+        self,
+        captures,
+        restart,
+        timeout_seconds,
+        max_records,
+        *,
+        table: Table,
+        after=None,
+        pending_frontier=None,
+        budget=None,
+        on_chunk=None,
+    ) -> CdcReadResult:
+        # Docstring: Run one bounded CDC poll (or chunked stream), retrying in place on a
+        # mid-read drop and returning ``CdcReadResult``.
         #
         # A connection dropped during ``read_changes`` raises ``SqliProtocolError``
         # (e.g. ``SQ_LODATA server/ISAM error -1`` when the socket dies mid-poll).
@@ -1453,47 +1461,24 @@ class _UnlMixin:
         # ``after`` is the commit a stream's poll must read past (its checkpoint's), or
         # None: the bridge reads on past cdc.max.records until it has (see read_changes).
 
-        attempt = 0
-        while True:
-            # A fresh spill each attempt: a retried read writes its transactions' pages again.
-            self._bridge.cdc_spill = self._cdc_spill(captures)
-            self._bridge.cdc_read_after = after
-            try:
-                return self._bridge.read_changes(captures, restart, timeout_seconds, max_records)
-            except ConnectionCapacityUnavailable:
-                raise
-            # A reconnect that failed while the network or the listener recovers, too.
-            except (SqliProtocolError, OSError) as error:
-                if not reconnectable_error(error):
-                    raise
-                lease_lost = getattr(self._bridge, "_connection_lease_lost", None)
-                if lease_lost is not None and lease_lost.is_set():
-                    # The drop is a deliberate lease-loss shutdown, not a blip.
-                    raise
-                if attempt >= _CDC_RECONNECT_MAX_RETRIES:
-                    raise
-                delay = min(
-                    _CDC_RECONNECT_BASE_SECONDS * (2**attempt),
-                    _CDC_RECONNECT_MAX_SECONDS,
-                )
-                # 277: Informix CDC poll for '{}' lost its connection ({}); resetting the transport
-                # and retrying the same read (attempt {}/{}) after {:.1f}s
-                logging.getLogger(__name__).warning(
-                    _m(
-                        277,
-                        table.exposed_name,
-                        error,
-                        attempt + 1,
-                        _CDC_RECONNECT_MAX_RETRIES,
-                        delay,
-                    ),
-                    exc_info=True,
-                )
-                reset = getattr(self._bridge, "reset_transport", None)
-                if reset is not None:
-                    reset()
-                time.sleep(delay)
-                attempt += 1
-            finally:
-                self._bridge.cdc_spill = None
-                self._bridge.cdc_read_after = None
+        return _reconnectable_cdc_read(
+            self,
+            captures,
+            restart,
+            timeout_seconds,
+            max_records,
+            table=table,
+            capacity_error_type=ConnectionCapacityUnavailable,
+            after=after,
+            pending_frontier=pending_frontier,
+            budget=budget,
+            on_chunk=on_chunk,
+        )
+
+    # pylint: disable-next=too-many-arguments
+    def _read_changes_with_reconnect(
+        self, captures, restart, timeout_seconds, max_records, *, table: Table, after=None
+    ):
+        return self._read_cdc_with_reconnect(
+            captures, restart, timeout_seconds, max_records, table=table, after=after
+        ).records

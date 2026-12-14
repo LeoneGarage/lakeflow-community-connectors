@@ -635,6 +635,7 @@ class _ScanReads:
             "current_utc_time",
             "key_rows",
             "read_changes",
+            "read_changes_with_frontier",
             "rows_by_values",
             "snapshot_chunk",
         }

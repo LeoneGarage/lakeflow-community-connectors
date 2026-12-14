@@ -16,6 +16,12 @@ from typing import Any, Callable, Sequence
 from databricks.labs.community_connector.sources.informix.informix_bridge import (
     PurePythonInformixBridge,
 )
+from databricks.labs.community_connector.sources.informix.informix_frontier import (
+    _cap_restart,
+    _direct_stream_read,
+    _shared_view_floors,
+    _with_frontier,
+)
 from databricks.labs.community_connector.sources.informix.informix_host_sharing import (
     _capture_descriptor,
     _database_encoding,
@@ -89,7 +95,6 @@ from databricks.labs.community_connector.sources.informix.informix_shards import
     _shared_cdc_mode,
     _shared_cdc_shard,
     _SpilledRows,
-    _unseen_begin_floor,
 )
 from databricks.labs.community_connector.sources.informix.informix_table_rows import (
     _landing_records,
@@ -1153,6 +1158,7 @@ class _StreamMixin:
         past_step = projection_schema_transition and (
             _schema_fingerprint(capture_table) != fingerprint
         )
+        next_pending = None
         if shared_view is not None:
             # The daemon already assembled and fanned out this shard's transactions and
             # re-validated the schema; take them as-is (no Informix I/O, no re-fetch).
@@ -1162,11 +1168,7 @@ class _StreamMixin:
                 shared_view.open_begin,
                 shared_view.reached_lsn,
             )
-            # A shard's open BEGIN is this table's; its restart floor is every table's.
-            open_floor = shared_view.open_floor
-            restart_floor = (
-                open_floor if shared_view.restart_floor is None else shared_view.restart_floor
-            )
+            open_floor, restart_floor, next_pending = _shared_view_floors(shared_view)
         elif (past_step and replay_stop is None) or (
             replay_stop is not None and replay_stop <= int(checkpoint["commit_lsn"])
         ):
@@ -1184,27 +1186,21 @@ class _StreamMixin:
             # A replay of a step that read changes reads its committed range, every change
             # of which was committed while the step's generation was live. It captures with
             # the live layout, which spans the ALTERs since, and is shaped by it below.
-            raw_records = self._read_changes_with_reconnect(
-                [
-                    _capture_descriptor(
-                        table if past_step else capture_table, _database_encoding(self.options)
-                    )
-                ],
-                restart,
-                self._table_int_option(options, "cdc.timeout", 5, minimum=1),
-                self._table_int_option(
-                    options, "cdc.max.records", _DEFAULT_CDC_MAX_RECORDS, minimum=1, maximum=256
+            raw_records, safe_restart, next_pending = _direct_stream_read(
+                self,
+                _capture_descriptor(
+                    table if past_step else capture_table, _database_encoding(self.options)
                 ),
-                table=table,
-                # Read past what the checkpoint already served (see read_changes).
-                after=int(checkpoint["commit_lsn"]),
+                table,
+                restart,
+                options,
+                max_rows,
+                checkpoint,
             )
             table = self._refresh_table_schema(table, fingerprint)
             committed, caught_up, open_begin, reached = _transaction_batch(raw_records)
-            # Without TIMEOUT, cap restart at the highest BEGIN seen (see _unseen_begin_floor).
             open_floor = open_begin
-            horizon = _unseen_begin_floor(raw_records, restart, reached is not None)
-            restart_floor = min((v for v in (open_floor, horizon) if v is not None), default=None)
+            restart_floor = _cap_restart(open_floor, safe_restart)
         recovered = self._drop_scanned_changes(
             table, checkpoint, options, _recover(committed, checkpoint), reached
         )
@@ -1433,10 +1429,11 @@ class _StreamMixin:
                 and min(reached, quiet_bound) > int(end["commit_lsn"])
             ):
                 quiet = min(reached, quiet_bound)
+                quiet_begin = quiet if restart_floor is None else min(quiet, restart_floor)
                 end = _offset(
                     quiet,
                     quiet,
-                    quiet,
+                    quiet_begin,
                     None,
                     "stream",
                     capture_table,
@@ -1460,10 +1457,13 @@ class _StreamMixin:
             if (open_floor is None or open_floor >= replay_stop) and replay_stop > int(
                 end["commit_lsn"]
             ):
+                replay_begin = (
+                    replay_stop if restart_floor is None else min(replay_stop, restart_floor)
+                )
                 end = _offset(
                     replay_stop,
                     replay_stop,
-                    replay_stop,
+                    replay_begin,
                     None,
                     "stream",
                     capture_table,
@@ -1494,4 +1494,6 @@ class _StreamMixin:
                     raise InformixError(_m(493, table.exposed_name))
             end = {**end, "incremental": {**copy, "windows": windows}}
         end = _with_backlog_streak(end, start, row_budget_reached)
+        if end != start:
+            end = _with_frontier(end, next_pending)
         return iter(output), end

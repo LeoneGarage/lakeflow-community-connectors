@@ -6020,6 +6020,7 @@ def register_lakeflow_source(spark):
                 "current_utc_time",
                 "key_rows",
                 "read_changes",
+                "read_changes_with_frontier",
                 "rows_by_values",
                 "snapshot_chunk",
             }
@@ -11540,6 +11541,933 @@ def register_lakeflow_source(spark):
 
 
     ########################################################
+    # src/databricks/labs/community_connector/sources/informix/informix_frontier.py
+    ########################################################
+
+    _INFORMIX_LOG_BUFFER_COUNT = 3
+    _DEFAULT_LOGBUFF_BYTES = 4 << 20  # 4 MiB conservative fallback if sysconfig is unreadable
+    _LOG_PAGE_SIZE = 4096
+    _LOG_PAGE_SHIFT = 12
+    _FRONTIER_HOLD_LOG_INTERVAL_SECONDS = 60.0
+    _FRONTIER_UNCOVERED_LOG_THRESHOLD = 3
+    _FRONTIER_HOLD_AGE_SECONDS = 60
+    _FRONTIER_HOLD_MIN_BYTES = 1 << 20
+    _NON_DATA_FRONTIER_OPS = frozenset({"BEGIN", "METADATA", "TIMEOUT"})
+
+
+    def _row_field(row: Any, key: str, index: int) -> Any:
+        if isinstance(row, dict):
+            return row.get(key)
+        return row[index]
+
+
+    @dataclass(frozen=True)
+    class FrontierSample:
+        # Docstring: One pre-activation server-wide frontier sample.
+        #
+        # Sampled in strict order:
+        #   1. b1 = boundary_lsn() (start of current log page before systxptab)
+        #   2. O  = open BEGIN LSNs from sysmaster:systxptab WHERE logbeg > 0
+        #   3. (uniqid, used, size, utc_now) from sysmaster:syslogs WHERE is_current = 1
+        #
+        # Every transaction on the server with BEGIN < safe_lsn (= min(b1, min O)) began
+        # before step 1 and was no longer open during step 2, so it finished before step 3.
+        # Therefore its COMMIT LSN is strictly < upper_lsn (and its commit time <= utc_time).
+        # Once the CDC reader reaches >= upper_lsn (via any delivered non-BEGIN record or a
+        # TIMEOUT position) or delivers a COMMIT with timestamp >= utc_time + 1, advancing a
+        # restart position up to safe_lsn is provably safe under Informix's BEGIN delivery
+        # and activation semantics.
+
+        safe_lsn: int
+        upper_lsn: int
+        utc_time: int | None = None
+        # (txid, begin_lsn, begintime_or_None, bytes_behind_b1) when an open tx pinned safe_lsn.
+        oldest_open: tuple[int, int, int | None, int] | None = None
+
+
+    @dataclass(frozen=True)
+    class CdcReadResult:
+        # Docstring: Records plus proven safe restart and pending frontier returned by a read.
+        #
+        # Returning these alongside ``records`` avoids relying on mutable bridge attributes
+        # across concurrent or nested callers.
+
+        records: list[dict[str, Any]]
+        safe_restart: int | None = None
+        pending_frontier: FrontierSample | None = None
+
+
+    def _fail_closed_safe_restart(safe_restart: int | None, activation_lsn: int) -> int:
+        # Docstring: Never fail open when a read provides no proven safe restart.
+
+        return activation_lsn if safe_restart is None else safe_restart
+
+
+    def _advance_lsn_by_bytes(
+        uniqid: int,
+        used_pages: int,
+        size_pages: int,
+        extra_bytes: int,
+        page_size: int = _LOG_PAGE_SIZE,
+    ) -> int:
+        # Docstring: Return an LSN at or above ``_log_lsn(uniqid, used_pages)`` plus
+        # ``extra_bytes``, wrapping cleanly into subsequent log file(s) when ``size_pages`` is
+        # known and positive.
+
+        extra_pages = (max(int(extra_bytes), 0) + page_size - 1) // page_size
+        total_pages = max(int(used_pages), 0) + extra_pages
+        if 0 < size_pages < total_pages:
+            extra_files, rem_pages = divmod(total_pages - 1, size_pages)
+            return ((int(uniqid) + extra_files) << 32) + ((rem_pages + 1) << _LOG_PAGE_SHIFT)
+        return (int(uniqid) << 32) + (total_pages << _LOG_PAGE_SHIFT)
+
+
+    def _lsn_gap_description(higher: int, lower: int) -> tuple[int, str]:
+        # Docstring: Approximate gap between two LSNs as ``(bytes_estimate, human_label)``.
+
+        if higher <= lower:
+            return 0, "0 bytes"
+        hi_file, hi_off = higher >> 32, higher & 0xFFFFFFFF
+        lo_file, lo_off = lower >> 32, lower & 0xFFFFFFFF
+        if hi_file == lo_file:
+            gap = hi_off - lo_off
+            return gap, f"{gap} bytes"
+        files = hi_file - lo_file
+        return files << 26, f"{files} logical log file(s)"
+
+
+    def _cap_restart(candidate: int | None, safe_restart: int | None) -> int | None:
+        # Docstring: Lower ``candidate`` to ``safe_restart`` when both are present.
+
+        if candidate is None:
+            return safe_restart
+        if safe_restart is None:
+            return candidate
+        return min(candidate, safe_restart)
+
+
+    def _frontier_covered_stats(
+        sample: FrontierSample,
+        max_non_begin_lsn: int,
+        max_commit_time: int | None,
+        reached: int | None,
+        *,
+        clock_ok: bool = True,
+    ) -> bool:
+        # Docstring: Whether the read proved it scanned past ``sample``.
+        #
+        # Pure-LSN check (zero clock dependency): a TIMEOUT position ``reached`` or any
+        # delivered non-BEGIN record at or above ``sample.upper_lsn`` proves every transaction
+        # that finished before ``sample`` was already scanned in log order. Fast-path for
+        # active low-volume servers: a delivered COMMIT with server timestamp >= utc_time + 1
+        # proves the same when the server clock has not stepped backwards.
+
+        if reached is not None and reached >= sample.upper_lsn:
+            return True
+        if max_non_begin_lsn >= sample.upper_lsn:
+            return True
+        if (
+            clock_ok
+            and sample.utc_time is not None
+            and max_commit_time is not None
+            and max_commit_time >= sample.utc_time + 1
+        ):
+            return True
+        return False
+
+
+    def _scan_record_progress(records) -> tuple[int, int | None, int | None]:
+        # Docstring: Extract ``(max_non_begin_lsn, max_commit_time, reached)`` from raw records.
+
+        max_non_begin = 0
+        max_commit_time: int | None = None
+        reached: int | None = None
+        for record in records:
+            op = record.get("op")
+            if op == "TIMEOUT" and "lsn" in record:
+                reached = int(record["lsn"])
+                continue
+            if op not in _NON_DATA_FRONTIER_OPS and "lsn" in record:
+                max_non_begin = max(max_non_begin, int(record["lsn"]))
+            if op == "COMMIT" and record.get("timestamp") is not None:
+                commit_time = int(record["timestamp"])
+                if max_commit_time is None or commit_time > max_commit_time:
+                    max_commit_time = commit_time
+        return max_non_begin, max_commit_time, reached
+
+
+    def _resolve_safe_restart(
+        start_lsn: int,
+        max_non_begin_lsn: int,
+        max_commit_time: int | None,
+        reached: int | None,
+        frontiers,
+        *,
+        clock_ok: bool = True,
+    ) -> tuple[int, FrontierSample | None]:
+        # Docstring: Compute ``(safe_restart, next_pending_frontier)`` from candidate frontiers.
+        #
+        # ``safe_restart`` starts at ``start_lsn`` and advances to the highest ``safe_lsn`` of
+        # any frontier proven covered by this read. Among uncovered frontiers whose ``safe_lsn``
+        # lies strictly above ``safe_restart``, keep the one with the smallest ``upper_lsn`` so
+        # slow-growing logs clear an established target instead of shifting the goalposts every
+        # poll.
+
+        best_safe = start_lsn
+        uncovered: list[FrontierSample] = []
+        for sample in frontiers:
+            if sample is None:
+                continue
+            if _frontier_covered_stats(
+                sample, max_non_begin_lsn, max_commit_time, reached, clock_ok=clock_ok
+            ):
+                best_safe = max(best_safe, sample.safe_lsn)
+            else:
+                uncovered.append(sample)
+        candidates = [sample for sample in uncovered if sample.safe_lsn > best_safe]
+        next_pending = min(candidates, key=lambda item: item.upper_lsn, default=None)
+        return best_safe, next_pending
+
+
+    def _parse_frontier_lsn(raw: Any) -> int | None:
+        if isinstance(raw, bool):
+            return None
+        if isinstance(raw, int):
+            return raw if raw >= 0 else None
+        if isinstance(raw, str) and raw.isascii() and raw.isdigit():
+            return int(raw)
+        return None
+
+
+    def _frontier_from_offset(offset: dict[str, Any]) -> FrontierSample | None:
+        # Docstring: Reconstruct an advisory pending frontier carried on a checkpoint offset.
+
+        safe_lsn = _parse_frontier_lsn(offset.get("frontier_begin"))
+        upper_lsn = _parse_frontier_lsn(offset.get("frontier_until"))
+        if safe_lsn is None or upper_lsn is None or safe_lsn > upper_lsn:
+            return None
+        return FrontierSample(safe_lsn=safe_lsn, upper_lsn=upper_lsn)
+
+
+    def _with_frontier(offset: dict[str, Any], pending: FrontierSample | None) -> dict[str, Any]:
+        # Docstring: Attach or strip advisory pending-frontier fields on a moving offset.
+
+        cleaned = {k: v for k, v in offset.items() if k not in {"frontier_begin", "frontier_until"}}
+        if pending is None:
+            return cleaned
+        try:
+            begin_lsn = int(cleaned["begin_lsn"])
+        except (KeyError, TypeError, ValueError):
+            return cleaned
+        if pending.safe_lsn <= begin_lsn:
+            return cleaned
+        cleaned["frontier_begin"] = str(pending.safe_lsn)
+        cleaned["frontier_until"] = str(pending.upper_lsn)
+        return cleaned
+
+
+    def _query_logbuff_bytes(bridge) -> int:
+        # Docstring: Read and cache Informix LOGBUFF (in bytes), falling back conservatively.
+
+        cached = getattr(bridge, "_frontier_logbuff_bytes", None)
+        if cached is not None:
+            return int(cached)
+        try:
+            rows = bridge.transport.execute(
+                "SELECT cf_effective FROM sysmaster:sysconfig WHERE cf_name = 'LOGBUFF'"
+            )
+            if rows and (not isinstance(rows[0], dict) or "cf_effective" in rows[0]):
+                kb = int(_row_field(rows[0], "cf_effective", 0))
+                if kb > 0:
+                    value = kb * 1024
+                    bridge._frontier_logbuff_bytes = value
+                    return value
+        except Exception:  # noqa: BLE001 - conservative fallback when sysconfig is unavailable
+            lease_lost = getattr(bridge, "_connection_lease_lost", None)
+            if lease_lost is not None and lease_lost.is_set():
+                raise
+            reset = getattr(bridge, "reset_transport", None)
+            if reset is not None:
+                reset()
+            ensure = getattr(bridge, "_ensure_connected", None)
+            if ensure is not None:
+                ensure()
+        bridge._frontier_logbuff_bytes = _DEFAULT_LOGBUFF_BYTES
+        return _DEFAULT_LOGBUFF_BYTES
+
+
+    def _parse_open_tx_rows(
+        rows, b1: int
+    ) -> tuple[int | None, tuple[int, int, int | None, int] | None]:
+        # Docstring: Return ``(min_begin_lsn, oldest_open_info)`` from systxptab rows.
+
+        min_begin: int | None = None
+        oldest: tuple[int, int, int | None, int] | None = None
+        for row in rows:
+            logbeg = int(_row_field(row, "logbeg", 1) or 0)
+            if logbeg <= 0:
+                continue
+            logbeg_pos = int(_row_field(row, "logbeg_pos", 2) or 0)
+            begin_lsn = (logbeg << 32) | (logbeg_pos & 0xFFFFFFFF)
+            if min_begin is None or begin_lsn < min_begin:
+                min_begin = begin_lsn
+                txid = int(_row_field(row, "txid", 0) or 0)
+                raw_time = _row_field(row, "begintime", 3)
+                begintime = None if raw_time is None else int(raw_time)
+                gap_bytes, _ = _lsn_gap_description(b1, begin_lsn)
+                oldest = (txid, begin_lsn, begintime, gap_bytes)
+        return min_begin, oldest
+
+
+    def _query_post_log_state(bridge) -> tuple[int, int, int, int | None]:
+        # Docstring: Read ``(uniqid, used, size, utc_now)`` from sysmaster:syslogs after systxptab.
+
+        rows = bridge.transport.execute(
+            "SELECT uniqid, used, size, DBINFO('utc_current') AS utc_now "
+            "FROM sysmaster:syslogs WHERE is_current = 1"
+        )
+        row = rows[0]
+        uniqid = int(_row_field(row, "uniqid", 0))
+        used = int(_row_field(row, "used", 1))
+        has_size = not isinstance(row, dict) or "size" in row
+        size = int(_row_field(row, "size", 2) or 0) if has_size else 0
+        if isinstance(row, dict):
+            raw_utc = row.get("utc_now")
+        else:
+            raw_utc = row[3] if len(row) > 3 else None
+        utc_now = None if raw_utc is None else int(raw_utc)
+        return uniqid, used, size, utc_now
+
+
+    def _sample_bridge_frontier(bridge) -> FrontierSample | None:
+        # Docstring: Sample ``(b1, systxptab, post-syslogs + utc_current)`` on ``bridge``
+        # before activating a CDC session.
+        #
+        # Strict query order: b1 BEFORE systxptab BEFORE post-syslogs. Never runs inside an
+        # active CDC session. If systxptab cannot be read, logs once and returns None so the
+        # caller fails closed at start_lsn.
+
+        custom = getattr(bridge, "sample_frontier_override", None)
+        if custom is not None:
+            return custom()
+        if getattr(bridge, "_frontier_systxptab_unreadable", False):
+            return None
+        transport = getattr(bridge, "transport", None)
+        if transport is None:
+            return None
+        logbuff_bytes = _query_logbuff_bytes(bridge)
+        try:
+            b1_rows = bridge.transport.execute(
+                "SELECT uniqid, used FROM sysmaster:syslogs WHERE is_current = 1"
+            )
+            if not b1_rows or (isinstance(b1_rows[0], dict) and "uniqid" not in b1_rows[0]):
+                return None
+            b1_uniqid = int(_row_field(b1_rows[0], "uniqid", 0))
+            b1_used = max(int(_row_field(b1_rows[0], "used", 1)) - 1, 0)
+            b1 = (b1_uniqid << 32) + (b1_used << _LOG_PAGE_SHIFT)
+            tx_rows = bridge.transport.execute(
+                "SELECT txid, logbeg, logbeg_pos, begintime FROM sysmaster:systxptab WHERE logbeg > 0"
+            )
+            if tx_rows and isinstance(tx_rows[0], dict) and "logbeg" not in tx_rows[0]:
+                return None
+            min_begin, oldest = _parse_open_tx_rows(tx_rows, b1)
+            uniqid, used, size, utc_now = _query_post_log_state(bridge)
+        except Exception as error:  # noqa: BLE001 - fail closed when sysmaster cannot be queried
+            lease_lost = getattr(bridge, "_connection_lease_lost", None)
+            if lease_lost is not None and lease_lost.is_set():
+                raise
+            reset = getattr(bridge, "reset_transport", None)
+            if reset is not None:
+                reset()
+            if not getattr(bridge, "_frontier_systxptab_warned", False):
+                bridge._frontier_systxptab_warned = True
+                # 519: Informix CDC could not read sysmaster:systxptab ({}); keeping CDC restart
+                # positions at activation LSN until readable
+                logging.getLogger(__name__).warning(_m(519, error))
+            return None
+        upper_lsn = _advance_lsn_by_bytes(
+            uniqid, used, size, _INFORMIX_LOG_BUFFER_COUNT * logbuff_bytes
+        )
+        safe_lsn = b1 if min_begin is None else min(b1, min_begin)
+        # Detect backward server clock steps: if utc_now regressed, disable clock witness.
+        prev_utc = getattr(bridge, "_frontier_last_utc", None)
+        if utc_now is not None:
+            if prev_utc is not None and utc_now < prev_utc:
+                bridge._frontier_clock_ok = False
+            bridge._frontier_last_utc = max(prev_utc, utc_now) if prev_utc is not None else utc_now
+        effective_utc = utc_now if getattr(bridge, "_frontier_clock_ok", True) else None
+        pinned = oldest if (min_begin is not None and min_begin < b1) else None
+        return FrontierSample(
+            safe_lsn=safe_lsn,
+            upper_lsn=upper_lsn,
+            utc_time=effective_utc,
+            oldest_open=pinned,
+        )
+
+
+    def _note_frontier_hold(
+        tracker: dict[str, Any],
+        start_lsn: int,
+        safe_restart: int,
+        sample: FrontierSample | None,
+    ) -> None:
+        # Docstring: Rate-limited observability when restarts stay held back by an open
+        # server transaction or repeated uncovered reads.
+
+        now = time.monotonic()
+        last_logged = float(tracker.get("last_logged", 0.0))
+        if sample is not None and sample.oldest_open is not None:
+            txid, begin_lsn, begintime, gap_bytes = sample.oldest_open
+            age = (
+                max(0, int(sample.utc_time) - int(begintime))
+                if (sample.utc_time is not None and begintime is not None)
+                else 0
+            )
+            if (
+                age >= _FRONTIER_HOLD_AGE_SECONDS or gap_bytes >= _FRONTIER_HOLD_MIN_BYTES
+            ) and now - last_logged >= _FRONTIER_HOLD_LOG_INTERVAL_SECONDS:
+                _, label = _lsn_gap_description(sample.upper_lsn, begin_lsn)
+                # 520: Informix CDC restart position is held back {} behind current log by open
+                # transaction {} (age {}s, BEGIN LSN {})
+                logging.getLogger(__name__).warning(_m(520, label, txid, age, begin_lsn))
+                tracker["last_logged"] = now
+        if sample is not None and safe_restart <= start_lsn < sample.safe_lsn:
+            uncovered = int(tracker.get("uncovered", 0)) + 1
+            tracker["uncovered"] = uncovered
+            if (
+                uncovered >= _FRONTIER_UNCOVERED_LOG_THRESHOLD
+                and now - float(tracker.get("last_logged", 0.0)) >= _FRONTIER_HOLD_LOG_INTERVAL_SECONDS
+            ):
+                # 521: Informix CDC restart position stayed at activation LSN {} across {}
+                # consecutive reads without covering a server frontier sample
+                logging.getLogger(__name__).warning(_m(521, start_lsn, uncovered))
+                tracker["last_logged"] = now
+        else:
+            tracker["uncovered"] = 0
+
+
+    def _direct_poll_budget(
+        table_options: dict[str, str],
+        connector_options: dict[str, str],
+        max_records: int,
+        max_rows: int,
+    ) -> int | None:
+        # Docstring: Soft record budget for one direct CDC poll.
+        #
+        # ``cdc.max.records`` (<= 256) is Informix's per-call ceiling in cdc_opensess, not how
+        # many records one session may stream. When the caller did not explicitly override
+        # ``cdc.max.records``, size the direct poll to serve a micro-batch in one session
+        # instead of opening ~100 tiny sessions during a backlog.
+
+        if "cdc.max.records" in table_options or "cdc.max.records" in connector_options:
+            return None
+        return min(max(max_records, max_rows * 4), 40000)
+
+
+    def _call_bridge_read_changes(
+        bridge,
+        captures,
+        restart: int,
+        timeout_seconds: int,
+        max_records: int,
+        *,
+        after: int | None = None,
+        pending_frontier: FrontierSample | None = None,
+        budget: int | None = None,
+        until: int | None = None,
+        seconds: float | None = None,
+        on_chunk=None,
+    ) -> CdcReadResult:
+        # Docstring: Invoke ``bridge`` and return a ``CdcReadResult`` directly.
+        #
+        # Bridges that implement ``read_changes_with_frontier`` return the safe restart and
+        # pending frontier directly without relying on mutable attributes. Legacy test fakes
+        # that only implement ``read_changes`` are wrapped and still return their reported
+        # ``last_safe_restart`` (or None, which callers fail closed at ``restart``).
+
+        reader = getattr(bridge, "read_changes_with_frontier", None)
+        if reader is not None:
+            return reader(
+                captures,
+                restart,
+                timeout_seconds,
+                max_records,
+                budget=budget,
+                until=until,
+                seconds=seconds,
+                after=after,
+                pending_frontier=pending_frontier,
+                on_chunk=on_chunk,
+            )
+        bridge.cdc_read_after = after
+        bridge.cdc_pending_frontier = pending_frontier
+        try:
+            extra: dict[str, Any] = {}
+            if budget is not None:
+                extra["budget"] = budget
+            if until is not None:
+                extra["until"] = until
+            if seconds is not None:
+                extra["seconds"] = seconds
+            records = bridge.read_changes(captures, restart, timeout_seconds, max_records, **extra)
+            return CdcReadResult(
+                records=records,
+                safe_restart=getattr(bridge, "last_safe_restart", None),
+                pending_frontier=getattr(bridge, "last_pending_frontier", None),
+            )
+        finally:
+            bridge.cdc_read_after = None
+            bridge.cdc_pending_frontier = None
+
+
+    def _reconnectable_cdc_read(
+        connector,
+        captures,
+        restart: int,
+        timeout_seconds: int,
+        max_records: int,
+        *,
+        table,
+        capacity_error_type,
+        after: int | None = None,
+        pending_frontier: FrontierSample | None = None,
+        budget: int | None = None,
+        on_chunk=None,
+    ) -> CdcReadResult:
+        # Docstring: Run one CDC read (or chunked stream) with bounded reconnect retry.
+
+        attempt = 0
+        while True:
+            flushed = False
+
+            def _wrapped_chunk(*args):
+                nonlocal flushed
+                flushed = True
+                return on_chunk(*args)
+
+            # A fresh spill each attempt: a retried read writes its transactions' pages again.
+            connector._bridge.cdc_spill = connector._cdc_spill(captures)
+            try:
+                return _call_bridge_read_changes(
+                    connector._bridge,
+                    captures,
+                    restart,
+                    timeout_seconds,
+                    max_records,
+                    after=after,
+                    pending_frontier=pending_frontier,
+                    budget=budget,
+                    on_chunk=_wrapped_chunk if on_chunk is not None else None,
+                )
+            except capacity_error_type:
+                raise
+            # A reconnect that failed while the network or the listener recovers, too.
+            except (SqliProtocolError, OSError) as error:
+                if flushed or not reconnectable_error(error):
+                    raise
+                lease_lost = getattr(connector._bridge, "_connection_lease_lost", None)
+                if lease_lost is not None and lease_lost.is_set():
+                    # The drop is a deliberate lease-loss shutdown, not a blip.
+                    raise
+                if attempt >= _CDC_RECONNECT_MAX_RETRIES:
+                    raise
+                delay = min(
+                    _CDC_RECONNECT_BASE_SECONDS * (2**attempt),
+                    _CDC_RECONNECT_MAX_SECONDS,
+                )
+                # 277: Informix CDC poll for '{}' lost its connection ({}); resetting the transport
+                # and retrying the same read (attempt {}/{}) after {:.1f}s
+                logging.getLogger(__name__).warning(
+                    _m(
+                        277,
+                        table.exposed_name,
+                        error,
+                        attempt + 1,
+                        _CDC_RECONNECT_MAX_RETRIES,
+                        delay,
+                    ),
+                    exc_info=True,
+                )
+                reset = getattr(connector._bridge, "reset_transport", None)
+                if reset is not None:
+                    reset()
+                time.sleep(delay)
+                attempt += 1
+            finally:
+                connector._bridge.cdc_spill = None
+
+
+    def _direct_stream_read(
+        connector,
+        capture_descriptor,
+        table,
+        restart: int,
+        options: dict[str, str],
+        max_rows: int,
+        checkpoint: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], int, FrontierSample | None]:
+        # Docstring: Execute one direct CDC read and return ``(records, safe_restart, pending)``.
+
+        pending_store = connector.__dict__.setdefault("_pending_frontiers", {})
+        pending_in = pending_store.get(table.identity) or _frontier_from_offset(checkpoint)
+        max_records = connector._table_int_option(
+            options, "cdc.max.records", _DEFAULT_CDC_MAX_RECORDS, minimum=1, maximum=256
+        )
+        result = connector._read_cdc_with_reconnect(
+            [capture_descriptor],
+            restart,
+            connector._table_int_option(options, "cdc.timeout", 5, minimum=1),
+            max_records,
+            table=table,
+            after=int(checkpoint["commit_lsn"]),
+            pending_frontier=pending_in,
+            budget=_direct_poll_budget(options, connector.options, max_records, max_rows),
+        )
+        safe_restart = _fail_closed_safe_restart(result.safe_restart, restart)
+        pending_store[table.identity] = result.pending_frontier
+        return result.records, safe_restart, result.pending_frontier
+
+
+    def _shared_view_floors(shared_view) -> tuple[int | None, int | None, FrontierSample | None]:
+        # Docstring: Extract ``(open_floor, restart_floor, pending_frontier)`` from a shard view.
+
+        open_floor = shared_view.open_floor
+        restart_floor = open_floor if shared_view.restart_floor is None else shared_view.restart_floor
+        pending = (
+            None
+            if shared_view.pending_frontier is None
+            else FrontierSample(*shared_view.pending_frontier)
+        )
+        return open_floor, restart_floor, pending
+
+
+    def _index_scan_read_changes(
+        raw_bridge,
+        reconnecting_bridge,
+        capture,
+        bounds: tuple[int, int, int, int],
+        pending_frontier: FrontierSample | None,
+    ) -> tuple[list[dict[str, Any]], int, FrontierSample | None]:
+        # Docstring: Run one index-scan follower CDC poll through ``reconnecting_bridge``,
+        # returning ``(records, safe_restart, next_pending)`` with fail-closed semantics.
+
+        start, timeout, target, last_commit = bounds
+        after = last_commit if last_commit > 0 else None
+        if getattr(raw_bridge, "read_changes_with_frontier", None) is not None:
+            result = reconnecting_bridge.read_changes_with_frontier(
+                [capture],
+                start,
+                timeout,
+                _DEFAULT_CDC_MAX_RECORDS,
+                budget=_INDEX_SCAN_POLL_RECORDS,
+                until=target,
+                seconds=_INDEX_SCAN_POLL_SECONDS,
+                after=after,
+                pending_frontier=pending_frontier,
+            )
+            return (
+                result.records,
+                _fail_closed_safe_restart(result.safe_restart, start),
+                result.pending_frontier,
+            )
+        raw_bridge.cdc_read_after = after
+        raw_bridge.cdc_pending_frontier = pending_frontier
+        try:
+            records = reconnecting_bridge.read_changes(
+                [capture],
+                start,
+                timeout,
+                _DEFAULT_CDC_MAX_RECORDS,
+                budget=_INDEX_SCAN_POLL_RECORDS,
+                until=target,
+                seconds=_INDEX_SCAN_POLL_SECONDS,
+            )
+            safe = _fail_closed_safe_restart(getattr(raw_bridge, "last_safe_restart", None), start)
+            return records, safe, getattr(raw_bridge, "last_pending_frontier", pending_frontier)
+        finally:
+            raw_bridge.cdc_read_after = None
+            raw_bridge.cdc_pending_frontier = None
+
+
+    def _shard_chunk_callback(
+        shard,
+        schema_map,
+        min_lsn: int,
+        current_lsn: int,
+        restart: int,
+        captures: dict,
+        after: int | None,
+        generations: dict,
+        refresh_interval: float,
+    ):
+        # Docstring: Build a streaming ``on_chunk`` callback for one persistent shard CDC session.
+        #
+        # Keeps the CDC session open across chunks during a backlog (linear O(N) streaming
+        # without re-activation), closing cleanly on TIMEOUT, subscriber/capture change,
+        # prolonged buffer backpressure, or once ``refresh_interval`` elapses so catalog and
+        # frontier queries always run outside an active CDC session.
+
+        state: dict[str, Any] = {"used": False, "caught_up": False}
+        expected = set(schema_map)
+        session_started = time.monotonic()
+
+        def _stable_locked() -> bool:
+            live = shard.live_subscribers()
+            if set(live) != expected:
+                return False
+            for identity, gen in generations.items():
+                sub = live.get(identity)
+                if sub is None or shard.generations.get(identity, 0) != gen:
+                    return False
+                if sub.get("capture") != captures.get(identity):
+                    return False
+            return True
+
+        def _on_chunk(
+            committed, buffer, is_timeout, reached, last_lsn, safe_restart, pending_frontier
+        ) -> bool:
+            state["used"] = True
+            state["caught_up"] = shard.ingest_chunk(
+                committed,
+                buffer,
+                schema_map,
+                min_lsn,
+                current_lsn,
+                restart,
+                captures=captures,
+                after=after,
+                generations=generations,
+                timed_out=is_timeout,
+                reached=reached,
+                last_lsn=last_lsn or None,
+                safe_restart=safe_restart,
+                pending_frontier=pending_frontier,
+            )
+            if is_timeout or shard.closed:
+                return False
+            if 0 < refresh_interval <= time.monotonic() - session_started:
+                return False
+            with shard.condition:
+                if not _stable_locked():
+                    return False
+                if shard.throttled_locked():
+                    deadline = time.monotonic() + min(float(shard.timeout_seconds), 10.0)
+                    while shard.throttled_locked() and not shard.closed and _stable_locked():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return False
+                        shard.condition.wait(timeout=min(0.5, remaining))
+                    if shard.closed or not _stable_locked() or shard.throttled_locked():
+                        return False
+            return True
+
+        return _on_chunk, state
+
+
+    # pylint: disable-next=too-many-locals
+    def _shard_publish_batch(
+        shard,
+        committed,
+        buffer,
+        schema_map,
+        min_lsn: int,
+        current_lsn: int,
+        read_start: int,
+        *,
+        captures=None,
+        after=None,
+        generations=None,
+        timed_out: bool = False,
+        reached: int | None = None,
+        last_lsn: int | None = None,
+        safe_restart: int | None = None,
+        pending_frontier: FrontierSample | None = None,
+    ) -> bool:
+        # Docstring: Publish one assembled batch (or streaming chunk) into ``shard`` under its lock.
+
+        ordered = sorted(committed, key=lambda tx: (tx.commit_lsn, tx.tx_id))
+        with shard.condition:
+            stale = {
+                identity
+                for identity, capture in (captures or {}).items()
+                if (shard.subscribers.get(identity) or {}).get("capture") != capture
+            }
+            # Started over or evicted since the read began (``generations``, see there).
+            stale |= {
+                identity
+                for identity, generation in (generations or {}).items()
+                if shard.generations.get(identity, 0) != generation
+            }
+            # A subscriber started over (or joined) while this read was in flight, with a
+            # floor below where the read began, gets nothing from it: a partial delivery
+            # would move its cursor past the transactions the covering read must add.
+            stale |= {
+                identity
+                for identity, sub in shard.subscribers.items()
+                if not shard._covered(sub) and read_start > sub["floor"]
+            }
+            # The read left out what committed at or below ``after`` (read_after): a table
+            # started over since, now short of it, needs those, and gets none of this read.
+            # Offered the rest, and covered, it lost them for good.
+            if after is not None:
+                stale |= {
+                    identity
+                    for identity, sub in shard.subscribers.items()
+                    if max(shard.examined.get(identity, 0), int(sub["checkpoint"])) < after
+                }
+            shard._offer_locked(ordered, schema_map, stale)
+            # A subscriber is covered once a read that captured it was activated at or
+            # below its floor: from then on its buffer holds everything above the floor.
+            for identity in schema_map:
+                entry = shard.subscribers.get(identity)
+                if entry is None or identity in stale:
+                    continue
+                previous = entry.get("covered_from")
+                entry["covered_from"] = read_start if previous is None else min(previous, read_start)
+            # Resume the next read from the oldest open BEGIN so open transactions are
+            # recaptured; per-table cursors above dedup the resulting re-delivery. Always
+            # fail closed at ``read_start`` when no proven ``safe_restart`` was supplied.
+            global_open = min((item.begin_lsn for item in buffer.open.values()), default=None)
+            effective_safe = _fail_closed_safe_restart(safe_restart, read_start)
+            restart_floor = _cap_restart(global_open, effective_safe)
+            if global_open is not None:
+                advanced = global_open
+            elif timed_out and reached is not None:
+                # Idle with nothing open: everything the shard captures up to where the
+                # log reader stopped has been delivered, so resume from there. Resuming
+                # from the last commit instead rescans the same stretch of a busy log on
+                # every poll and can time out before ever passing it. A position held back
+                # short of where the read started (a quiet log, see _shared_cdc_snapshot)
+                # resumes from the start: the read had nothing to deliver short of it.
+                advanced = max(read_start, reached, ordered[-1].commit_lsn if ordered else reached)
+            elif ordered:
+                advanced = ordered[-1].commit_lsn
+            else:
+                # Nothing read: on from where the read started. The restart, which a table
+                # subscribing meanwhile lowered to its floor, stayed the position after it.
+                advanced = read_start
+            advanced = min(advanced, effective_safe)
+            # Never advance past the floor of a table this read did not cover. A
+            # subscriber that joined (or re-joined after TTL eviction) while the read
+            # was in flight lowered shared_restart to its floor; overwriting that here
+            # left its log between the floor and this read's end unread forever, and
+            # its first view then skipped that range silently.
+            shard.read_position = advanced
+            # The same rule as every other change of the restart: with no covered subscriber
+            # left, the read's position is no one's (see _recompute_restart_locked).
+            shard._recompute_restart_locked()
+            shard.pending_frontier = pending_frontier
+            # Where this read's scan got to, for the reach check in snapshot: the open
+            # transactions pin read_position to their oldest BEGIN, below where the scan went.
+            shard.read_reach = max(
+                read_start,
+                reached or 0,
+                last_lsn or 0,
+                ordered[-1].commit_lsn if ordered else 0,
+            )
+            shard._note_open_state(last_lsn, buffer, schema_map, stale, global_open, restart_floor)
+            shard.schema = dict(schema_map)
+            shard.min_lsn = min_lsn
+            # current_lsn was sampled before the read, which can then reach further, into the
+            # next logical log: a view must not report a log position older than the commits
+            # it hands out, or a consumer that took them reads as being ahead of the log.
+            shard.current_lsn = max(current_lsn, reached or 0, ordered[-1].commit_lsn if ordered else 0)
+            shard.caught_up = timed_out and not buffer.open
+            shard.reached_lsn = reached if shard.caught_up else None
+            shard.read_start_lsn = read_start if shard.caught_up else None
+            shard.ready = True
+            shard.condition.notify_all()
+        return shard.caught_up
+
+
+    def _shard_run_read(
+        shard,
+        reader,
+        subscribers,
+        schema_map,
+        min_lsn: int,
+        current_lsn: int,
+        restart: int,
+        captures: dict,
+        after: int | None,
+        generations: dict,
+        refresh_interval: float,
+    ) -> bool:
+        # Docstring: Execute one shard daemon read (persistent streaming when the bridge
+        # supports it, else finite read + ingest).
+
+        table = subscribers[next(iter(schema_map))]["table"]
+        if getattr(reader._bridge, "supports_cdc_chunking", False) and hasattr(
+            reader, "_read_cdc_with_reconnect"
+        ):
+            on_chunk, chunk_state = _shard_chunk_callback(
+                shard,
+                schema_map,
+                min_lsn,
+                current_lsn,
+                restart,
+                captures,
+                after,
+                generations,
+                refresh_interval,
+            )
+            result = reader._read_cdc_with_reconnect(
+                list(captures.values()),
+                restart,
+                shard.timeout_seconds,
+                shard.max_records,
+                table=table,
+                after=after,
+                pending_frontier=shard.pending_frontier,
+                on_chunk=on_chunk,
+            )
+            if chunk_state["used"]:
+                return chunk_state["caught_up"]
+            return shard.ingest(
+                result.records,
+                schema_map,
+                min_lsn,
+                current_lsn,
+                restart,
+                captures,
+                after=after,
+                generations=generations,
+                safe_restart=result.safe_restart,
+                pending_frontier=result.pending_frontier,
+            )
+        reader._bridge.cdc_pending_frontier = shard.pending_frontier
+        try:
+            raw = reader._read_changes_with_reconnect(
+                list(captures.values()),
+                restart,
+                shard.timeout_seconds,
+                shard.max_records,
+                table=table,
+                after=after,
+            )
+        finally:
+            reader._bridge.cdc_pending_frontier = None
+        if isinstance(raw, CdcReadResult):
+            records, safe, pending = raw.records, raw.safe_restart, raw.pending_frontier
+        else:
+            records = raw
+            safe = getattr(reader._bridge, "last_safe_restart", None)
+            pending = getattr(reader._bridge, "last_pending_frontier", None)
+        return shard.ingest(
+            records,
+            schema_map,
+            min_lsn,
+            current_lsn,
+            restart,
+            captures,
+            after=after,
+            generations=generations,
+            safe_restart=safe,
+            pending_frontier=pending,
+        )
+
+
+    ########################################################
     # src/databricks/labs/community_connector/sources/informix/informix_transactions.py
     ########################################################
 
@@ -13403,8 +14331,10 @@ def register_lakeflow_source(spark):
         # shown so far, or None: one can still hold changes to this table it hasn't read yet,
         # so a checkpoint's restart stays at or below it (see _read_stream_batch).
         open_floor: int | None = None
-        # Lower bound on a safe restart position: min(open_floor, unseen_begin_floor).
+        # Lower bound on a safe restart position: min(open_floor, frontier safe_restart).
         restart_floor: int | None = None
+        # Advisory uncovered server frontier ``(safe_lsn, upper_lsn)`` carried for quiet tables.
+        pending_frontier: tuple[int, int] | None = None
 
 
     def _table_id(table: Table) -> int | None:
@@ -13562,21 +14492,6 @@ def register_lakeflow_source(spark):
         return hashlib.sha256(repr(parts).encode("utf-8")).hexdigest()
 
 
-    def _unseen_begin_floor(records, read_start: int, timed_out: bool) -> int | None:
-        # Docstring: Lower bound on the BEGIN LSN of any transaction Informix has not yet
-        # delivered when a poll ends without TIMEOUT, or None once TIMEOUT proved none is left.
-        #
-        # Informix orders BEGINTX and COMMTX only among themselves: a poll ended mid-backlog
-        # (cdc.max.records or a poll bound) after COMMIT C can still have an unseen transaction
-        # whose BEGIN and early DML lie between the highest BEGIN seen and C. Never advance a
-        # restart position past that horizon without a TIMEOUT.
-
-        if timed_out:
-            return None
-        seen = max((_lsn(record) for record in records if _operation(record) == "BEGIN"), default=None)
-        return read_start if seen is None else max(read_start, seen)
-
-
     class _ShardBuffer(deque):
         # Docstring: A table's buffered transactions, with the change records they hold counted
         # (at least one each), for cdc.shared.buffer.max.records.
@@ -13652,6 +14567,7 @@ def register_lakeflow_source(spark):
             # the commits its buffer holds (see ingest).
             self.open_floors: dict[str, int | None] = {}
             self.restart_floors: dict[str, int | None] = {}
+            self.pending_frontier: FrontierSample | None = None
             self.ready = False
             # daemon configuration, set by the first subscriber
             self.reader_factory: Callable[[], Any] | None = None
@@ -13885,8 +14801,12 @@ def register_lakeflow_source(spark):
                     return None
                 # Drop durably-consumed transactions; keep the rest (peek, don't pop) so a
                 # poll that consumes only part of its budget re-serves the remainder.
+                popped = False
                 while buf and buf[0].commit_lsn <= checkpoint_commit_lsn:
                     buf.popleft()
+                    popped = True
+                if popped and not self.throttled_locked():
+                    self.condition.notify_all()
                 reach = (self.read_reach, self.reached_lsn, self.read_start_lsn)
                 if not buf and max([0, *(lsn for lsn in reach if lsn is not None)]) < int(
                     checkpoint_commit_lsn
@@ -13918,6 +14838,11 @@ def register_lakeflow_source(spark):
                     read_start_lsn=self.read_start_lsn if caught_up else None,
                     open_floor=self.open_floors.get(identity),
                     restart_floor=self.restart_floors.get(identity),
+                    pending_frontier=(
+                        None
+                        if self.pending_frontier is None
+                        else (self.pending_frontier.safe_lsn, self.pending_frontier.upper_lsn)
+                    ),
                 )
 
         def throttled_locked(self) -> bool:
@@ -14005,13 +14930,12 @@ def register_lakeflow_source(spark):
                 return self.shared_restart
 
         def _note_open_state(
-            self, raw, buffer, schema_map, stale, global_open, restart_floor=None
+            self, last: int | None, buffer, schema_map, stale, global_open, restart_floor=None
         ) -> None:
             # Docstring: Record, for each table the read took to its commits, the transactions
             # it saw open: the BEGIN of each that showed the table a change, and the read's
             # floor (see ingest). Called under the shard's condition.
 
-            last = max((int(record["lsn"]) for record in raw if "lsn" in record), default=None)
             for identity, sub in self.subscribers.items():
                 if (
                     identity not in schema_map
@@ -14059,125 +14983,80 @@ def register_lakeflow_source(spark):
             captures=None,
             after=None,
             generations=None,
+            safe_restart=None,
+            pending_frontier=None,
         ):
             # Docstring: Assemble one read's records into transactions, fan them out per table, and
             # publish the coherent snapshot. Returns whether the shard is caught up.
-            #
-            # ``schema_map`` names the tables the read captured and ``read_start`` the LSN
-            # it was activated at; together they record which subscribers it covered.
-            # ``captures`` maps each to the capture the read used: a subscriber that has
-            # re-subscribed with another since gets nothing from this read.
 
             buffer = TransactionBuffer()
             committed = []
             timed_out = False
             reached = None
+            last_lsn = 0
             for record in raw:
+                if "lsn" in record:
+                    last_lsn = max(last_lsn, int(record["lsn"]))
                 if _operation(record) == "TIMEOUT":
                     timed_out = True
                     reached = _lsn(record)
                 done = buffer.feed(record)
                 if done is not None:
                     committed.append(done)
-            committed.sort(key=lambda tx: (tx.commit_lsn, tx.tx_id))
-            with self.condition:
-                stale = {
-                    identity
-                    for identity, capture in (captures or {}).items()
-                    if (self.subscribers.get(identity) or {}).get("capture") != capture
-                }
-                # Started over or evicted since the read began (``generations``, see there).
-                stale |= {
-                    identity
-                    for identity, generation in (generations or {}).items()
-                    if self.generations.get(identity, 0) != generation
-                }
-                # A subscriber started over (or joined) while this read was in flight, with a
-                # floor below where the read began, gets nothing from it: a partial delivery
-                # would move its cursor past the transactions the covering read must add.
-                stale |= {
-                    identity
-                    for identity, sub in self.subscribers.items()
-                    if not self._covered(sub) and read_start > sub["floor"]
-                }
-                # The read left out what committed at or below ``after`` (read_after): a table
-                # started over since, now short of it, needs those, and gets none of this read.
-                # Offered the rest, and covered, it lost them for good.
-                if after is not None:
-                    stale |= {
-                        identity
-                        for identity, sub in self.subscribers.items()
-                        if max(self.examined.get(identity, 0), int(sub["checkpoint"])) < after
-                    }
-                self._offer_locked(committed, schema_map, stale)
-                # A subscriber is covered once a read that captured it was activated at or
-                # below its floor: from then on its buffer holds everything above the floor.
-                for identity in schema_map:
-                    entry = self.subscribers.get(identity)
-                    if entry is None or identity in stale:
-                        continue
-                    previous = entry.get("covered_from")
-                    entry["covered_from"] = (
-                        read_start if previous is None else min(previous, read_start)
-                    )
-                # Resume the next read from the oldest open BEGIN so open transactions are
-                # recaptured; per-table cursors above dedup the resulting re-delivery. Without
-                # TIMEOUT, also never advance past the highest BEGIN seen (clamped at
-                # read_start), since an unseen concurrent transaction can still hold changes
-                # below the last COMMIT and down to that BEGIN.
-                global_open = min((item.begin_lsn for item in buffer.open.values()), default=None)
-                horizon = _unseen_begin_floor(raw, read_start, timed_out)
-                restart_floor = min((v for v in (global_open, horizon) if v is not None), default=None)
-                if global_open is not None:
-                    advanced = global_open
-                elif timed_out and reached is not None:
-                    # Idle with nothing open: everything the shard captures up to where the
-                    # log reader stopped has been delivered, so resume from there. Resuming
-                    # from the last commit instead rescans the same stretch of a busy log on
-                    # every poll and can time out before ever passing it. A position held back
-                    # short of where the read started (a quiet log, see _shared_cdc_snapshot)
-                    # resumes from the start: the read had nothing to deliver short of it.
-                    advanced = max(
-                        read_start, reached, committed[-1].commit_lsn if committed else reached
-                    )
-                elif committed:
-                    advanced = committed[-1].commit_lsn
-                else:
-                    # Nothing read: on from where the read started. The restart, which a table
-                    # subscribing meanwhile lowered to its floor, stayed the position after it.
-                    advanced = read_start
-                if horizon is not None:
-                    advanced = min(advanced, horizon)
-                # Never advance past the floor of a table this read did not cover. A
-                # subscriber that joined (or re-joined after TTL eviction) while the read
-                # was in flight lowered shared_restart to its floor; overwriting that here
-                # left its log between the floor and this read's end unread forever, and
-                # its first view then skipped that range silently.
-                self.read_position = advanced
-                # The same rule as every other change of the restart: with no covered subscriber
-                # left, the read's position is no one's (see _recompute_restart_locked).
-                self._recompute_restart_locked()
-                # Where this read's scan got to, for the reach check in snapshot: the open
-                # transactions pin read_position to their oldest BEGIN, below where the scan went.
-                last_lsn = max((int(record["lsn"]) for record in raw if "lsn" in record), default=0)
-                self.read_reach = max(
-                    read_start, reached or 0, last_lsn, committed[-1].commit_lsn if committed else 0
-                )
-                self._note_open_state(raw, buffer, schema_map, stale, global_open, restart_floor)
-                self.schema = dict(schema_map)
-                self.min_lsn = min_lsn
-                # current_lsn was sampled before the read, which can then reach further, into the
-                # next logical log: a view must not report a log position older than the commits
-                # it hands out, or a consumer that took them reads as being ahead of the log.
-                self.current_lsn = max(
-                    current_lsn, reached or 0, committed[-1].commit_lsn if committed else 0
-                )
-                self.caught_up = timed_out and not buffer.open
-                self.reached_lsn = reached if self.caught_up else None
-                self.read_start_lsn = read_start if self.caught_up else None
-                self.ready = True
-                self.condition.notify_all()
-            return self.caught_up
+            return self.ingest_chunk(
+                committed,
+                buffer,
+                schema_map,
+                min_lsn,
+                current_lsn,
+                read_start,
+                captures=captures,
+                after=after,
+                generations=generations,
+                timed_out=timed_out,
+                reached=reached,
+                last_lsn=last_lsn or None,
+                safe_restart=safe_restart,
+                pending_frontier=pending_frontier,
+            )
+
+        def ingest_chunk(
+            self,
+            committed,
+            buffer,
+            schema_map,
+            min_lsn,
+            current_lsn,
+            read_start,
+            *,
+            captures=None,
+            after=None,
+            generations=None,
+            timed_out=False,
+            reached=None,
+            last_lsn=None,
+            safe_restart=None,
+            pending_frontier=None,
+        ):
+            # Docstring: Publish one assembled batch (or streaming chunk) into the shard.
+
+            return _shard_publish_batch(
+                self,
+                committed,
+                buffer,
+                schema_map,
+                min_lsn,
+                current_lsn,
+                read_start,
+                captures=captures,
+                after=after,
+                generations=generations,
+                timed_out=timed_out,
+                reached=reached,
+                last_lsn=last_lsn,
+                safe_restart=safe_restart,
+                pending_frontier=pending_frontier,
+            )
 
         def _offer_locked(self, committed, schema_map, stale) -> None:
             # Docstring: Hand each table the read captured its transactions past its cursor,
@@ -14499,23 +15378,18 @@ def register_lakeflow_source(spark):
                             shard.condition.wait(timeout=_SHARED_CDC_IDLE_POLL_SECONDS)
                         continue
                     captures = {identity: subscribers[identity]["capture"] for identity in schema_map}
-                    raw = reader._read_changes_with_reconnect(
-                        list(captures.values()),
-                        restart,
-                        shard.timeout_seconds,
-                        shard.max_records,
-                        table=subscribers[next(iter(schema_map))]["table"],
-                        after=after,
-                    )
-                    caught_up = shard.ingest(
-                        raw,
+                    caught_up = _shard_run_read(
+                        shard,
+                        reader,
+                        subscribers,
                         schema_map,
                         min_lsn,
                         current_lsn,
                         restart,
                         captures,
-                        after=after,
-                        generations=generations,
+                        after,
+                        generations,
+                        _SNAPSHOT_SCHEMA_REFRESH_INTERVAL_SECONDS,
                     )
                 except Exception as error:  # noqa: BLE001 - surfaced by degrading to direct reads
                     # 155: Shared CDC shard read failed; consumers fall back to direct reads until it
@@ -14708,10 +15582,13 @@ def register_lakeflow_source(spark):
             "read_start_lsn": view.read_start_lsn,
             "open_floor": view.open_floor,
             "restart_floor": view.restart_floor,
+            "pending_frontier": view.pending_frontier,
         }
 
 
     def _unwire_view(data: dict[str, Any]) -> "_SharedCdcSnapshot":
+        raw_pf = data.get("pending_frontier")
+        pending = (int(raw_pf[0]), int(raw_pf[1])) if raw_pf else None
         return _SharedCdcSnapshot(
             table=_unwire_table(data["table"]),
             fingerprint=data["fingerprint"],
@@ -14724,6 +15601,7 @@ def register_lakeflow_source(spark):
             read_start_lsn=data.get("read_start_lsn"),
             open_floor=data.get("open_floor", data["open_begin"]),
             restart_floor=data.get("restart_floor", data.get("open_floor", data["open_begin"])),
+            pending_frontier=pending,
         )
 
 
@@ -21161,6 +22039,7 @@ def register_lakeflow_source(spark):
             # positions before and after its read, and its staged page's index (None if empty).
             pages: list[tuple[tuple | None, int, int, int | None]] = []
             bounds: list[tuple] = []
+            pending_frontier = None
 
             # pylint: disable-next=too-many-branches,too-many-locals,too-many-statements
             def follow(target: int, proof: bool = False) -> None:
@@ -21175,7 +22054,7 @@ def register_lakeflow_source(spark):
                 # alone, which failed for a full refresh (438). So it is waited for as long as a
                 # poll may take, then taken as read; on a log nothing has written to since
                 # ``target`` 30 s, as such a log may get no checkpoint to show it.
-                nonlocal start, last_commit
+                nonlocal start, last_commit, pending_frontier
                 if not follows:
                     return
                 began = time.monotonic()
@@ -21190,17 +22069,15 @@ def register_lakeflow_source(spark):
                         and time.monotonic() - idle_since >= _INDEX_SCAN_PROOF_SECONDS
                         and bridge.current_lsn() <= target
                     )
-                    records = bridge.read_changes(
-                        [capture],
-                        start,
-                        timeout,
-                        _DEFAULT_CDC_MAX_RECORDS,
-                        budget=_INDEX_SCAN_POLL_RECORDS,
-                        # A table that keeps changing never lets the session go idle: the poll
-                        # ends at the first commit past the target, or to let the waits below
-                        # be checked.
-                        until=target,
-                        seconds=_INDEX_SCAN_POLL_SECONDS,
+                    # A table that keeps changing never lets the session go idle: the poll
+                    # ends at the first commit past the target, or to let the waits below
+                    # be checked.
+                    records, safe, pending_frontier = _index_scan_read_changes(
+                        self._bridge,
+                        bridge,
+                        capture,
+                        (start, timeout, target, last_commit),
+                        pending_frontier,
                     )
                     _refuse_altered_changes(records, (*keys, *table.primary_keys), table, self.options)
                     committed, _caught_up, open_begin, reached = _transaction_batch(records)
@@ -21292,10 +22169,10 @@ def register_lakeflow_source(spark):
                                     )
                                     if key not in doubt and key not in raw:
                                         raw[key] = [row[name] for name in keys] if key else None
-                    # As the stream restarts: at the oldest open BEGIN, else capped by seen BEGINs.
-                    horizon = _unseen_begin_floor(records, start, idle)
-                    start = open_begin if open_begin is not None else max(start, last_commit)
-                    start = min(start, horizon) if horizon is not None else start
+                    # As the stream restarts: oldest open BEGIN capped by proven safe_restart.
+                    start = _cap_restart(
+                        open_begin if open_begin is not None else max(start, last_commit), safe
+                    )
                     if last_commit > target or (idle and (not proof or reached >= target)):
                         break
                     # The short wait is for proof alone, from the first idle poll: a backlog runs first.
@@ -26367,10 +27244,21 @@ def register_lakeflow_source(spark):
             )
 
         # pylint: disable-next=too-many-arguments
-        def _read_changes_with_reconnect(
-            self, captures, restart, timeout_seconds, max_records, *, table: Table, after=None
-        ):
-            # Docstring: Run one bounded CDC poll, retrying in place on a mid-read drop.
+        def _read_cdc_with_reconnect(
+            self,
+            captures,
+            restart,
+            timeout_seconds,
+            max_records,
+            *,
+            table: Table,
+            after=None,
+            pending_frontier=None,
+            budget=None,
+            on_chunk=None,
+        ) -> CdcReadResult:
+            # Docstring: Run one bounded CDC poll (or chunked stream), retrying in place on a
+            # mid-read drop and returning ``CdcReadResult``.
             #
             # A connection dropped during ``read_changes`` raises ``SqliProtocolError``
             # (e.g. ``SQ_LODATA server/ISAM error -1`` when the socket dies mid-poll).
@@ -26393,50 +27281,27 @@ def register_lakeflow_source(spark):
             # ``after`` is the commit a stream's poll must read past (its checkpoint's), or
             # None: the bridge reads on past cdc.max.records until it has (see read_changes).
 
-            attempt = 0
-            while True:
-                # A fresh spill each attempt: a retried read writes its transactions' pages again.
-                self._bridge.cdc_spill = self._cdc_spill(captures)
-                self._bridge.cdc_read_after = after
-                try:
-                    return self._bridge.read_changes(captures, restart, timeout_seconds, max_records)
-                except ConnectionCapacityUnavailable:
-                    raise
-                # A reconnect that failed while the network or the listener recovers, too.
-                except (SqliProtocolError, OSError) as error:
-                    if not reconnectable_error(error):
-                        raise
-                    lease_lost = getattr(self._bridge, "_connection_lease_lost", None)
-                    if lease_lost is not None and lease_lost.is_set():
-                        # The drop is a deliberate lease-loss shutdown, not a blip.
-                        raise
-                    if attempt >= _CDC_RECONNECT_MAX_RETRIES:
-                        raise
-                    delay = min(
-                        _CDC_RECONNECT_BASE_SECONDS * (2**attempt),
-                        _CDC_RECONNECT_MAX_SECONDS,
-                    )
-                    # 277: Informix CDC poll for '{}' lost its connection ({}); resetting the transport
-                    # and retrying the same read (attempt {}/{}) after {:.1f}s
-                    logging.getLogger(__name__).warning(
-                        _m(
-                            277,
-                            table.exposed_name,
-                            error,
-                            attempt + 1,
-                            _CDC_RECONNECT_MAX_RETRIES,
-                            delay,
-                        ),
-                        exc_info=True,
-                    )
-                    reset = getattr(self._bridge, "reset_transport", None)
-                    if reset is not None:
-                        reset()
-                    time.sleep(delay)
-                    attempt += 1
-                finally:
-                    self._bridge.cdc_spill = None
-                    self._bridge.cdc_read_after = None
+            return _reconnectable_cdc_read(
+                self,
+                captures,
+                restart,
+                timeout_seconds,
+                max_records,
+                table=table,
+                capacity_error_type=ConnectionCapacityUnavailable,
+                after=after,
+                pending_frontier=pending_frontier,
+                budget=budget,
+                on_chunk=on_chunk,
+            )
+
+        # pylint: disable-next=too-many-arguments
+        def _read_changes_with_reconnect(
+            self, captures, restart, timeout_seconds, max_records, *, table: Table, after=None
+        ):
+            return self._read_cdc_with_reconnect(
+                captures, restart, timeout_seconds, max_records, table=table, after=after
+            ).records
 
 
     ########################################################
@@ -27804,8 +28669,8 @@ def register_lakeflow_source(spark):
             # steady-state polls and reconnects are never delayed.
             self._startup_jitter_applied = False
 
-        @_serialized_sqli_operation
-        # pylint: disable-next=too-many-branches,too-many-locals,too-many-statements
+        supports_cdc_chunking = True
+
         def read_changes(
             self,
             tables,
@@ -27815,17 +28680,55 @@ def register_lakeflow_source(spark):
             budget=None,
             until=None,
             seconds=None,
+            on_chunk=None,
         ):
+            return self.read_changes_with_frontier(
+                tables,
+                start_lsn,
+                timeout_seconds,
+                max_records,
+                budget=budget,
+                until=until,
+                seconds=seconds,
+                on_chunk=on_chunk,
+            ).records
+
+        @_serialized_sqli_operation
+        # pylint: disable-next=too-many-branches,too-many-locals,too-many-statements
+        def read_changes_with_frontier(
+            self,
+            tables,
+            start_lsn,
+            timeout_seconds,
+            max_records,
+            budget=None,
+            until=None,
+            seconds=None,
+            after=None,
+            pending_frontier=None,
+            on_chunk=None,
+        ) -> CdcReadResult:
             # ``max_records`` is Informix's cap on one read, and the records a poll stops at;
             # ``budget`` raises the latter, for a caller that wants a backlog in one session.
             # Such a caller names where the poll stops sooner: at a commit above ``until``, or
             # after ``seconds``. A table that changes steadily never lets the session go idle,
             # so without them the poll would run until the budget is read. Unlike the budget,
             # these stop it with transactions still open, as a table with writers that overlap
-            # always has: the caller resumes from the oldest of them.
+            # always has: the caller resumes from the oldest of them. When ``on_chunk`` is set,
+            # the session stays open across chunks and yields committed transactions in O(N)
+            # linear time without re-activating until TIMEOUT or ``on_chunk`` returns False.
             budget = budget or max_records
             poll_started = time.monotonic()
             self._ensure_connected()
+            pre_frontier = _sample_bridge_frontier(self)
+            # Reconnect cleanly if probing sysmaster encountered a SQL error and reset SQLI.
+            self._ensure_connected()
+            pending_in = (
+                pending_frontier
+                if pending_frontier is not None
+                else getattr(self, "cdc_pending_frontier", None)
+            )
+            frontiers = [item for item in (pending_in, pre_frontier) if item is not None]
             set_socket_timeout = getattr(self.transport, "set_socket_timeout", None)
             previous_socket_timeout = getattr(self.transport, "socket_timeout", None)
             server_row = self.transport.execute(
@@ -27892,14 +28795,20 @@ def register_lakeflow_source(spark):
                 # nothing it could serve and stayed where it was for good. Such a poll reads on
                 # until a later commit, or until the log goes idle, a poll bound stopping it as
                 # before.
-                after = getattr(self, "cdc_read_after", None)
+                after = after if after is not None else getattr(self, "cdc_read_after", None)
                 passed = after is None
                 records = []
                 budget_records = 0
                 halted = False
-                max_seen_begin = start_lsn
-                lookahead = False
-                horizon_reached = False
+                max_non_begin_lsn = 0
+                max_commit_time: int | None = None
+                reached: int | None = None
+                last_lsn = 0
+                safe_restart = start_lsn
+                next_pending = pending_in
+                chunk_buffer = TransactionBuffer() if on_chunk is not None else None
+                chunk_committed: list[Any] = []
+                chunk_flushed_timeout = False
                 open_transactions = OpenTransactionRecords()
                 max_transaction_records = int(self.options.get("cdc.max.transaction.records", "100000"))
                 max_poll_records = int(self.options.get("cdc.max.poll.records", "200000"))
@@ -27957,6 +28866,12 @@ def register_lakeflow_source(spark):
                         for table, live in spill.start(tx_id, begin_lsn, own).items()
                     ]
                     records.extend(marks)
+                    if chunk_buffer is not None and tx_id in chunk_buffer.open:
+                        open_tx = chunk_buffer.open[tx_id]
+                        open_tx.records.clear()
+                        open_tx.pending_before = None
+                        for mark in marks:
+                            chunk_buffer.feed(mark)
                     # What is left of its counts: its BEGIN, and the SPILLING records, which
                     # compaction drops with it as it does the transaction's other records.
                     held_popped = held_bytes.pop(tx_id, 0)
@@ -28042,14 +28957,42 @@ def register_lakeflow_source(spark):
                     finished.clear()
                     finished_records = finished_bytes = 0
 
+                def _flush_stream_chunk(is_timeout: bool) -> bool:
+                    nonlocal budget_records, safe_restart, next_pending, chunk_flushed_timeout
+                    clock_ok = getattr(self, "_frontier_clock_ok", True)
+                    safe_restart, next_pending = _resolve_safe_restart(
+                        safe_restart,
+                        max_non_begin_lsn,
+                        max_commit_time,
+                        reached if is_timeout else None,
+                        frontiers,
+                        clock_ok=clock_ok,
+                    )
+                    _compact_finished(force=True)
+                    to_emit = list(chunk_committed)
+                    chunk_committed.clear()
+                    budget_records = 0
+                    if is_timeout:
+                        chunk_flushed_timeout = True
+                    return bool(
+                        on_chunk(
+                            to_emit,
+                            chunk_buffer,
+                            is_timeout,
+                            reached if is_timeout else None,
+                            last_lsn,
+                            safe_restart,
+                            next_pending,
+                        )
+                    )
+
                 # cdc.max.records is a soft boundary: once crossed, finish every
                 # transaction already observed so a transaction larger than the
                 # native boundary can make progress. An idle open transaction is
                 # still bounded by Informix's TIMEOUT control frame.
                 while (
-                    (budget_records < budget or open_transactions or not passed or lookahead)
+                    (on_chunk is not None or budget_records < budget or open_transactions or not passed)
                     and not halted
-                    and not horizon_reached
                     and empty_reads < 1
                     and not timed_out
                     and not truncated
@@ -28113,6 +29056,13 @@ def register_lakeflow_source(spark):
                             # condition for this finite poll instead of waiting for
                             # max_records timeout frames.
                             timed_out = True
+                            if "lsn" in record:
+                                reached = int(record["lsn"])
+                        if "lsn" in record:
+                            rec_lsn = int(record["lsn"])
+                            last_lsn = max(last_lsn, rec_lsn)
+                            if record["op"] not in _NON_DATA_FRONTIER_OPS:
+                                max_non_begin_lsn = max(max_non_begin_lsn, rec_lsn)
                         label = record.get("label", record.get("capture_label"))
                         if record["op"] == "METADATA" and label in labels:
                             if label in metadata_labels:
@@ -28150,20 +29100,28 @@ def register_lakeflow_source(spark):
                         spilling = spill is not None and spill.holds(tx_id)
                         if spilling and record["op"] in _DATA_OPS:
                             if spill.add(record):
-                                records.append(
-                                    {
-                                        "op": "SPILLING",
-                                        "tx_id": tx_id,
-                                        "lsn": int(record["lsn"]),
-                                        "table": record.get("table"),
-                                    }
-                                )
+                                mark = {
+                                    "op": "SPILLING",
+                                    "tx_id": tx_id,
+                                    "lsn": int(record["lsn"]),
+                                    "table": record.get("table"),
+                                }
+                                records.append(mark)
+                                if chunk_buffer is not None:
+                                    chunk_buffer.feed(mark)
                         else:
                             records.append(record)
                             if "tx_id" in record:
                                 tx_records[tx_id] = tx_records.get(tx_id, 0) + 1
                                 tx_bytes[tx_id] = tx_bytes.get(tx_id, 0) + size
+                            if chunk_buffer is not None and record["op"] != "COMMIT":
+                                chunk_buffer.feed(record)
                         if record["op"] == "COMMIT":
+                            if record.get("timestamp") is not None:
+                                ts = int(record["timestamp"])
+                                max_commit_time = (
+                                    ts if max_commit_time is None else max(max_commit_time, ts)
+                                )
                             # Progress is a commit past the one the poll must read past: those
                             # at or below it were served, and the stream drops them. Counted,
                             # a bound reached on them ended the poll with nothing it could
@@ -28179,21 +29137,11 @@ def register_lakeflow_source(spark):
                         if passed and record["op"] not in {"METADATA", "TIMEOUT"}:
                             budget_records += 1
                         if record["op"] == "BEGIN":
-                            begin_lsn_value = int(record["lsn"])
-                            max_seen_begin = max(max_seen_begin, begin_lsn_value)
                             open_transactions.begin(tx_id)
                             held_bytes.pop(tx_id, None)
-                            begins[tx_id] = begin_lsn_value
+                            begins[tx_id] = int(record["lsn"])
                             # A new transaction under a reused ID: only its BEGIN so far.
                             tx_records[tx_id], tx_bytes[tx_id] = 1, size
-                            if lookahead and begin_lsn_value > start_lsn:
-                                # We already finished at least one transaction past ``after``
-                                # and stayed open only so the restart horizon could advance
-                                # past ``start_lsn``. Recording this BEGIN puts it into
-                                # buffer.open (bounding restart safely) without reading the
-                                # new transaction's body in this poll.
-                                horizon_reached = True
-                                break
                         elif record["op"] in _DATA_OPS and not spilling:
                             open_transactions.append(tx_id, int(record["lsn"]))
                             if spill is not None and open_transactions.held(tx_id) > spill.threshold:
@@ -28215,9 +29163,17 @@ def register_lakeflow_source(spark):
                                 pages = spill.finish(tx_id, int(record["lsn"]))
                                 records[-1:-1] = pages
                                 held += len(pages)
+                                if chunk_buffer is not None:
+                                    for page in pages:
+                                        chunk_buffer.feed(page)
+                            if chunk_buffer is not None and record["op"] == "COMMIT":
+                                done = chunk_buffer.feed(record)
+                                if done is not None:
+                                    chunk_committed.append(done)
                             # A spilled transaction finishes the same way: nobody uses it.
                             if begin is not None and (
-                                record["op"] == "ROLLBACK"
+                                chunk_buffer is not None
+                                or record["op"] == "ROLLBACK"
                                 or (after is not None and int(record["lsn"]) <= after)
                             ):
                                 finished.add((tx_id, begin))
@@ -28243,34 +29199,58 @@ def register_lakeflow_source(spark):
                             # As far as the caller asked: what follows is the next poll's.
                             break
                     halted = halted or (
-                        seconds is not None and time.monotonic() - poll_started > seconds
+                        passed and seconds is not None and time.monotonic() - poll_started > seconds
                     )
-                    if (
-                        budget_records >= budget
-                        and passed
-                        and not open_transactions
-                        and not (halted or timed_out or truncated or horizon_reached)
-                        and max_seen_begin <= start_lsn
-                    ):
-                        # Every committed transaction in this poll began at or below start_lsn
-                        # (e.g. a single large transaction starting at start_lsn), so closing
-                        # without TIMEOUT would pin the restart horizon back at start_lsn and
-                        # re-read it whole on the next poll. Read ahead to the next BEGIN past
-                        # start_lsn (or TIMEOUT).
-                        lookahead = True
+                    if on_chunk is not None:
+                        if timed_out:
+                            _flush_stream_chunk(True)
+                        elif (
+                            budget_records >= budget
+                            and passed
+                            and chunk_committed
+                            and not (halted or truncated)
+                        ):
+                            if not _flush_stream_chunk(False):
+                                halted = True
+                safe_restart, next_pending = _resolve_safe_restart(
+                    safe_restart,
+                    max_non_begin_lsn,
+                    max_commit_time,
+                    reached if timed_out else None,
+                    frontiers,
+                    clock_ok=getattr(self, "_frontier_clock_ok", True),
+                )
+                if (
+                    on_chunk is not None
+                    and not chunk_flushed_timeout
+                    and (chunk_committed or timed_out)
+                ):
+                    _flush_stream_chunk(timed_out)
+                self.last_safe_restart = safe_restart
+                self.last_pending_frontier = next_pending
+                _note_frontier_hold(
+                    self.__dict__.setdefault("_frontier_hold_tracker", {}),
+                    start_lsn,
+                    safe_restart,
+                    pre_frontier,
+                )
                 # A poll that reached cdc.max.records with every transaction complete stops on
                 # purpose, so its last cdc.read.bytes read can end inside the next record. Like a
                 # truncated poll, it leaves that partial frame for the next poll, which
                 # replays from the last complete transaction.
-                stopped_at_budget = horizon_reached or (
-                    budget_records >= budget and not open_transactions and passed
+                stopped_at_budget = (budget_records >= budget and not open_transactions and passed) or (
+                    on_chunk is not None and halted
                 )
                 if parser.buffered_bytes and not (
                     timed_out or truncated or stopped_at_budget or halted
                 ):
                     # 59: CDC read ended with an incomplete native frame
                     raise InformixError(_m(59))
-                return records
+                return CdcReadResult(
+                    records=records,
+                    safe_restart=safe_restart,
+                    pending_frontier=next_pending,
+                )
             except BaseException as error:
                 active_error = error
                 raise
@@ -35347,6 +36327,7 @@ def register_lakeflow_source(spark):
             past_step = projection_schema_transition and (
                 _schema_fingerprint(capture_table) != fingerprint
             )
+            next_pending = None
             if shared_view is not None:
                 # The daemon already assembled and fanned out this shard's transactions and
                 # re-validated the schema; take them as-is (no Informix I/O, no re-fetch).
@@ -35356,11 +36337,7 @@ def register_lakeflow_source(spark):
                     shared_view.open_begin,
                     shared_view.reached_lsn,
                 )
-                # A shard's open BEGIN is this table's; its restart floor is every table's.
-                open_floor = shared_view.open_floor
-                restart_floor = (
-                    open_floor if shared_view.restart_floor is None else shared_view.restart_floor
-                )
+                open_floor, restart_floor, next_pending = _shared_view_floors(shared_view)
             elif (past_step and replay_stop is None) or (
                 replay_stop is not None and replay_stop <= int(checkpoint["commit_lsn"])
             ):
@@ -35378,27 +36355,21 @@ def register_lakeflow_source(spark):
                 # A replay of a step that read changes reads its committed range, every change
                 # of which was committed while the step's generation was live. It captures with
                 # the live layout, which spans the ALTERs since, and is shaped by it below.
-                raw_records = self._read_changes_with_reconnect(
-                    [
-                        _capture_descriptor(
-                            table if past_step else capture_table, _database_encoding(self.options)
-                        )
-                    ],
-                    restart,
-                    self._table_int_option(options, "cdc.timeout", 5, minimum=1),
-                    self._table_int_option(
-                        options, "cdc.max.records", _DEFAULT_CDC_MAX_RECORDS, minimum=1, maximum=256
+                raw_records, safe_restart, next_pending = _direct_stream_read(
+                    self,
+                    _capture_descriptor(
+                        table if past_step else capture_table, _database_encoding(self.options)
                     ),
-                    table=table,
-                    # Read past what the checkpoint already served (see read_changes).
-                    after=int(checkpoint["commit_lsn"]),
+                    table,
+                    restart,
+                    options,
+                    max_rows,
+                    checkpoint,
                 )
                 table = self._refresh_table_schema(table, fingerprint)
                 committed, caught_up, open_begin, reached = _transaction_batch(raw_records)
-                # Without TIMEOUT, cap restart at the highest BEGIN seen (see _unseen_begin_floor).
                 open_floor = open_begin
-                horizon = _unseen_begin_floor(raw_records, restart, reached is not None)
-                restart_floor = min((v for v in (open_floor, horizon) if v is not None), default=None)
+                restart_floor = _cap_restart(open_floor, safe_restart)
             recovered = self._drop_scanned_changes(
                 table, checkpoint, options, _recover(committed, checkpoint), reached
             )
@@ -35627,10 +36598,11 @@ def register_lakeflow_source(spark):
                     and min(reached, quiet_bound) > int(end["commit_lsn"])
                 ):
                     quiet = min(reached, quiet_bound)
+                    quiet_begin = quiet if restart_floor is None else min(quiet, restart_floor)
                     end = _offset(
                         quiet,
                         quiet,
-                        quiet,
+                        quiet_begin,
                         None,
                         "stream",
                         capture_table,
@@ -35654,10 +36626,13 @@ def register_lakeflow_source(spark):
                 if (open_floor is None or open_floor >= replay_stop) and replay_stop > int(
                     end["commit_lsn"]
                 ):
+                    replay_begin = (
+                        replay_stop if restart_floor is None else min(replay_stop, restart_floor)
+                    )
                     end = _offset(
                         replay_stop,
                         replay_stop,
-                        replay_stop,
+                        replay_begin,
                         None,
                         "stream",
                         capture_table,
@@ -35688,6 +36663,8 @@ def register_lakeflow_source(spark):
                         raise InformixError(_m(493, table.exposed_name))
                 end = {**end, "incremental": {**copy, "windows": windows}}
             end = _with_backlog_streak(end, start, row_budget_reached)
+            if end != start:
+                end = _with_frontier(end, next_pending)
             return iter(output), end
 
 

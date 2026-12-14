@@ -12,6 +12,10 @@ import time
 from dataclasses import replace
 from typing import Callable
 
+from databricks.labs.community_connector.sources.informix.informix_frontier import (
+    _cap_restart,
+    _index_scan_read_changes,
+)
 from databricks.labs.community_connector.sources.informix.informix_host_sharing import (
     _capture_descriptor,
     _database_encoding,
@@ -34,7 +38,6 @@ from databricks.labs.community_connector.sources.informix.informix_keys import (
 )
 from databricks.labs.community_connector.sources.informix.informix_offsets import _validated_offset
 from databricks.labs.community_connector.sources.informix.informix_options import (
-    _DEFAULT_CDC_MAX_RECORDS,
     _DEFAULT_SNAPSHOT_ISOLATION,
     _INDEX_SCAN_FOLLOW_ROWS,
     _INDEX_SCAN_FOLLOW_SECONDS,
@@ -43,8 +46,6 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _INDEX_SCAN_LOOKUP_CHARS,
     _INDEX_SCAN_LOOKUP_ROWS,
     _INDEX_SCAN_MOVED_ROWS,
-    _INDEX_SCAN_POLL_RECORDS,
-    _INDEX_SCAN_POLL_SECONDS,
     _INDEX_SCAN_PROOF_SECONDS,
     _INDEX_SCAN_ROW_READS,
     _INDEX_SCAN_SETTLE_ATTEMPTS,
@@ -71,7 +72,6 @@ from databricks.labs.community_connector.sources.informix.informix_registration 
     ConnectionCapacityUnavailable,
     Table,
 )
-from databricks.labs.community_connector.sources.informix.informix_shards import _unseen_begin_floor
 from databricks.labs.community_connector.sources.informix.informix_transactions import (
     _before_lsn,
     _dropped_mount_error,
@@ -208,6 +208,7 @@ class _IndexScanMixin:
         # positions before and after its read, and its staged page's index (None if empty).
         pages: list[tuple[tuple | None, int, int, int | None]] = []
         bounds: list[tuple] = []
+        pending_frontier = None
 
         # pylint: disable-next=too-many-branches,too-many-locals,too-many-statements
         def follow(target: int, proof: bool = False) -> None:
@@ -222,7 +223,7 @@ class _IndexScanMixin:
             # alone, which failed for a full refresh (438). So it is waited for as long as a
             # poll may take, then taken as read; on a log nothing has written to since
             # ``target`` 30 s, as such a log may get no checkpoint to show it.
-            nonlocal start, last_commit
+            nonlocal start, last_commit, pending_frontier
             if not follows:
                 return
             began = time.monotonic()
@@ -237,17 +238,15 @@ class _IndexScanMixin:
                     and time.monotonic() - idle_since >= _INDEX_SCAN_PROOF_SECONDS
                     and bridge.current_lsn() <= target
                 )
-                records = bridge.read_changes(
-                    [capture],
-                    start,
-                    timeout,
-                    _DEFAULT_CDC_MAX_RECORDS,
-                    budget=_INDEX_SCAN_POLL_RECORDS,
-                    # A table that keeps changing never lets the session go idle: the poll
-                    # ends at the first commit past the target, or to let the waits below
-                    # be checked.
-                    until=target,
-                    seconds=_INDEX_SCAN_POLL_SECONDS,
+                # A table that keeps changing never lets the session go idle: the poll
+                # ends at the first commit past the target, or to let the waits below
+                # be checked.
+                records, safe, pending_frontier = _index_scan_read_changes(
+                    self._bridge,
+                    bridge,
+                    capture,
+                    (start, timeout, target, last_commit),
+                    pending_frontier,
                 )
                 _refuse_altered_changes(records, (*keys, *table.primary_keys), table, self.options)
                 committed, _caught_up, open_begin, reached = _transaction_batch(records)
@@ -339,10 +338,10 @@ class _IndexScanMixin:
                                 )
                                 if key not in doubt and key not in raw:
                                     raw[key] = [row[name] for name in keys] if key else None
-                # As the stream restarts: at the oldest open BEGIN, else capped by seen BEGINs.
-                horizon = _unseen_begin_floor(records, start, idle)
-                start = open_begin if open_begin is not None else max(start, last_commit)
-                start = min(start, horizon) if horizon is not None else start
+                # As the stream restarts: oldest open BEGIN capped by proven safe_restart.
+                start = _cap_restart(
+                    open_begin if open_begin is not None else max(start, last_commit), safe
+                )
                 if last_commit > target or (idle and (not proof or reached >= target)):
                     break
                 # The short wait is for proof alone, from the first idle poll: a backlog runs first.
