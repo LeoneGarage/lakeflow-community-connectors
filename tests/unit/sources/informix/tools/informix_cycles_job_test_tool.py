@@ -104,7 +104,10 @@
 # informix-silver-pipeline), stop_on_mismatch (default true), restart_on_stall (default true),
 # resume_test (default true), staging_location (the connection's snapshot.staging.location,
 # where the scan's progress is read from; without access to it the resume test is skipped),
-# and smoke=true, which checks AWS, SSM, the pipeline API, both compares and the event
+# concurrent_workload (default false: true also runs concurrent_cdc_workload.sh, staged beside
+# this notebook, inside the container next to the NewHealth workload, for overlapping
+# transactions; see that script), and smoke=true, which checks AWS, SSM, the pipeline API,
+# both compares and the event
 # tables without restarting the container or running the pipelines. The pipelines are found
 # by name and their tables in the catalog and schema each writes to, so a recreated pipeline
 # or workspace needs no edit.
@@ -130,6 +133,7 @@ dbutils.widgets.dropdown("stop_on_mismatch", "true", ["true", "false"])
 dbutils.widgets.dropdown("restart_on_stall", "true", ["true", "false"])
 dbutils.widgets.dropdown("resume_test", "true", ["true", "false"])
 dbutils.widgets.text("staging_location", "/Volumes/members/connector_bronze/informix_cdc_state")
+dbutils.widgets.dropdown("concurrent_workload", "false", ["false", "true"])
 CYCLES = int(dbutils.widgets.get("cycles"))
 TRIGGERED_SECONDS = int(float(dbutils.widgets.get("triggered_minutes")) * 60)
 # A triggered update ends by itself; one still running after this long is stopped, and the
@@ -149,6 +153,12 @@ STOP_ON_MISMATCH = dbutils.widgets.get("stop_on_mismatch") == "true"
 RESTART_ON_STALL = dbutils.widgets.get("restart_on_stall") == "true"
 RESUME_TEST = dbutils.widgets.get("resume_test") == "true"
 STAGING = dbutils.widgets.get("staging_location").rstrip("/")
+CONCURRENT_WORKLOAD = dbutils.widgets.get("concurrent_workload") == "true"
+# The concurrent workload's script, staged beside this notebook, and how many sessions it runs.
+CONCURRENT_SCRIPT = "concurrent_cdc_workload.sh"
+CONCURRENT_WORKERS = 3
+# Both workloads' processes, as the restart and the end-of-workload checks count them.
+WORKLOAD_PROCESSES = "newhealth_cdc_workload|concurrent_cdc_workload"
 
 SCOPE = "informix-cycles"
 SCHEMA = "main.informix_cycles"
@@ -200,7 +210,7 @@ event(
     f"run {RUN_ID}: {CYCLES} cycles, triggered updates only, until "
     f"{TRIGGERED_SECONDS // 60} min after the workload starts, smoke={SMOKE}, "
     f"stop_on_mismatch={STOP_ON_MISMATCH}, resume_test={RESUME_TEST}, "
-    f"restart_on_stall={RESTART_ON_STALL}",
+    f"restart_on_stall={RESTART_ON_STALL}, concurrent_workload={CONCURRENT_WORKLOAD}",
 )
 
 # COMMAND ----------
@@ -877,21 +887,53 @@ def restart_container(cycle):
     while time.time() < deadline:
         out = ssm(
             "docker exec informix-cdc sh -c "
-            "'ps -ef | grep -v grep | grep -c newhealth_cdc_workload; true' 2>&1; true",
+            f"'ps -ef | grep -v grep | grep -c -E \"{WORKLOAD_PROCESSES}\"; true' 2>&1; true",
             120,
         )
         count = out.strip().splitlines()[-1] if out.strip() else "?"
         if count.isdigit() and int(count) > 0:
             event(cycle, "restart", f"incremental workload running ({count} processes)")
-            return time.time()
+            started = time.time()
+            if CONCURRENT_WORKLOAD:
+                start_concurrent_workload(cycle)
+            return started
         time.sleep(30)
     raise RuntimeError("the Informix workload did not start within 25 minutes")
+
+
+def start_concurrent_workload(cycle):
+    # The concurrent workload beside the NewHealth one, for as long (see the script): staged
+    # from this notebook's folder into the container, run detached, and confirmed running.
+    # The container's next restart ends it with everything else.
+    script = (pathlib.Path(os.getcwd()) / CONCURRENT_SCRIPT).read_text()
+    encoded = base64.b64encode(script.encode()).decode()
+    env = (
+        "-e INFORMIXDIR=/opt/ibm/informix -e INFORMIXSERVER=informix_tcp "
+        f"-e CONCURRENT_CDC_WORKERS={CONCURRENT_WORKERS} -e CONCURRENT_CDC_DURATION_MINUTES=30"
+    )
+    out = ssm(
+        f"printf %s {encoded} | base64 -d > /tmp/{CONCURRENT_SCRIPT}; "
+        f"docker cp /tmp/{CONCURRENT_SCRIPT} informix-cdc:/tmp/{CONCURRENT_SCRIPT}; "
+        f"docker exec -d {env} informix-cdc bash -c "
+        f"'bash /tmp/{CONCURRENT_SCRIPT} > /tmp/concurrent_cdc_workload.log 2>&1'; "
+        "sleep 10; docker exec informix-cdc sh -c "
+        "'ps -ef | grep -v grep | grep -c concurrent_cdc_workload; true' 2>&1; true",
+        120,
+    )
+    count = out.strip().splitlines()[-1] if out.strip() else "?"
+    if not (count.isdigit() and int(count) > 0):
+        raise RuntimeError(f"the concurrent workload did not start: {out.strip()[-300:]}")
+    event(
+        cycle,
+        "restart",
+        f"concurrent workload running ({CONCURRENT_WORKERS} sessions, {count} processes)",
+    )
 
 
 def workload_running():
     out = ssm(
         "docker exec informix-cdc sh -c "
-        "'ps -ef | grep -v grep | grep -c newhealth_cdc_workload; true' 2>&1; true",
+        f"'ps -ef | grep -v grep | grep -c -E \"{WORKLOAD_PROCESSES}\"; true' 2>&1; true",
         120,
     )
     count = out.strip().splitlines()[-1] if out.strip() else "?"
