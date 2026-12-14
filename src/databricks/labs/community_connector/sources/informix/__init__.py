@@ -15,6 +15,7 @@ from databricks.labs.community_connector.sources.informix.informix_registration 
     _install_registration,
     _redacted_partitions,
     _replay_reader_range,
+    _without_credentials,
 )
 from databricks.labs.community_connector.sparkpds import LakeflowSource
 from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (
@@ -73,6 +74,15 @@ class InformixPartitionedStreamReader(LakeflowPartitionedStreamReader):
     def prepareForTriggerAvailableNow(self) -> None:
         self.lakeflow_connect.prepare_for_trigger_available_now()
 
+    def __getstate__(self):
+        # Pickled only into the read function its executors run (PySpark's
+        # plan_data_source_read), which reads partition descriptors: without the
+        # credentials (see InformixDataSource.streamReader).
+        state = self.__dict__.copy()
+        state["options"] = _without_credentials(self.options)
+        state["table_options"] = _without_credentials(self.table_options)
+        return state
+
     def partitions(self, start, end):
         # A .unl split's descriptor carries the staging bearer token: printed, it shows it
         # redacted (_RedactedPartition).
@@ -91,7 +101,8 @@ class InformixDataSource(LakeflowSource, metaclass=_InformixSourceType):
     Spark pickles a class from a package by name, and every process that uses it imports
     the connector afresh. Only the driver can tell which pipeline and update this is and
     hold workspace credentials, so pickling the class there gathers them and sends them
-    along; unpickling it installs them (see _pickled_source).
+    along; unpickling it installs them (see _pickled_source). A partitioned reader's
+    executors are sent neither them nor the connection's credentials (see streamReader).
     """
 
     _lakeflow_connect_cls = InformixLakeflowConnect
@@ -102,12 +113,33 @@ class InformixDataSource(LakeflowSource, metaclass=_InformixSourceType):
 
     def streamReader(self, schema):
         if self.lakeflow_connect.is_partitioned(self.options[TABLE_NAME]):
+            # Pickled from now on, this source and its connector go only to the reader's
+            # executors: the plan worker pickles them into the read function they run, and
+            # no other process pickles a source after asking it for this reader. They read
+            # partition descriptors -- staged pages, embedded rows, .unl splits with their
+            # own files-scoped token -- and connect to neither Informix nor Lakebase, so
+            # the registration, which brings the driver's workspace token, and the
+            # credentials stay here (see __reduce_ex__).
+            self._partition_reads_only = True
+            self.lakeflow_connect._partition_reads_only = True
             return InformixPartitionedStreamReader(self.options, schema, self.lakeflow_connect)
         # Not partitioned: the base raises, and Spark asks for the simple reader.
         return super(LakeflowSource, self).streamReader(schema)
 
     def simpleStreamReader(self, schema):
+        # Not marked as streamReader marks a partitioned reader's source: a simple reader's
+        # executor replays a batch Spark has no prefetched rows for with a full read.
         return InformixStreamReader(self.options, schema, self.lakeflow_connect)
+
+    def __reduce_ex__(self, protocol):
+        if not self.__dict__.get("_partition_reads_only"):
+            return super().__reduce_ex__(protocol)
+        # For a partitioned reader's executors (see streamReader): by a function of this
+        # module, not by the class, whose pickle brings the registration (_pickled_source).
+        return _partition_reading_source, (
+            _without_credentials(self.options),
+            self.lakeflow_connect,
+        )
 
 
 def _active_spark_session():
@@ -119,6 +151,14 @@ def _active_spark_session():
         return SparkSession.getActiveSession() or SparkSession.active()
     except Exception:  # pylint: disable=broad-except
         return None
+
+
+def _partition_reading_source(options, lakeflow_connect):
+    # A partitioned reader's source as its executors get it (see __reduce_ex__).
+    source = InformixDataSource.__new__(InformixDataSource)
+    source.options, source.lakeflow_connect = options, lakeflow_connect
+    source._partition_reads_only = True
+    return source
 
 
 def _restored_source(state):

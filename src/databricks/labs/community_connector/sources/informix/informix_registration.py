@@ -1076,6 +1076,30 @@ def _install_registration(state: dict[str, Any]) -> None:
             _CAPTURED_WORKSPACE.pop(key, None)
 
 
+# The options holding a credential. transform.hash.key is a secret too, but an executor
+# hashes with it.
+_CREDENTIAL_OPTIONS = frozenset(
+    {
+        "password",
+        "authentication.pam.echo.response",
+        "lakebase.password",
+        "lakebase.admin_password",
+        "lakebase.workspace.token",
+    }
+)
+
+
+def _without_credentials(options: Any) -> dict[Any, Any]:
+    # Docstring: ``options`` without its credentials, for a partitioned reader's executors,
+    # which read partition descriptors only (see InformixDataSource.streamReader). A name
+    # matches in any case: Spark hands options over in either.
+    return {
+        name: value
+        for name, value in options.items()
+        if not (isinstance(name, str) and name.lower() in _CREDENTIAL_OPTIONS)
+    }
+
+
 def _informix_available_now_base(base: type, spark_session: Any | None = None) -> type:
     # Docstring: Wrap the generated reader base without changing the shared adapter source.
 

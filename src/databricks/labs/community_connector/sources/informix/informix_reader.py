@@ -94,6 +94,7 @@ from databricks.labs.community_connector.sources.informix.informix_registration 
     _install_registration,
     _marks_read_start,
     _resnapshot_range,
+    _without_credentials,
 )
 from databricks.labs.community_connector.sources.informix.informix_shards import (
     _schema_fingerprint,
@@ -290,13 +291,19 @@ class _ReaderMixin:
         # gets a page's moved rows from its descriptor, and reads a manifest itself.
         for name in _SCAN_CACHES:
             state.pop(name, None)
-        if _INFORMIX_REGISTRATION_CONTEXT["scope"]:
+        if state.get("_partition_reads_only"):
+            # For a partitioned reader's executors, which read partition descriptors only
+            # (see InformixDataSource.streamReader): no registration, which brings the
+            # driver's workspace token, and no credentials.
+            state["options"] = _without_credentials(self.options)
+        elif _INFORMIX_REGISTRATION_CONTEXT["scope"]:
             # Captured again here when old, on the driver (see _driver_registration).
             registration = _driver_registration()
             if _GENERATED_TRIGGER_BASE is None:
-                # Registered by class from a package: an executor imports this module
-                # afresh and is handed only readers, so what the driver gathered goes with
-                # them. The merged file's globals go with its code.
+                # Registered by class from a package: a planner, or a simple reader's
+                # executor replaying a batch, imports this module afresh and is handed
+                # only readers, so what the driver gathered goes with them. The merged
+                # file's globals go with its code.
                 state["_driver_registration"] = registration
         return state
 

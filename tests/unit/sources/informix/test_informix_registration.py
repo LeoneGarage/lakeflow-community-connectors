@@ -498,8 +498,9 @@ class RegistrationContractTests(LakeflowContractCase):
         self.assertTrue(all(state.get("host") and state.get("token") for state in seen), seen)
 
     def test_a_connector_from_the_package_carries_the_registration_to_executors(self):
-        # An executor is handed readers, not the class, and imports the module afresh: the
-        # connector's pickled state brings what the driver gathered.
+        # A planner, or a simple reader's executor, is handed readers, not the class, and
+        # imports the module afresh: the connector's pickled state brings what the driver
+        # gathered. A partitioned reader's executors get none of it (below).
         connector = self.connector(FakeBridge())
         module = informix_module
         scope = connector._pipeline_scope()
@@ -525,6 +526,91 @@ class RegistrationContractTests(LakeflowContractCase):
             module._INFORMIX_REGISTRATION_CONTEXT, {"scope": None, "request": None}
         ):
             self.assertNotIn("_driver_registration", connector.__getstate__())
+
+    def test_a_partitioned_readers_executors_get_no_registration_or_credentials(self):
+        # The plan worker pickles the partitioned reader and its data source into the read
+        # function every executor runs (PySpark's plan_data_source_read). The executors
+        # read partition descriptors only, yet they were sent the registration, with the
+        # driver's unscoped workspace token, and every credential option. A source not yet
+        # asked for that reader, as the creation worker pickles it for the planners, and a
+        # simple reader, whose executors replay a batch with a full read, still carry
+        # them.
+        import databricks.labs.community_connector.sources.informix as package
+
+        try:
+            from pyspark.serializers import CloudPickleSerializer
+        except ImportError:  # no PySpark here: the standard pickler takes the same path
+            CloudPickleSerializer = lambda: pickle  # noqa: E731
+
+        secrets = {
+            "password": "informix-secret",
+            "authentication.pam.echo.response": "echo-secret",
+            "lakebase.admin_password": "admin-secret",
+        }
+        connector = self.connector(FakeBridge(), **secrets, **{"transform.hash.key": "hash-secret"})
+        secrets["lakebase.password"] = connector.options["lakebase.password"]
+        options = {"tableName": "app.orders", **connector.options}
+        scope = connector._pipeline_scope()
+        context, workspace = (
+            informix_module._INFORMIX_REGISTRATION_CONTEXT,
+            informix_module._CAPTURED_WORKSPACE,
+        )
+
+        def source():
+            made = object.__new__(package.InformixDataSource)
+            made.options, made.lakeflow_connect = dict(options), connector
+            return made
+
+        def carried(data):
+            return [
+                value for value in (*secrets.values(), "driver-token") if value.encode() in data
+            ]
+
+        with (
+            mock.patch.dict(context, {"scope": scope, "request": None, "reset_at": None}),
+            mock.patch.dict(workspace, {"host": "https://ws", "token": "driver-token"}, clear=True),
+            mock.patch.object(type(connector), "is_partitioned", return_value=True),
+        ):
+            # The creation worker's pickle, for the planners: everything goes.
+            for_planners = CloudPickleSerializer().dumps(source())
+            self.assertEqual(len(carried(for_planners)), len(secrets) + 1)
+            simple = source().simpleStreamReader(None)
+            self.assertEqual(len(carried(CloudPickleSerializer().dumps(simple))), len(secrets) + 1)
+            # The plan worker's, for the executors of a partitioned read.
+            partitioned_source = source()
+            reader = partitioned_source.streamReader(None)
+            self.assertIsInstance(reader, package.InformixPartitionedStreamReader)
+            for_executors = CloudPickleSerializer().dumps((reader, partitioned_source))
+            self.assertEqual(carried(for_executors), [])
+            self.assertIn(b"hash-secret", for_executors)  # executors hash with it
+            # An executor: nothing installed, and it reads a descriptor.
+            context.update(scope=None, request=None, reset_at=None)
+            workspace.clear()
+            executor_reader, executor_source = CloudPickleSerializer().loads(for_executors)
+            self.assertEqual(workspace, {})
+            self.assertIsNone(context["scope"])
+            self.assertIsInstance(executor_source, package.InformixDataSource)
+            self.assertIs(executor_source.lakeflow_connect, executor_reader.lakeflow_connect)
+            for held in (
+                executor_reader.options,
+                executor_reader.table_options,
+                executor_reader.lakeflow_connect.options,
+                executor_source.options,
+            ):
+                self.assertFalse(set(secrets) & set(held), held)
+            self.assertEqual(
+                executor_reader.lakeflow_connect.options["transform.hash.key"], "hash-secret"
+            )
+            rows = [{"id": 1, "value": "a"}]
+            descriptor = connector._embedded_descriptor(None, connector._encode_embedded_rows(rows))
+            self.assertEqual(
+                list(executor_reader.lakeflow_connect.read_partition("app.orders", descriptor, {})),
+                rows,
+            )
+            # The planners' copy installs what the driver gathered, as before.
+            CloudPickleSerializer().loads(for_planners)
+            self.assertEqual(context["scope"], scope)
+            self.assertEqual(workspace["token"], "driver-token")
 
     def test_an_index_scan_whose_staged_pages_are_gone_is_not_taken_up(self):
         # Its record was taken up while a page it names was gone: the resume then refused it

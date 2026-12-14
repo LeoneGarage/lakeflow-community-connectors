@@ -5041,6 +5041,30 @@ def register_lakeflow_source(spark):
                 _CAPTURED_WORKSPACE.pop(key, None)
 
 
+    # The options holding a credential. transform.hash.key is a secret too, but an executor
+    # hashes with it.
+    _CREDENTIAL_OPTIONS = frozenset(
+        {
+            "password",
+            "authentication.pam.echo.response",
+            "lakebase.password",
+            "lakebase.admin_password",
+            "lakebase.workspace.token",
+        }
+    )
+
+
+    def _without_credentials(options: Any) -> dict[Any, Any]:
+        # Docstring: ``options`` without its credentials, for a partitioned reader's executors,
+        # which read partition descriptors only (see InformixDataSource.streamReader). A name
+        # matches in any case: Spark hands options over in either.
+        return {
+            name: value
+            for name, value in options.items()
+            if not (isinstance(name, str) and name.lower() in _CREDENTIAL_OPTIONS)
+        }
+
+
     def _informix_available_now_base(base: type, spark_session: Any | None = None) -> type:
         # Docstring: Wrap the generated reader base without changing the shared adapter source.
 
@@ -30509,13 +30533,19 @@ def register_lakeflow_source(spark):
             # gets a page's moved rows from its descriptor, and reads a manifest itself.
             for name in _SCAN_CACHES:
                 state.pop(name, None)
-            if _INFORMIX_REGISTRATION_CONTEXT["scope"]:
+            if state.get("_partition_reads_only"):
+                # For a partitioned reader's executors, which read partition descriptors only
+                # (see InformixDataSource.streamReader): no registration, which brings the
+                # driver's workspace token, and no credentials.
+                state["options"] = _without_credentials(self.options)
+            elif _INFORMIX_REGISTRATION_CONTEXT["scope"]:
                 # Captured again here when old, on the driver (see _driver_registration).
                 registration = _driver_registration()
                 if _GENERATED_TRIGGER_BASE is None:
-                    # Registered by class from a package: an executor imports this module
-                    # afresh and is handed only readers, so what the driver gathered goes with
-                    # them. The merged file's globals go with its code.
+                    # Registered by class from a package: a planner, or a simple reader's
+                    # executor replaying a batch, imports this module afresh and is handed
+                    # only readers, so what the driver gathered goes with them. The merged
+                    # file's globals go with its code.
                     state["_driver_registration"] = registration
             return state
 
