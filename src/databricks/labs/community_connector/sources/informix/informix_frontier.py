@@ -226,13 +226,57 @@ def _frontier_from_offset(offset: dict[str, Any]) -> FrontierSample | None:
     upper_lsn = _parse_frontier_lsn(offset.get("frontier_until"))
     if safe_lsn is None or upper_lsn is None or safe_lsn > upper_lsn:
         return None
-    return FrontierSample(safe_lsn=safe_lsn, upper_lsn=upper_lsn)
+    return FrontierSample(
+        safe_lsn=safe_lsn,
+        upper_lsn=upper_lsn,
+        utc_time=_bound_frontier_utc(offset.get("frontier_utc"), safe_lsn),
+    )
+
+
+def _bound_frontier_utc(raw: Any, safe_lsn: int) -> int | None:
+    # Docstring: The sample time an offset carries for its pending frontier, or None.
+    #
+    # Written as "<utc>@<frontier_begin>", the time names the sample it was taken with. A
+    # version that knows only frontier_begin and frontier_until replaces those with a later
+    # sample and leaves this field as it was: read as that sample's time, an earlier time
+    # took a commit made before the sample for proof the read had passed it, and the
+    # restart moved over a transaction not yet delivered. A time naming another sample, or
+    # written without one, is ignored, so the frontier is proven by LSN alone.
+
+    if not isinstance(raw, str):
+        return None
+    utc, separator, named = raw.partition("@")
+    if not separator or _parse_frontier_lsn(named) != safe_lsn:
+        return None
+    return _parse_frontier_lsn(utc)
+
+
+def _frontier_wire_tuple(
+    sample: FrontierSample | None,
+) -> tuple[int, int, int | None] | None:
+    # Docstring: Plain wire-safe tuple ``(safe_lsn, upper_lsn, utc_time)`` for shard views/IPC.
+
+    if sample is None:
+        return None
+    return (sample.safe_lsn, sample.upper_lsn, sample.utc_time)
+
+
+def _checkpoint_frontier_tuple(
+    checkpoint: dict[str, Any],
+) -> tuple[int, int, int | None] | None:
+    # Docstring: Extract a checkpoint's carried frontier as a wire-safe tuple, or None.
+
+    return _frontier_wire_tuple(_frontier_from_offset(checkpoint))
 
 
 def _with_frontier(offset: dict[str, Any], pending: FrontierSample | None) -> dict[str, Any]:
     # Docstring: Attach or strip advisory pending-frontier fields on a moving offset.
 
-    cleaned = {k: v for k, v in offset.items() if k not in {"frontier_begin", "frontier_until"}}
+    cleaned = {
+        k: v
+        for k, v in offset.items()
+        if k not in {"frontier_begin", "frontier_until", "frontier_utc"}
+    }
     if pending is None:
         return cleaned
     try:
@@ -243,7 +287,72 @@ def _with_frontier(offset: dict[str, Any], pending: FrontierSample | None) -> di
         return cleaned
     cleaned["frontier_begin"] = str(pending.safe_lsn)
     cleaned["frontier_until"] = str(pending.upper_lsn)
+    if pending.utc_time is not None:
+        cleaned["frontier_utc"] = f"{pending.utc_time}@{pending.safe_lsn}"
     return cleaned
+
+
+def _prepare_frontiers(
+    pending_in: FrontierSample | tuple[FrontierSample, ...] | list[FrontierSample] | None,
+    pre_frontier: FrontierSample | None,
+    bridge,
+) -> list[FrontierSample]:
+    # Docstring: Combine carried pending frontier(s) with ``pre_frontier``, guarding
+    # carried ``utc_time`` witnesses against cross-update backward server clock steps.
+
+    items: list[FrontierSample] = []
+    if isinstance(pending_in, FrontierSample):
+        raw_pending: list[FrontierSample] = [pending_in]
+    elif isinstance(pending_in, (list, tuple)):
+        raw_pending = [item for item in pending_in if isinstance(item, FrontierSample)]
+    else:
+        raw_pending = []
+    live_utc = getattr(bridge, "_frontier_last_utc", None)
+    if pre_frontier is not None and pre_frontier.utc_time is not None:
+        live_utc = pre_frontier.utc_time
+    for sample in raw_pending:
+        if sample.utc_time is not None:
+            if live_utc is None:
+                # Without a live server clock sample to confirm monotonicity, rely only on
+                # the carried frontier's pure-LSN upper_lsn witness.
+                sample = FrontierSample(safe_lsn=sample.safe_lsn, upper_lsn=sample.upper_lsn)
+            elif live_utc < sample.utc_time:
+                # Server clock regressed since the carried frontier was recorded: disable
+                # clock witnesses and fall back to pure-LSN upper_lsn.
+                bridge._frontier_clock_ok = False
+                sample = FrontierSample(safe_lsn=sample.safe_lsn, upper_lsn=sample.upper_lsn)
+        items.append(sample)
+    if pre_frontier is not None:
+        items.append(pre_frontier)
+    return items
+
+
+def _seed_shard_frontier(shard, identity: str, candidate) -> None:
+    # Docstring: Record a subscriber's carried checkpoint frontier on ``shard`` so a fresh
+    # driver process inherits uncovered frontiers from earlier AvailableNow updates.
+
+    if candidate is None:
+        return
+    if isinstance(candidate, tuple):
+        if len(candidate) < 2:
+            return
+        utc = None if len(candidate) < 3 or candidate[2] is None else int(candidate[2])
+        candidate = FrontierSample(int(candidate[0]), int(candidate[1]), utc)
+    if not isinstance(candidate, FrontierSample):
+        return
+    restart = shard.shared_restart
+    if restart is not None and candidate.safe_lsn <= restart:
+        return
+    shard.seeded_frontiers[identity] = candidate
+
+
+def _shard_pending_frontiers(shard) -> tuple[FrontierSample, ...] | None:
+    # Docstring: Collect the shard's own pending frontier plus any subscriber-seeded ones.
+
+    with shard.condition:
+        items = [shard.pending_frontier] if shard.pending_frontier is not None else []
+        items.extend(shard.seeded_frontiers.values())
+    return tuple(items) if items else None
 
 
 def _query_logbuff_bytes(bridge) -> int:
@@ -608,6 +717,33 @@ def _direct_stream_read(
     return result.records, safe_restart, result.pending_frontier
 
 
+def _capped_idle_offset(
+    offset_fn,
+    position: int,
+    restart_floor: int | None,
+    capture_table,
+    capture_schema_id: str,
+    pipeline_scope: str,
+    checkpoint: dict[str, Any],
+) -> dict[str, Any]:
+    # Docstring: Build a stream idle-landing offset at ``position`` with ``begin_lsn``
+    # capped at ``restart_floor`` (never exceeding ``position``).
+
+    begin = position if restart_floor is None else min(position, restart_floor)
+    return offset_fn(
+        position,
+        position,
+        begin,
+        None,
+        "stream",
+        capture_table,
+        capture_schema_id,
+        pipeline_scope,
+        trigger_generation=checkpoint.get("trigger_generation"),
+        trigger_high_water=checkpoint.get("trigger_high_water"),
+    )
+
+
 def _shared_view_floors(shared_view) -> tuple[int | None, int | None, FrontierSample | None]:
     # Docstring: Extract ``(open_floor, restart_floor, pending_frontier)`` from a shard view.
 
@@ -837,6 +973,12 @@ def _shard_publish_batch(
         # left, the read's position is no one's (see _recompute_restart_locked).
         shard._recompute_restart_locked()
         shard.pending_frontier = pending_frontier
+        for seeded_id in [
+            ident
+            for ident, sample in shard.seeded_frontiers.items()
+            if sample.safe_lsn <= effective_safe
+        ]:
+            shard.seeded_frontiers.pop(seeded_id, None)
         # Where this read's scan got to, for the reach check in snapshot: the open
         # transactions pin read_position to their oldest BEGIN, below where the scan went.
         shard.read_reach = max(
@@ -877,6 +1019,7 @@ def _shard_run_read(
     # supports it, else finite read + ingest).
 
     table = subscribers[next(iter(schema_map))]["table"]
+    pending_in = _shard_pending_frontiers(shard)
     if getattr(reader._bridge, "supports_cdc_chunking", False) and hasattr(
         reader, "_read_cdc_with_reconnect"
     ):
@@ -898,7 +1041,7 @@ def _shard_run_read(
             shard.max_records,
             table=table,
             after=after,
-            pending_frontier=shard.pending_frontier,
+            pending_frontier=pending_in,
             on_chunk=on_chunk,
         )
         if chunk_state["used"]:
@@ -915,7 +1058,7 @@ def _shard_run_read(
             safe_restart=result.safe_restart,
             pending_frontier=result.pending_frontier,
         )
-    reader._bridge.cdc_pending_frontier = shard.pending_frontier
+    reader._bridge.cdc_pending_frontier = pending_in
     try:
         raw = reader._read_changes_with_reconnect(
             list(captures.values()),

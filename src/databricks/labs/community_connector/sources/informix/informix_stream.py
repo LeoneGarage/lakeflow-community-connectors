@@ -18,6 +18,8 @@ from databricks.labs.community_connector.sources.informix.informix_bridge import
 )
 from databricks.labs.community_connector.sources.informix.informix_frontier import (
     _cap_restart,
+    _capped_idle_offset,
+    _checkpoint_frontier_tuple,
     _direct_stream_read,
     _shared_view_floors,
     _with_frontier,
@@ -895,6 +897,7 @@ class _StreamMixin:
             + _SHARED_VIEW_WAIT_TIMEOUTS * config["timeout_seconds"]
             + _SHARED_VIEW_WAIT_MARGIN_SECONDS
         )
+        carried_frontier = _checkpoint_frontier_tuple(checkpoint)
         while True:
             if _shared_cdc_mode(self.options) == _SHARED_CDC_SESSION_HOST:
                 view = _host_shard_poll(
@@ -907,11 +910,18 @@ class _StreamMixin:
                     checkpoint_commit,
                     floor,
                     owner=owner,
+                    pending_frontier=carried_frontier,
                 )
             else:
                 shard = _shared_cdc_shard(key, reader_factory=reader_factory, **config)
                 view = shard.poll(
-                    table.native_identity, table, capture, checkpoint_commit, floor, owner
+                    table.native_identity,
+                    table,
+                    capture,
+                    checkpoint_commit,
+                    floor,
+                    owner,
+                    carried_frontier,
                 )
             # A fingerprint mismatch means a schema transition is in flight; defer to the
             # direct-read path, which owns the transition/replay logic. So does a view of
@@ -1429,18 +1439,14 @@ class _StreamMixin:
                 and min(reached, quiet_bound) > int(end["commit_lsn"])
             ):
                 quiet = min(reached, quiet_bound)
-                quiet_begin = quiet if restart_floor is None else min(quiet, restart_floor)
-                end = _offset(
+                end = _capped_idle_offset(
+                    _offset,
                     quiet,
-                    quiet,
-                    quiet_begin,
-                    None,
-                    "stream",
+                    restart_floor,
                     capture_table,
                     capture_schema_id,
                     pipeline_scope,
-                    trigger_generation=checkpoint.get("trigger_generation"),
-                    trigger_high_water=checkpoint.get("trigger_high_water"),
+                    checkpoint,
                 )
         # A replay of a range whose original read went idle lands on that idle end even
         # when the log has since moved on. The replay then delivers a commit beyond its
@@ -1457,20 +1463,14 @@ class _StreamMixin:
             if (open_floor is None or open_floor >= replay_stop) and replay_stop > int(
                 end["commit_lsn"]
             ):
-                replay_begin = (
-                    replay_stop if restart_floor is None else min(replay_stop, restart_floor)
-                )
-                end = _offset(
+                end = _capped_idle_offset(
+                    _offset,
                     replay_stop,
-                    replay_stop,
-                    replay_begin,
-                    None,
-                    "stream",
+                    restart_floor,
                     capture_table,
                     capture_schema_id,
                     pipeline_scope,
-                    trigger_generation=checkpoint.get("trigger_generation"),
-                    trigger_high_water=checkpoint.get("trigger_high_water"),
+                    checkpoint,
                 )
         if reached_trigger_boundary:
             end = dict(end)

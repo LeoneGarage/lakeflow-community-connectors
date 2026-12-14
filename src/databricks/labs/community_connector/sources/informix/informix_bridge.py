@@ -30,6 +30,7 @@ from databricks.labs.community_connector.sources.informix.informix_frontier impo
     _NON_DATA_FRONTIER_OPS,
     CdcReadResult,
     _note_frontier_hold,
+    _prepare_frontiers,
     _resolve_safe_restart,
     _sample_bridge_frontier,
 )
@@ -265,7 +266,7 @@ class PurePythonInformixBridge(
             if pending_frontier is not None
             else getattr(self, "cdc_pending_frontier", None)
         )
-        frontiers = [item for item in (pending_in, pre_frontier) if item is not None]
+        frontiers = _prepare_frontiers(pending_in, pre_frontier, self)
         set_socket_timeout = getattr(self.transport, "set_socket_timeout", None)
         previous_socket_timeout = getattr(self.transport, "socket_timeout", None)
         server_row = self.transport.execute(

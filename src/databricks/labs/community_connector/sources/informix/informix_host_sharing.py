@@ -132,6 +132,7 @@ def _host_shard_serve(
                     request["commit"],
                     request["floor"],
                     request.get("owner"),
+                    request.get("pending_frontier"),
                 )
                 after = request.get("after")
                 if view is not None and after is not None:
@@ -539,6 +540,7 @@ def _host_shard_poll(
     floor,
     endpoints: _HostShardEndpoints | None = None,
     owner: str | None = None,
+    pending_frontier: tuple[int, int, int | None] | None = None,
 ):
     # Docstring: A host-shared shard's view for one consumer poll, or None to read directly.
     #
@@ -552,7 +554,18 @@ def _host_shard_poll(
         key,
         float(config.get("subscriber_ttl", _SHARED_CDC_SUBSCRIBER_TTL_SECONDS)),
     )
-    local = (key, reader_factory, config, identity, table, capture, commit, floor, owner)
+    local = (
+        key,
+        reader_factory,
+        config,
+        identity,
+        table,
+        capture,
+        commit,
+        floor,
+        owner,
+        pending_frontier,
+    )
     # The leader sends only transactions after those this follower holds from earlier
     # polls, so each crosses the socket once. A checkpoint moved back past them, a floor
     # moved back (an older open transaction the view they came from lacked), a new capture
@@ -582,6 +595,7 @@ def _host_shard_poll(
         "floor": floor,
         "after": held[-1].commit_lsn if held else None,
         "owner": owner,
+        "pending_frontier": pending_frontier,
     }
     try:
         status, payload = _host_shard_request(endpoints, key, request)

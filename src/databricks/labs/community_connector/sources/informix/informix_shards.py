@@ -18,6 +18,8 @@ from typing import Any, Callable, Iterator
 
 from databricks.labs.community_connector.sources.informix.informix_frontier import (
     FrontierSample,
+    _frontier_wire_tuple,
+    _seed_shard_frontier,
     _shard_publish_batch,
     _shard_run_read,
 )
@@ -119,8 +121,8 @@ class _SharedCdcSnapshot:
     open_floor: int | None = None
     # Lower bound on a safe restart position: min(open_floor, frontier safe_restart).
     restart_floor: int | None = None
-    # Advisory uncovered server frontier ``(safe_lsn, upper_lsn)`` carried for quiet tables.
-    pending_frontier: tuple[int, int] | None = None
+    # Advisory uncovered server frontier ``(safe_lsn, upper_lsn, utc_time)`` for quiet tables.
+    pending_frontier: tuple[int, int, int | None] | None = None
 
 
 def _table_id(table: Table) -> int | None:
@@ -354,6 +356,7 @@ class _SharedCdcShard:
         self.open_floors: dict[str, int | None] = {}
         self.restart_floors: dict[str, int | None] = {}
         self.pending_frontier: FrontierSample | None = None
+        self.seeded_frontiers: dict[str, FrontierSample] = {}
         self.ready = False
         # daemon configuration, set by the first subscriber
         self.reader_factory: Callable[[], Any] | None = None
@@ -387,7 +390,16 @@ class _SharedCdcShard:
 
     # ---- consumer side ------------------------------------------------------
 
-    def subscribe(self, identity, table, capture, checkpoint_commit_lsn, floor_lsn, owner=None):
+    def subscribe(
+        self,
+        identity,
+        table,
+        capture,
+        checkpoint_commit_lsn,
+        floor_lsn,
+        owner=None,
+        pending_frontier=None,
+    ):
         # ``owner`` names the flow asking (each connector instance has its own). Returns
         # False when another flow holds the table's place: this one then reads directly,
         # and must not take a view either, which would cut the other's buffer at its own
@@ -502,6 +514,7 @@ class _SharedCdcShard:
             # discarded per cursor / _recover); too high would skip a laggard's changes.
             if self.shared_restart is None or not self._covered(entry):
                 self._recompute_restart_locked()
+            _seed_shard_frontier(self, identity, pending_frontier)
             self.condition.notify_all()
             return True
 
@@ -538,19 +551,35 @@ class _SharedCdcShard:
             self.open_begins,
             self.open_floors,
             self.restart_floors,
+            self.seeded_frontiers,
         ):
             state.pop(identity, None)
         self.generations[identity] = self.generations.get(identity, 0) + 1
         if check:
             self.catalog.force_check()
 
-    def poll(self, identity, table, capture, checkpoint_commit_lsn, floor_lsn, owner=None):
+    def poll(
+        self,
+        identity,
+        table,
+        capture,
+        checkpoint_commit_lsn,
+        floor_lsn,
+        owner=None,
+        pending_frontier=None,
+    ):
         # Docstring: Subscribe and take the view in one hold of the lock, so no other flow's
         # subscribe cuts the buffer between them; None where the flow reads directly.
 
         with self.condition:
             if not self.subscribe(
-                identity, table, capture, checkpoint_commit_lsn, floor_lsn, owner
+                identity,
+                table,
+                capture,
+                checkpoint_commit_lsn,
+                floor_lsn,
+                owner,
+                pending_frontier=pending_frontier,
             ):
                 return None
             return self.snapshot(identity, checkpoint_commit_lsn)
@@ -624,11 +653,7 @@ class _SharedCdcShard:
                 read_start_lsn=self.read_start_lsn if caught_up else None,
                 open_floor=self.open_floors.get(identity),
                 restart_floor=self.restart_floors.get(identity),
-                pending_frontier=(
-                    None
-                    if self.pending_frontier is None
-                    else (self.pending_frontier.safe_lsn, self.pending_frontier.upper_lsn)
-                ),
+                pending_frontier=_frontier_wire_tuple(self.pending_frontier),
             )
 
     def throttled_locked(self) -> bool:
@@ -679,6 +704,7 @@ class _SharedCdcShard:
             self.open_begins,
             self.open_floors,
             self.restart_floors,
+            self.seeded_frontiers,
         ):
             store.pop(identity, None)
         if not self.subscribers:
@@ -1374,7 +1400,15 @@ def _wire_view(view: "_SharedCdcSnapshot") -> dict[str, Any]:
 
 def _unwire_view(data: dict[str, Any]) -> "_SharedCdcSnapshot":
     raw_pf = data.get("pending_frontier")
-    pending = (int(raw_pf[0]), int(raw_pf[1])) if raw_pf else None
+    pending = (
+        (
+            int(raw_pf[0]),
+            int(raw_pf[1]),
+            None if len(raw_pf) < 3 or raw_pf[2] is None else int(raw_pf[2]),
+        )
+        if raw_pf
+        else None
+    )
     return _SharedCdcSnapshot(
         table=_unwire_table(data["table"]),
         fingerprint=data["fingerprint"],
@@ -1392,13 +1426,22 @@ def _unwire_view(data: dict[str, Any]) -> "_SharedCdcSnapshot":
 
 
 def _host_shard_local_poll(
-    key, reader_factory, config, identity, table, capture, commit, floor, owner=None
+    key,
+    reader_factory,
+    config,
+    identity,
+    table,
+    capture,
+    commit,
+    floor,
+    owner=None,
+    pending_frontier=None,
 ):
     # Docstring: Subscribe to and read this process's own shard, as process mode does;
     # None for a flow the shard does not serve because another holds the table's place.
 
     shard = _shared_cdc_shard(key, reader_factory=reader_factory, **config)
-    return shard.poll(identity, table, capture, commit, floor, owner)
+    return shard.poll(identity, table, capture, commit, floor, owner, pending_frontier)
 
 
 def _host_shard_own_poll(endpoints, key, reader_factory, config, *poll):

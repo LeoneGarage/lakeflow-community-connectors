@@ -479,6 +479,27 @@ class FrontierUnitTests(unittest.TestCase):
                 bridge.read_changes([capture], start, 5, 3)
         self.assertTrue(any("consecutive reads without covering" in m for m in logs2.output))
 
+    def test_a_sample_time_left_beside_a_later_sample_proves_nothing(self):
+        # A version that knows only frontier_begin and frontier_until replaces them with a
+        # later sample and keeps the frontier_utc it was handed. Read as the later sample's
+        # time, the earlier time took a commit made before that sample for proof the read
+        # had passed it, and the restart moved to the sample's safe position over
+        # transactions not yet delivered.
+        base = _stream_offset(100)
+        first = _with_frontier(base, FrontierSample(safe_lsn=200, upper_lsn=300, utc_time=1000))
+        older_version = {
+            k: v for k, v in first.items() if k not in {"frontier_begin", "frontier_until"}
+        }
+        older_version.update(frontier_begin="400", frontier_until="500")
+        carried = _frontier_from_offset(older_version)
+        self.assertEqual(carried, FrontierSample(safe_lsn=400, upper_lsn=500))
+        # A commit at 1050 (after the first sample, before the later one) proves nothing.
+        safe, _ = _resolve_safe_restart(100, 350, 1050, None, [carried])
+        self.assertEqual(safe, 100)
+        # A time written without the sample it names is not trusted either.
+        unbound = {**first, "frontier_utc": "1000"}
+        self.assertIsNone(_frontier_from_offset(unbound).utc_time)
+
     def test_offset_frontier_round_trip_strips_redundant_or_malformed_values(self):
         base = _stream_offset(100)
         pending = FrontierSample(safe_lsn=200, upper_lsn=300)
@@ -498,6 +519,29 @@ class FrontierUnitTests(unittest.TestCase):
         self.assertIsNone(
             _frontier_from_offset({**base, "frontier_begin": "400", "frontier_until": "300"})
         )
+        # frontier_utc round-trips when present and is stripped when begin_lsn catches up.
+        with_utc = _with_frontier(base, FrontierSample(safe_lsn=200, upper_lsn=300, utc_time=1700))
+        self.assertEqual(with_utc["frontier_utc"], "1700@200")
+        self.assertEqual(
+            _frontier_from_offset(with_utc),
+            FrontierSample(safe_lsn=200, upper_lsn=300, utc_time=1700),
+        )
+        caught_utc = _with_frontier(
+            {**with_utc, "begin_lsn": "200", "change_lsn": "200", "commit_lsn": "200"},
+            FrontierSample(safe_lsn=200, upper_lsn=300, utc_time=1700),
+        )
+        self.assertNotIn("frontier_utc", caught_utc)
+        # Wire view preserves 3-tuple (safe, upper, utc) and stays compatible with 2-tuples.
+        table = Table.parse(_table(name="tw221", primary_keys=()), "demo")
+        view3 = informix_module._SharedCdcSnapshot(
+            table, "f", 1, 500, [], True, None, pending_frontier=(200, 300, 1700)
+        )
+        self.assertEqual(
+            informix_module._unwire_view(informix_module._wire_view(view3)).pending_frontier,
+            (200, 300, 1700),
+        )
+        wired2 = dict(informix_module._wire_view(view3), pending_frontier=(200, 300))
+        self.assertEqual(informix_module._unwire_view(wired2).pending_frontier, (200, 300, None))
 
 
 class RealSimulatorContractTests(LakeflowContractCase):
@@ -920,3 +964,153 @@ class RealSimulatorContractTests(LakeflowContractCase):
         later.read_table("app.orders", upsert, dict(options))
         _, seed = later.read_table_deletes("app.orders", dict(checkpoint), dict(options))
         self.assertEqual(seed["commit_lsn"], "150")
+
+    def test_carried_frontier_utc_clears_across_available_now_runs_below_3x_logbuff(self):
+        # Regression for demo1 cycle 2: LOGBUFF=1024 KiB -> 3*LOGBUFF=3 MiB, while traffic
+        # between AvailableNow updates writes < 3 MiB. Saving frontier_utc on the offset
+        # AND seeding it into a fresh shard lets Update 2 advance begin_lsn via
+        # commit_time >= frontier_utc + 1 on BOTH direct and shared-shard paths.
+        sim = _RealInformixLogSimulator(logbuff_kb=1024, timeout_lag_bytes=4096, utc_start=1000)
+        start_lsn = sim.boundary_lsn()
+        # Move the log 200 KB ahead before Update 1 so Update 1's frontier_begin > start_lsn.
+        for _ in range(5):
+            t = sim.begin_tx()
+            sim.write_uncaptured(t, size=40960)
+            sim.commit_tx(t)
+
+        options = {"append.only.ingestion": "true"}
+        table = Table.parse(_table(name="tw221", primary_keys=()), "demo")
+        cp0 = {
+            **_stream_offset(start_lsn),
+            "schema_fingerprint": informix_module._schema_fingerprint(table),
+        }
+
+        # Update 1 at t=1000: quiet poll saves frontier_begin, frontier_until, frontier_utc=1000.
+        bridge1 = _SimulatorBridge(sim, chunk_size=1, emit_timeout=True)
+        c1 = self.connector(bridge1, registration_scope="avail-1")
+        c1._trigger_available_now = True
+        with _patch_cdc_decoder():
+            rows1, cp1 = c1.read_table("app.tw221", cp0, dict(options))
+        self.assertEqual(list(rows1), [])
+        self.assertEqual(int(cp1["begin_lsn"]), start_lsn)
+        self.assertEqual(cp1["frontier_utc"], f"1000@{cp1['frontier_begin']}")
+
+        # Between updates (t=1060): 1 tiny commit (~200 bytes << 3 MiB), then clock -> 1100.
+        sim.advance_clock(60)
+        tx_between = sim.begin_tx()
+        sim.write_captured(tx_between, "demo:app.tw221", {"id": 42, "value": "between"})
+        sim.commit_tx(tx_between)
+        sim.advance_clock(40)  # now t=1100 (> commit_time 1060)
+        self.assertLess(sim.current_lsn(), int(cp1["frontier_until"]))
+
+        # Direct path on Update 2: clears cp1's frontier via commit_time 1060 >= 1001.
+        bridge2 = _SimulatorBridge(sim, chunk_size=1, emit_timeout=True)
+        c2 = self.connector(bridge2, registration_scope="avail-2-direct")
+        c2._trigger_available_now = True
+        with _patch_cdc_decoder():
+            rows2, cp2 = c2.read_table("app.tw221", cp1, dict(options))
+        self.assertEqual([r["id"] for r in rows2], [42])
+        self.assertEqual(int(cp2["begin_lsn"]), int(cp1["frontier_begin"]))
+        self.assertGreater(int(cp2["begin_lsn"]), start_lsn)
+
+        # Fresh shared shard on Update 2 (process + wired view): inherits cp1's frontier
+        # through subscribe/poll and clears it for BOTH active tw221 AND a quiet sibling!
+        shard_bridge = _SimulatorBridge(sim, chunk_size=4, emit_timeout=True)
+        shard_bridge.tables = [
+            _table(name="tw221", primary_keys=()),
+            _table(name="tw316", primary_keys=()),
+        ]
+        shard_conn = self.connector(
+            shard_bridge,
+            shared_cdc=True,
+            registration_scope="avail-2-shard",
+            **{"cdc.shared.session": "process"},
+        )
+        shard_conn._trigger_available_now = True
+        t_active = shard_conn._table("app.tw221", dict(options))
+        t_quiet = shard_conn._table("app.tw316", dict(options))
+        cap_active = _capture_descriptor(t_active)
+        cap_quiet = _capture_descriptor(t_quiet)
+        shard = _SharedCdcShard()
+        shard.configure(
+            reader_factory=lambda: shard_conn,
+            timeout_seconds=1,
+            max_records=64,
+            buffer_cap=200000,
+            subscriber_ttl=60.0,
+        )
+        carried = informix_module._checkpoint_frontier_tuple(cp1)
+        shard.subscribe(
+            t_active.native_identity,
+            t_active,
+            cap_active,
+            int(cp1["commit_lsn"]),
+            int(cp1["begin_lsn"]),
+            shard_conn._shard_owner,
+            pending_frontier=carried,
+        )
+        shard.subscribe(
+            t_quiet.native_identity,
+            t_quiet,
+            cap_quiet,
+            int(cp1["commit_lsn"]),
+            int(cp1["begin_lsn"]),
+            shard_conn._shard_owner,
+            pending_frontier=carried,
+        )
+        with _patch_cdc_decoder():
+            thread = threading.Thread(target=_run_shared_cdc_shard, args=(shard,), daemon=True)
+            thread.start()
+            try:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    v_active = shard.snapshot(t_active.native_identity, int(cp1["commit_lsn"]))
+                    v_quiet = shard.snapshot(t_quiet.native_identity, int(cp1["commit_lsn"]))
+                    if v_active is not None and v_quiet is not None and v_active.caught_up:
+                        break
+                    time.sleep(0.02)
+            finally:
+                shard.close()
+                thread.join(timeout=5.0)
+        # Both active and quiet sibling views advanced restart_floor to cp1's frontier_begin!
+        self.assertEqual(v_active.restart_floor, int(cp1["frontier_begin"]))
+        self.assertEqual(v_quiet.restart_floor, int(cp1["frontier_begin"]))
+
+    def test_cross_update_backward_clock_step_disables_carried_frontier_utc_witness(self):
+        # If the server clock stepped backwards between updates (live_utc < frontier_utc),
+        # the carried frontier's utc_time witness is disabled while pure-LSN upper_lsn stays.
+        sim = _RealInformixLogSimulator(logbuff_kb=1024, timeout_lag_bytes=4096, utc_start=2000)
+        start_lsn = sim.boundary_lsn()
+        for _ in range(5):
+            t = sim.begin_tx()
+            sim.write_uncaptured(t, size=40960)
+            sim.commit_tx(t)
+        table = Table.parse(_table(name="tw221", primary_keys=()), "demo")
+        options = {"append.only.ingestion": "true"}
+        cp0 = {
+            **_stream_offset(start_lsn),
+            "schema_fingerprint": informix_module._schema_fingerprint(table),
+        }
+        # Update 1 at t=2000 saves frontier_utc=2000.
+        bridge1 = _SimulatorBridge(sim, chunk_size=1, emit_timeout=True)
+        c1 = self.connector(bridge1, registration_scope="clock-1")
+        c1._trigger_available_now = True
+        with _patch_cdc_decoder():
+            _, cp1 = c1.read_table("app.tw221", cp0, dict(options))
+        self.assertEqual(cp1["frontier_utc"], f"2000@{cp1['frontier_begin']}")
+
+        # A commit arrives at t=2005, then NTP steps server clock backwards to t=1990!
+        sim.utc_now = 2005
+        tx = sim.begin_tx()
+        sim.write_captured(tx, "demo:app.tw221", {"id": 7, "value": "skew"})
+        sim.commit_tx(tx)
+        sim.utc_now = 1990
+
+        bridge2 = _SimulatorBridge(sim, chunk_size=1, emit_timeout=True)
+        c2 = self.connector(bridge2, registration_scope="clock-2")
+        c2._trigger_available_now = True
+        with _patch_cdc_decoder():
+            rows2, cp2 = c2.read_table("app.tw221", cp1, dict(options))
+        self.assertEqual([r["id"] for r in rows2], [7])
+        # Clock regressed (1990 < 2000) and log < frontier_until -> begin_lsn stays fail-closed!
+        self.assertEqual(int(cp2["begin_lsn"]), start_lsn)
