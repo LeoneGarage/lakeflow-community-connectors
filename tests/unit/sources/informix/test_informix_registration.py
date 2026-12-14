@@ -95,6 +95,99 @@ class RegistrationContractTests(LakeflowContractCase):
         replanning.get_partitions("app.orders", {}, {}, logged)
         self.assertEqual(replanning._registration_scope, logged["pipeline_scope"])
 
+    def test_a_replayed_first_batch_from_a_retry_count_takes_its_ends_scope(self):
+        # A first batch that began from an offset of advisory fields alone (a retry count)
+        # has a start, but no scope in it: the fallback to the end's never ran, and the
+        # replay failed with 168 outside a pipeline.
+        bridge = FakeBridge()
+        _, end = self.connector(bridge).read_table("app.orders", {}, {})
+        replaying = self.connector(bridge)
+        replaying._registration_scope = None
+        options = {}
+        replayed = list(
+            informix_module._replay_between_offsets(
+                {"schema_node_fallback_retry_count": 1},
+                end,
+                lambda offset: replaying.read_table("app.orders", offset, options),
+                options,
+                replaying.options,
+            )
+        )
+        self.assertEqual(sorted(row["id"] for row in replayed), [1, 2])
+        self.assertEqual(replaying._registration_scope, end["pipeline_scope"])
+
+    def test_a_registration_outside_a_pipeline_is_a_run_of_its_own(self):
+        # Outside a pipeline the scope stayed the first registration's: a second
+        # registration and availableNow run on the driver took its frozen trigger boundary
+        # and its snapshot. A pipeline's update still decides, gathered once.
+        import databricks.labs.community_connector.sources.informix as package
+
+        context = informix_module._INFORMIX_REGISTRATION_CONTEXT
+        self.addCleanup(context.update, dict(context))
+        outside = mock.Mock()
+        outside.conf.get.side_effect = Exception(
+            "[CONFIG_NOT_AVAILABLE.WITHOUT_SUGGESTION] spark.pipelines.pipelineId"
+        )
+        pipeline = mock.Mock()
+        pipeline.conf.get.side_effect = lambda name, default=None: {
+            "spark.pipelines.pipelineId": "11111111-1111-1111-1111-111111111111",
+            "spark.pipelines.updateId": "22222222-2222-2222-2222-222222222222",
+        }.get(name, default)
+        context.update({"scope": None, "request": None, "reset_at": None})
+        with mock.patch.object(informix_module, "capture_workspace_credentials"):
+            scopes = []
+            for session in (outside, outside, pipeline, pipeline):
+                with mock.patch.object(package, "_active_spark_session", return_value=session):
+                    state = package._pickled_source(package.InformixDataSource)[1][0]
+                scopes.append(state["scope"])
+            # A connector pickled for a worker, with no session, keeps the one minted.
+            self.assertEqual(informix_module._driver_registration(None)["scope"], scopes[-1])
+        self.assertNotEqual(scopes[0], scopes[1])
+        self.assertEqual(scopes[2], scopes[3])
+        self.assertEqual(
+            scopes[2],
+            "11111111-1111-1111-1111-111111111111_@_22222222-2222-2222-2222-222222222222",
+        )
+
+    def test_an_expired_copys_replayed_batch_lands_on_its_end_cursor_or_not(self):
+        # auto_snapshot, a copy's batch replayed once the log no longer holds its start or
+        # its end: one ending mid-copy, or the one finishing the copy, drained the whole copy
+        # in one replay, and past 64 chunk fetches failed for good (239). The next batch
+        # resnapshots from that end either way.
+        options = {"snapshot.mode": "auto_snapshot", "snapshot.page.size": "1"}
+        bridge = FakeBridge()
+        bridge.rows = [{"id": number, "value": str(number)} for number in range(1, 67)]
+        bridge.minimum = 0
+        forward = self.connector(bridge, registration_scope="copying")
+        offsets, offset = [], {}
+        for batch in range(68):
+            bridge.now = 100 + batch
+            _, offset = forward.read_table("app.orders", offset, dict(options))
+            offsets.append(offset)
+        finished = next(at for at, end in enumerate(offsets) if "incremental" not in end)
+        self.assertGreater(finished, 64)
+        bridge.minimum = 1000
+        bridge.now = 1100
+        for start, end in ((offsets[63], offsets[64]), (offsets[finished - 1], offsets[finished])):
+            with self.subTest(copy_left="incremental" in end):
+                replaying = self.connector(bridge, registration_scope="replaying")
+                replay_options = dict(options)
+                replayed = list(
+                    informix_module._replay_between_offsets(
+                        start,
+                        end,
+                        lambda at, reader=replaying: reader.read_table(
+                            "app.orders", at, replay_options
+                        ),
+                        replay_options,
+                        replaying.options,
+                    )
+                )
+                self.assertEqual(replayed, [])
+                # Read on from that end, it takes the snapshot again.
+                rows, _ = replaying.read_table("app.orders", end, dict(options))
+                self.assertTrue(list(rows))
+
     def test_a_replay_takes_a_blank_connection_wait_as_unset(self):
         # A simple reader's options come from the read as given, where a form leaves a field
         # nobody filled in as "". The replay read the wait itself, float(""), and failed

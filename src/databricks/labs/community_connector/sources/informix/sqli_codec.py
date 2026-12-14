@@ -332,8 +332,9 @@ def parse_redirect_detail(detail: str, allowlist: set[tuple[str, int]]) -> tuple
     tokens = re.split(r"[:=|]", detail)
     if (
         len(tokens) not in {4, 5}
-        # ASCII digits: '²' passed isdigit() and failed int(), and '٩٠٨٨' read as 9088.
-        or not (tokens[-1].isascii() and tokens[-1].isdigit())
+        # ASCII digits: '²' passed isdigit() and failed int(), and '٩٠٨٨' read as 9088. Five
+        # at most: past 4300, int() refused them with a ValueError, not as a redirect.
+        or not (tokens[-1].isascii() and tokens[-1].isdigit() and len(tokens[-1]) <= 5)
         or any(not token for token in tokens)
         or any(ord(char) < 0x20 or ord(char) == 0x7F for char in detail)
     ):

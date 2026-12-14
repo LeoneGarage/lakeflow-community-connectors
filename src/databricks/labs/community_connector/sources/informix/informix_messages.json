@@ -516,5 +516,6 @@ null,
 "UNLOAD value {!r} in snapshot.source does not fit its {} column (precision {}, scale {}), which holds no such value: the extract does not match the column. Re-extract it, or check snapshot.unl.delimiter",
 "UNLOAD value {!r} in snapshot.source is no {} value, a whole number from {} to {}: the extract does not match the column. Re-extract it, or check snapshot.unl.delimiter",
 "Informix incremental snapshot replay for '{}' has an exact copy's end offset with no {}: the offset is not one this connector wrote. Run a full refresh of the table",
-"Option '{}' must be a log position above 0, the one the extract was taken at"
+"Option '{}' must be a log position above 0, the one the extract was taken at",
+"Option '{}' must be a JSON array of column names: {!r}"
 ]

@@ -225,6 +225,22 @@ class KeysContractTests(LakeflowContractCase):
             [("id", None), ("value", True)],
         )
 
+    def test_a_snapshot_scan_names_columns_and_a_key_list_names_strings(self):
+        # Anything between the parentheses passed as a column: keyset(a), keyset(b) and
+        # keyset(123) failed only as the snapshot ran, as a column the table lacked or as a
+        # table that has a key (432). And a JSON key list's null or number became the column
+        # "None" or "123".
+        for value in ("keyset(a), keyset(b)", "keyset(a;b)", "keyset(123)"):
+            with self.subTest(value=value):
+                self.assertIsNone(informix_module._snapshot_scan_columns(value))
+                with self.assertRaisesRegex(ValueError, "must be one of"):
+                    informix_module._snapshot_scan_value(value)
+        for value in ('[null, "id"]', '["id", 123]'):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "JSON array of column names"):
+                    informix_module._parse_key_columns(value)
+        self.assertEqual(informix_module._parse_key_columns('[" id ", "value"]'), ["id", "value"])
+
     def test_a_blank_table_option_is_a_setting_not_made(self):
         # A form sends "" for a field nobody filled in. The connection's empty values are
         # dropped as the connector starts; a table's must read as unset as well. One of

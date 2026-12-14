@@ -116,6 +116,42 @@ class StagingContractTests(LakeflowContractCase):
                 keyless, {"commit_lsn": "90", "schema_id": "s"}, {}, transactions
             )
 
+    def test_an_update_without_the_column_the_scan_paged_by_fails_for_a_full_refresh(self):
+        # An UPDATE's two images were compared by the scan's index value before either was
+        # checked for it: with the column dropped, the read failed with a KeyError.
+        scan = {
+            "index_scan": {
+                "keys": ["id"],
+                "descending": [False],
+                "pages": [[None, 100, 110]],
+                "end": 210,
+                "suppress": [],
+                "keep": [],
+                "settled": [],
+                "time": None,
+            }
+        }
+        connector = self.connector(_IndexScanSource(random_module.Random(1)))
+        connector._read_snapshot_stage_manifest = lambda *_: scan
+        connector._offset_scopes = lambda checkpoint: ("scope", "scope")
+        keyless = Table.parse(_table(primary_keys=()), "demo")
+        transactions = informix_module._transaction_batch(
+            [
+                {"op": "BEGIN", "tx_id": 1, "lsn": 150},
+                *(
+                    {"op": op, "tx_id": 1, "lsn": lsn, "table": keyless.name, "row": {"x": lsn}}
+                    for op, lsn in (("BEFORE_UPDATE", 151), ("AFTER_UPDATE", 152))
+                ),
+                {"op": "COMMIT", "tx_id": 1, "lsn": 153},
+            ]
+        )[0]
+        with self.assertRaisesRegex(
+            InformixError, "no longer has column\\(s\\) id, which its index-ordered snapshot"
+        ):
+            connector._drop_scanned_changes(
+                keyless, {"commit_lsn": "90", "schema_id": "s"}, {}, transactions
+            )
+
     def test_an_index_scans_snapshot_ends_on_an_offset_that_names_its_scan(self):
         # An index-ordered scan's manifest says which changes the stream must drop, and it
         # stays under the scope the pages were staged under. The offset the snapshot ends

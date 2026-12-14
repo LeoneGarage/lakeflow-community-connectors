@@ -179,6 +179,12 @@ def _copy_fields_written(incremental: dict[str, Any]) -> str | None:
             and 0 <= chunks <= _MAX_COPY_CHUNKS
         ),
         "done": isinstance(incremental.get("done", False), bool),
+        # Each a bool: ["false"] read as descending.
+        "key_descending": incremental.get("key_descending") is None
+        or (
+            isinstance(incremental["key_descending"], list)
+            and all(isinstance(value, bool) for value in incremental["key_descending"])
+        ),
         "windows": windows is None
         or (isinstance(windows, list) and all(_copy_window_written(w) for w in windows)),
         "seed": seed is None or _copy_window_written(seed),
@@ -568,7 +574,9 @@ def _validated_offset(offset: dict[str, Any]) -> dict[str, Any]:
         # 387: Informix offset must be a dictionary
         raise ValueError(_m(387))
     result = _checked_advisory_fields(offset)
-    if result.get("version") != _OFFSET_VERSION:
+    version = result.get("version")
+    # An int, as written: 10.0 compared equal and passed.
+    if version != _OFFSET_VERSION or not isinstance(version, int) or isinstance(version, bool):
         # 388: Informix offset version {!r} is unsupported; run a full refresh with this connector
         # version
         raise ValueError(_m(388, result.get("version")))
@@ -578,6 +586,9 @@ def _validated_offset(offset: dict[str, Any]) -> dict[str, Any]:
             # 389: Informix stream offset is missing '{}'
             raise ValueError(_m(389, key))
         values[key] = _strict_lsn(result[key], key)
+        # As the connector writes them: an int 0 read as a begin_lsn not given (falsy), and
+        # "+100" matched no "100" it was compared with.
+        result[key] = str(values[key])
     if not values["begin_lsn"] <= values["change_lsn"] <= values["commit_lsn"]:
         # 390: Informix offset must satisfy begin_lsn <= change_lsn <= commit_lsn
         raise ValueError(_m(390))
@@ -688,6 +699,7 @@ def _validated_offset(offset: dict[str, Any]) -> dict[str, Any]:
         if "snapshot_lsn" not in result or _strict_lsn(result["snapshot_lsn"], "snapshot_lsn") < 0:
             # 400: Informix snapshot offset has an invalid snapshot_lsn
             raise ValueError(_m(400))
+        result["snapshot_lsn"] = str(_strict_lsn(result["snapshot_lsn"], "snapshot_lsn"))
         if any(
             value != _strict_lsn(result["snapshot_lsn"], "snapshot_lsn")
             for value in values.values()

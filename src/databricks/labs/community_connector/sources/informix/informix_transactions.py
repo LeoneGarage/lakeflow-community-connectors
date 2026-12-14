@@ -19,7 +19,7 @@ import stat
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, localcontext
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Context, Decimal, localcontext
 from typing import Any, Callable, Iterator
 
 from pyspark.sql.types import DecimalType, IntegerType, LongType, StringType
@@ -81,9 +81,8 @@ from databricks.labs.community_connector.sources.informix.sqli_codec import redi
 def _apply_function(name: str, value: Any, literals: list, context: dict) -> Any:
     # Docstring: Evaluate one function on an already-evaluated operand ``value``.
     #
-    # NULL in gives NULL out, except NVL/COALESCE, which replace it, and NULLIFY, which
-    # always gives NULL. ``context`` holds the byte encoding LENGTH counts in and the
-    # HMAC key HASH uses.
+    # NULL in gives NULL out, except NVL/COALESCE, which replace it, and NULLIFY, which always gives
+    # NULL. ``context`` holds the byte encoding LENGTH counts in and the HMAC key HASH uses.
 
     if name == "NULLIFY":
         return None
@@ -285,10 +284,12 @@ def _fallback_value(literal: Any, operand: str | tuple, context: dict) -> Any:
         elif isinstance(inner, StringType) and _is_variable_scale_decimal(column):
             # As a string, at the places the function's values have: ROUND(vcol, 2)
             # writes 12.30, so the fallback 12.3 must too, or HASH gave the two digests.
-            # Only padded: a string holds 12.345 as given.
+            # Only padded: a string holds 12.345 as given, and 12.3000 as 12.3 (as its
+            # canonical text does; by its zeros, the fallback was 12.3000).
             places = _number_text_places(operand)
             if places is not None:
-                places = max(places, -literal.as_tuple().exponent)
+                exact = Context(prec=max(200, len(literal.as_tuple().digits)))
+                places = max(places, -literal.normalize(exact).as_tuple().exponent)
         if places is not None:
             result = _rounded_half_up(literal, places)
             if isinstance(inner, DecimalType):
@@ -708,9 +709,8 @@ def _unchanged_directories(cutoff: float, *paths: str) -> list[str]:
 def _staging_subdirectories(path: str) -> list[str]:
     # Docstring: Immediate subdirectory paths of ``path``; empty if it is absent or unreadable.
     #
-    # Best-effort helper for the retention sweep: a missing path (nothing staged) is not
-    # an error, and a scan failure must never fail a read -- the sweep is a background
-    # safety net.
+    # Best-effort helper for the retention sweep: a missing path (nothing staged) is not an error,
+    # and a scan failure must never fail a read -- the sweep is a background safety net.
 
     try:
         with os.scandir(path) as entries:

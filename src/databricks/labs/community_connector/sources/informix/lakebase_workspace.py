@@ -1084,7 +1084,7 @@ class WorkspaceFilesApi:
         if overwrite:
             url += "?overwrite=true"
         last_error: Exception | None = None
-        refreshed = False
+        refreshed, catch_ups = False, 0
         # The one retry with a replaced token takes no attempt of its own: taken on the last
         # one, it ended the loop unsent, as a failure of the error before it.
         attempt = 0
@@ -1132,10 +1132,11 @@ class WorkspaceFilesApi:
                     return body
             except urllib.error.HTTPError as error:
                 # An expired or revoked token: replace it once and retry at once; replaced by
-                # another request since, sent again for an attempt, not the replacement.
+                # another request since, sent again with that one, apart from the attempts
+                # (on the last, it ended the loop unsent) and the replacement.
                 replaced = self._refreshed(bearer, refreshed) if error.code == 401 else False
-                if replaced is None:
-                    last_error, attempt = error, attempt + 1
+                if replaced is None and catch_ups < _FILES_API_ATTEMPTS:
+                    last_error, catch_ups = error, catch_ups + 1
                     continue
                 if replaced:
                     refreshed = True

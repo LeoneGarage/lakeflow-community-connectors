@@ -318,6 +318,10 @@ def _snapshot_scan_columns(raw: object) -> list[tuple[str, bool | None]] | None:
         direction = words[1].lower() if len(words) == 2 else None
         if not 1 <= len(words) <= 2 or direction not in (None, "asc", "desc"):
             return None
+        if _BARE_IDENTIFIER.fullmatch(words[0]) is None:
+            # No column is called "a)" or "123": keyset(a), keyset(b) passed, and failed
+            # only as the snapshot ran, as a column the table lacks or a key it has (432).
+            return None
         columns.append((words[0], None if direction is None else direction == "desc"))
     # A column named twice names no index, and would be both NULL and not in one read.
     if len({name.casefold() for name, _direction in columns}) != len(columns):
@@ -1124,7 +1128,12 @@ def _parse_key_columns(raw: str, option: str = _PRIMARY_KEYS_OPTION) -> list[str
         except json.JSONDecodeError as error:
             # 67: Option '{}' is not a valid JSON array: {!r}
             raise ValueError(_m(67, option, text)) from error
-        items = [str(value).strip() for value in values]
+        if not all(isinstance(value, str) for value in values):
+            # A null or a number is no column name: str() made "None" or "123" of it, and
+            # the table then lacked that column.
+            # 518: Option '{}' must be a JSON array of column names: {!r}
+            raise ValueError(_m(518, option, text))
+        items = [value.strip() for value in values]
     else:
         items = [item.strip() for item in text.split(",")]
     return [item for item in items if item]

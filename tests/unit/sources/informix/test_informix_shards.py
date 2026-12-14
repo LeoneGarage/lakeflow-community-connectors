@@ -2194,6 +2194,134 @@ class SharedCdcShardTests(unittest.TestCase):
         self.assertNotIn("app.a", shard.buffers)
 
 
+class ShardReadPositionTests(unittest.TestCase):
+    """What a read leaves behind for the restart, the views and the tables it refused."""
+
+    @staticmethod
+    def _tables():
+        return Table.parse(_table(name="orders"), "demo"), Table.parse(_table(name="audit"), "demo")
+
+    def _started_over_during_a_read(self):
+        # Table a, alone at floor 500, is read from 500; meanwhile its consumer starts it over
+        # at 800 with a new capture, and the read ends at 600 with a stale for it.
+        table, _ = self._tables()
+        identity, old = table.native_identity, _capture_descriptor(table)
+        shard = _SharedCdcShard()
+        self.assertTrue(shard.subscribe(identity, table, old, 500, 500, "o"))
+        sampled = shard.generations.get(identity, 0)
+        self.assertTrue(shard.subscribe(identity, table, {"changed": True}, 800, 800, "o"))
+        shard.ingest(
+            [{"op": "TIMEOUT", "lsn": 600}],
+            {identity: table},
+            1,
+            650,
+            500,
+            captures={identity: old},
+            generations={identity: sampled},
+        )
+        return shard, identity
+
+    def test_a_read_no_covered_table_took_leaves_no_position(self):
+        # The read set its position and the restart from it whatever it covered: the next
+        # read began at 600 with the new capture, and once the log no longer held 600 every
+        # table was evicted, the one at 800 too.
+        shard, identity = self._started_over_during_a_read()
+        self.assertIsNone(shard.read_position)
+        self.assertEqual(shard.shared_restart, 800)
+        self.assertEqual(shard.fit_restart(750, 800), 800)
+        self.assertIn(identity, shard.subscribers)
+
+    def _read_with_a_transaction_open(self, current_lsn):
+        table_a, table_b = self._tables()
+        shard = _SharedCdcShard()
+        for table in (table_a, table_b):
+            shard.subscribe(table.native_identity, table, _capture_descriptor(table), 0, 0)
+        raw = [
+            {"op": "BEGIN", "tx_id": 2, "lsn": 900},
+            {
+                "op": "INSERT",
+                "tx_id": 2,
+                "lsn": 901,
+                "table": table_b.identity,
+                "row": {"id": 9, "value": "z"},
+            },
+            {"op": "BEGIN", "tx_id": 1, "lsn": 995},
+            {
+                "op": "INSERT",
+                "tx_id": 1,
+                "lsn": 999,
+                "table": table_a.identity,
+                "row": {"id": 1, "value": "a"},
+            },
+            {"op": "COMMIT", "tx_id": 1, "lsn": 1000},
+            {"op": "TIMEOUT", "lsn": 1100},
+        ]
+        schema_map = {table.native_identity: table for table in (table_a, table_b)}
+        shard.ingest(raw, schema_map, 1, current_lsn, 0)
+        return shard, table_a
+
+    def test_a_quiet_table_has_a_view_while_another_tables_transaction_is_open(self):
+        # The open transaction pins the read position to its BEGIN (900), which the view's
+        # check took for how far the read went: a table caught up at 1000 read directly, a
+        # CDC session of its own each batch, for as long as that transaction stayed open.
+        shard, table_a = self._read_with_a_transaction_open(current_lsn=1100)
+        view = shard.snapshot(table_a.native_identity, 1000)
+        self.assertIsNotNone(view)
+        self.assertEqual(view.committed, [])
+        # Past where the read went (a direct read took it there), still none.
+        shard, table_a = self._read_with_a_transaction_open(current_lsn=1300)
+        self.assertIsNone(shard.snapshot(table_a.native_identity, 1200))
+
+    def _refused_by(self, error_text):
+        table_a, table_b = self._tables()
+        shard = _SharedCdcShard()
+        for table in (table_a, table_b):
+            shard.subscribe(table.native_identity, table, _capture_descriptor(table), 0, 0)
+        schema_map = {table.native_identity: table for table in (table_a, table_b)}
+        shard.ingest(
+            [
+                {"op": "BEGIN", "tx_id": 1, "lsn": 100},
+                {"op": "COMMIT", "tx_id": 1, "lsn": 102},
+                {"op": "TIMEOUT", "lsn": 106},
+            ],
+            schema_map,
+            1,
+            106,
+            0,
+        )
+
+        class Stop(BaseException):
+            pass
+
+        class Reader:
+            _bridge = types.SimpleNamespace(minimum_lsn=lambda: 1, current_lsn=lambda: 500)
+
+            def _read_changes_with_reconnect(self, *_args, **_kwargs):
+                raise InformixError(error_text)
+
+            def close(self):
+                pass
+
+        shard.reader_factory = Reader
+        with (
+            mock.patch.object(
+                informix_module, "_shard_schema_map", return_value=(dict(schema_map), [])
+            ),
+            mock.patch.object(informix_module.time, "sleep", side_effect=Stop),
+            self.assertRaises(Stop),
+        ):
+            informix_module._run_shared_cdc_shard(shard, None)
+        return set(shard.subscribers), (table_a.native_identity, table_b.native_identity)
+
+    def test_a_tables_metadata_error_leaves_that_table_to_its_direct_read(self):
+        # 56 and 57 name a capture label, not a table: neither was traced to its table,
+        # which stayed subscribed, and the shard failed every read, every second, for all.
+        remaining, (a, b) = self._refused_by(informix_module._m(57, 1))
+        self.assertEqual(remaining, {b})
+        remaining, (a, b) = self._refused_by(informix_module._m(56, 2))
+        self.assertEqual(remaining, {a})
+
+
 class ShardCatalogTests(unittest.TestCase):
     """A shard's daemon re-reads its tables' catalog only when systables.version says one
     changed, checked on a timer, and reads the changed tables in one batch."""

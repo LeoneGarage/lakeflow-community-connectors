@@ -581,9 +581,8 @@ class _IndexScanMixin:
         # fails on.
         scanned_to = max((after for _bound, _before, after, _index in pages), default=boundary)
         follow(bridge.current_lsn(), proof=True)
-        # The rows of ``relocated`` read again, by key: the follower's last commit before
-        # the row's read, the position after it, the rows found, and whether the row was
-        # there to find.
+        # The rows of ``relocated`` read again, by key: the follower's last commit before the row's
+        # read, the position after it, the rows found, and whether the row was there to find.
         repair: dict[str, tuple[int, int, list, bool]] = {}
 
         def unrepaired() -> list[str]:
@@ -850,10 +849,9 @@ class _IndexScanMixin:
         scan["index_scan"] = follows and {
             "keys": list(keys),
             "descending": list(descending),
-            # Each page's last key, with the positions before and after its read. A change
-            # to a key of the page that committed at or below the first is in the page. One
-            # that committed between the two was settled, and is listed: dropped if the
-            # scan saw it, kept if not.
+            # Each page's last key, with the positions before and after its read. A change to a key
+            # of the page that committed at or below the first is in the page. One that committed
+            # between the two was settled, and is listed: dropped if the scan saw it, kept if not.
             "pages": [
                 [
                     None
@@ -889,15 +887,14 @@ class _IndexScanMixin:
         # Docstring: ``transactions`` without the changes a keyless table's index-ordered
         # snapshot already holds (see _index_scan_snapshot).
         #
-        # The snapshot's manifest names them: every change to a key that committed at or
-        # below the position before that key's page was read, and the changes listed by
-        # their own log positions. Nothing above the scan's end is dropped. A change that
-        # committed between the two positions of its key's read, is not among those the scan
-        # settled, and did not commit after the scan by the source's clock, reached the
-        # scan's follower too late: it may be in the page or not, so the read fails for a
-        # full refresh. The manifest is the snapshot's update's; the
-        # stream's offsets name that update (scan_scope, see _read_stream) until the stream
-        # is past the scan's end, since a later update's offsets carry its own scope.
+        # The snapshot's manifest names them: every change to a key that committed at or below the
+        # position before that key's page was read, and the changes listed by their own log
+        # positions. Nothing above the scan's end is dropped. A change that committed between the
+        # two positions of its key's read, is not among those the scan settled, and did not commit
+        # after the scan by the source's clock, reached the scan's follower too late: it may be in
+        # the page or not, so the read fails for a full refresh. The manifest is the snapshot's
+        # update's; the stream's offsets name that update (scan_scope, see _read_stream) until the
+        # stream is past the scan's end, since a later update's offsets carry its own scope.
 
         if (
             table.primary_keys
@@ -972,9 +969,7 @@ class _IndexScanMixin:
         past = (reached or 0) > end and all(tx.commit_lsn > end for tx in transactions)
         live[table.identity] = None if past else (scope, schema_id, end)
 
-        def held(tx, row, lsn) -> bool:
-            # Whether the scan's pages hold the change to ``row`` named by ``lsn``.
-            #
+        def present(row):
             # Informix returns a row logged before a column was dropped without it, so a
             # change replayed after the scan's index column went had no value to place
             # by (a KeyError). Nothing says then whether the pages hold it.
@@ -988,6 +983,11 @@ class _IndexScanMixin:
                 # index-ordered snapshot paged by, while the stream has yet to pass the
                 # snapshot's end; run a full refresh
                 raise InformixError(_m(465, table.exposed_name, ", ".join(missing)))
+            return row
+
+        def held(tx, row, lsn) -> bool:
+            # Whether the scan's pages hold the change to ``row`` named by ``lsn``.
+            present(row)
             window = relocated and relocated.get(
                 _index_scan_row_key(row, table, options, moved["keys"])
             )
@@ -1061,7 +1061,9 @@ class _IndexScanMixin:
                     # the other: the before-image is then named by its own position. The
                     # half the pages do not hold goes on alone, as the DELETE or the
                     # INSERT it is to that key.
-                    same = _index_scan_key(old, keys) == _index_scan_key(new, keys)
+                    same = _index_scan_key(present(old), keys) == _index_scan_key(
+                        present(new), keys
+                    )
                     gone = held(tx, old, _lsn(record) if same else _before_lsn(record))
                     come = held(tx, new, _lsn(record))
                     if (

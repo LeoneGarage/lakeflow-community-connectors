@@ -197,6 +197,23 @@ _SKIPPED_QUERY_MESSAGES = {55: 8, 99: 6}
 _PAM_BANNER_LIMIT = 64
 
 
+def _raise_failover(failures: list) -> None:
+    # Docstring: Raise the failure of a redirect's addresses that stands for them all: a
+    # protocol failure first, else the last; the others go into its notes.
+
+    protocol_failure = next(
+        (error for error in failures if isinstance(error, SqliTransportError)), None
+    )
+    selected = protocol_failure or failures[-1]
+    for failure in failures:
+        if failure is not selected:
+            add_informix_exception_note(
+                selected,
+                f"Another validated redirect address failed: {type(failure).__name__}: {failure}",
+            )
+    raise selected
+
+
 @dataclass(eq=False, repr=False)
 class InformixSqliClient:
     hostname: str
@@ -261,11 +278,17 @@ class InformixSqliClient:
         deadline = time.monotonic() + self.login_timeout
         host, port, server = self.hostname, self.port, self.server_name
         visited: set[tuple[str, str, int]] = set()
+        # By name as well: the first hop is recorded unresolved and the next resolved, so a
+        # redirect back to the origin logged in again before the loop was seen.
+        named: set[tuple[str, str, int]] = set()
         redirects = 0
         # pylint: disable-next=too-many-nested-blocks
         while True:
             self._reset_connection_state()
             redirected = redirects > 0
+            if (server.casefold(), redirect_host_key(host), port) in named:
+                raise SqliUnsupportedAuthentication("Informix redirect loop detected")
+            named.add((server.casefold(), redirect_host_key(host), port))
             addresses = self._resolved_addresses(host, port) if redirected else (host,)
             self._validate_redirect_destination(
                 host, port, redirected=redirected, addresses=addresses
@@ -278,6 +301,10 @@ class InformixSqliClient:
                 if redirected:
                     failures: list[OSError | SqliTransportError] = []
                     for address in addresses:
+                        if failures and deadline - time.monotonic() <= 0:
+                            # Out of time after an address failed: its failure is the error
+                            # (a timeout, retried), not the deadline, a configuration error.
+                            _raise_failover(failures)
                         try:
                             self._connect_once(
                                 host, port, server, deadline, address, context=context
@@ -293,19 +320,7 @@ class InformixSqliClient:
                             failures.append(error)
                             self._reset_connection_state()
                     else:
-                        protocol_failure = next(
-                            (error for error in failures if isinstance(error, SqliTransportError)),
-                            None,
-                        )
-                        selected = protocol_failure or failures[-1]
-                        for failure in failures:
-                            if failure is not selected:
-                                add_informix_exception_note(
-                                    selected,
-                                    f"Another validated redirect address failed: "
-                                    f"{type(failure).__name__}: {failure}",
-                                )
-                        raise selected
+                        _raise_failover(failures)
                 else:
                     self._connect_once(host, port, server, deadline, None, context=context)
                 # Where this session ended up, apart from where the client was told to
@@ -744,8 +759,10 @@ class InformixSqliClient:
         if _statement_keyword(sql) in _NON_ROW_STATEMENTS:
             self.execute_command(sql)
             return []
-        _, output_stream = self._require_open()
         with self._lock:
+            # Checked under the lock: a close while this waited for it left closed streams,
+            # whose ValueError no retry takes for a lost connection.
+            _, output_stream = self._require_open()
             try:
                 output_stream.write(
                     encode_prepare(sql, self._text_encoding, 0, self.remove_64k_limit)
@@ -832,12 +849,12 @@ class InformixSqliClient:
         sql = _connector_sql(sql, parameters, self._text_encoding)
         if _statement_keyword(sql) in _NON_ROW_STATEMENTS:
             raise ValueError("execute_pages requires a row-producing statement")
-        _, output_stream = self._require_open()
         pages = _PageDelivery(page_size, page_consumer)
         # Once the statement is released the session is as good as before.
         released = False
 
         with self._lock:
+            _, output_stream = self._require_open()  # under the lock, as execute's
             try:
                 output_stream.write(
                     encode_prepare(sql, self._text_encoding, 0, self.remove_64k_limit)
@@ -899,8 +916,10 @@ class InformixSqliClient:
     def execute_command(self, sql: str) -> None:
         # Docstring: Execute a connector-owned non-row SQL statement through SQ_COMMAND.
 
-        _, output_stream = self._require_open()
         with self._lock:
+            # Checked under the lock: a close while this waited for it left closed streams,
+            # whose ValueError no retry takes for a lost connection.
+            _, output_stream = self._require_open()
             try:
                 output_stream.write(
                     encode_simple_command(sql, self._text_encoding, self.remove_64k_limit)
@@ -1151,8 +1170,8 @@ class InformixSqliClient:
         )
 
     def read_lodata(self, descriptor: int, requested: int) -> bytes:
-        input_stream, output_stream = self._require_open()
         with self._lock:
+            input_stream, output_stream = self._require_open()  # under the lock, as execute's
             try:
                 output_stream.write(encode_lodata_read(descriptor, requested))
                 output_stream.write(struct.pack(">h", SQ_EOT))
@@ -1211,20 +1230,37 @@ class InformixSqliClient:
         # before anything is closed: the reader holds the buffered stream's lock while
         # it waits on the socket, so closing the stream first would wait for that read
         # to time out by itself, where the shutdown ends it at once.
+        if abrupt:
+            self._close(abrupt=True)
+            return
+        # A graceful one under the client's lock: written beside another thread's statement,
+        # its goodbye landed in the middle of it.
+        with self._lock:
+            self._close()
+
+    def _close(self, abrupt: bool = False) -> None:
         # Read once: an abrupt close runs on the heartbeat's thread, outside the client's
         # lock, and the worker's own close could leave None between a check and a use.
         sock, input_stream, output_stream = self._socket, self._input, self._output
-        if abrupt and sock is not None:
-            with contextlib.suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
-        elif self.state == ConnectionState.DATABASE_OPEN and output_stream is not None:
-            try:
-                output_stream.write(struct.pack(">hh", SQ_EXIT, SQ_EOT))
-                output_stream.flush()
-            except (OSError, ValueError, RuntimeError):
-                # Closing the underlying streams remains the fallback for a
-                # broken transport; graceful exit is best effort.
-                pass
+        try:
+            if abrupt and sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+            elif self.state == ConnectionState.DATABASE_OPEN and output_stream is not None:
+                try:
+                    output_stream.write(struct.pack(">hh", SQ_EXIT, SQ_EOT))
+                    output_stream.flush()
+                except (OSError, ValueError, RuntimeError):
+                    # Closing the underlying streams remains the fallback for a
+                    # broken transport; graceful exit is best effort.
+                    pass
+        finally:
+            # Whatever cut the goodbye short (a cancelled task): the socket closes all the
+            # same. Left open, the session stayed on the server while its slot went.
+            self._discard_streams(sock, input_stream, output_stream)
+
+    def _discard_streams(self, sock, input_stream, output_stream) -> None:
+        # Docstring: Close the streams and the socket, and leave the client closed.
         for stream in (input_stream, output_stream):
             if stream is not None:
                 # A buffered stream another thread is still in can refuse with a ValueError

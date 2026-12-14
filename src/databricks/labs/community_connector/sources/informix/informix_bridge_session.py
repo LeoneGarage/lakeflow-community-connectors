@@ -88,6 +88,20 @@ from databricks.labs.community_connector.sources.informix.sqli_codec import (
 )
 
 
+def _acquire_unless(lock, wait: float, superseded: Callable[[], bool]) -> bool | None:
+    # Docstring: Take ``lock`` within ``wait`` seconds, in steps: True once taken, False once
+    # the wait ran out, None once ``superseded``.
+
+    deadline = time.monotonic() + wait
+    while True:
+        if lock.acquire(timeout=max(0.0, min(0.1, deadline - time.monotonic()))):
+            return True
+        if superseded():
+            return None
+        if time.monotonic() >= deadline:
+            return False
+
+
 class _BridgeSessionMixin:
     # Docstring: The bridge's sessions: connecting, connection slots and transactions (the
     # catalog reads are _BridgeCatalogMixin's).
@@ -172,6 +186,7 @@ class _BridgeSessionMixin:
                     self._release_connection_slot(
                         release=not (lease_lost is not None and lease_lost.is_set())
                     )
+                    self._settle_released_lease_loss()
                 raise
 
     def _claim_connection_slot(self) -> None:
@@ -872,7 +887,10 @@ class _BridgeSessionMixin:
                         raise
                     if not held:
                         # The guard rejected us: the lease was reclaimed and now
-                        # belongs to someone else. Nothing to retry.
+                        # belongs to someone else. Nothing to retry, and no lease left:
+                        # kept, the deadline (a clock a frozen VM stopped) held the
+                        # poisoning's wait for an operation still on the socket.
+                        self._slot_lease_deadline = 0.0
                         report_lease_lost()
                         return
                     if stop.is_set():
@@ -942,6 +960,12 @@ class _BridgeSessionMixin:
         heartbeat = getattr(self, "_connection_slot_heartbeat", None)
         self._connection_slot_heartbeat_stop = None
         self._connection_slot_heartbeat = None
+        if slot is not None:
+            # Before the join: interrupted there, the slot stayed held with no heartbeat,
+            # and the next connect took it for its own and ran on it unrenewed.
+            self._lakebase_slot = None
+            # release_connection publishes a backlog hint only while a slot is held.
+            self._connection_slot = None
         if stop is not None:
             # Under the lock a heartbeat reports a lost lease with: once set, it reports none.
             with getattr(self, "_lease_signal_lock", None) or contextlib.nullcontext():
@@ -958,9 +982,6 @@ class _BridgeSessionMixin:
             heartbeat.join(timeout=_CONNECTION_SLOT_JOIN_SECONDS)
         if slot is None:
             return
-        self._lakebase_slot = None
-        # release_connection publishes a backlog hint only while a slot is held.
-        self._connection_slot = None
         if not release:
             return
         try:
@@ -1014,7 +1035,7 @@ class _BridgeSessionMixin:
                 # bounded socket work, but its wrapper must discard the result.
                 lease_lost.set()
         operation_lock = getattr(self, "_operation_lock", None)
-        context: Any = contextlib.nullcontext()
+        context = contextlib.ExitStack()
         # Whether an operation is still in flight when the transport is closed under it.
         in_flight = False
         if operation_lock is not None:
@@ -1033,10 +1054,12 @@ class _BridgeSessionMixin:
             deadline = self.__dict__.get("_slot_lease_deadline")
             if deadline is not None:
                 wait = max(0.0, min(wait, deadline - time.monotonic()))
-            # Taken with a time limit and handed to the stack below, which a with cannot do.
-            # pylint: disable-next=consider-using-with
-            if operation_lock.acquire(timeout=wait):
-                context = contextlib.ExitStack()
+            # In steps, given up once released: a release_connection holding the lock
+            # stopped this heartbeat and waited out its join (3 s) under both locks.
+            acquired = _acquire_unless(operation_lock, wait, superseded)
+            if acquired is None:
+                return  # released while it waited: the release clears the loss
+            if acquired:
                 context.callback(operation_lock.release)
             else:
                 in_flight = True
@@ -1054,14 +1077,14 @@ class _BridgeSessionMixin:
                     # closed the transport and cleared the loss, unless it ran before the loss
                     # was set. A slot held now is a later read's, its transport too. A loss
                     # an operation in flight has yet to see is a later lease's (see below).
-                    with getattr(self, "_lease_signal_lock", None) or contextlib.nullcontext():
-                        if (
-                            lease_lost is not None
-                            and getattr(self, "_lakebase_slot", None) is None
-                            and not self.__dict__.get("_lease_loss_unseen")
-                        ):
-                            lease_lost.clear()
+                    self._clear_loss_of_released_lease(lease_lost)
                     return
+                if in_flight and operation_lock.acquire(blocking=False):
+                    # The operation ended while this waited for the connect lock, before
+                    # the mark below: none is in flight, and the loss it saw goes with the
+                    # close. Left, the next operation failed on it too (12).
+                    context.callback(operation_lock.release)
+                    in_flight = False
                 # 26: Informix connection-slot lease renewal failed persistently; closing SQLI
                 # transport after the active operation exits
                 logging.getLogger(__name__).error(_m(26))
@@ -1108,14 +1131,15 @@ class _BridgeSessionMixin:
         # begun meanwhile joins this thread under the lock, and waited out its join (3 s).
 
         if not self._connect_lock.acquire(blocking=False):
-            if in_flight and not superseded():
-                # Not marked unseen here, unlocked: the operation woken would take the loss
-                # down while the slot was still held, and the next reconnect on it.
-                close = getattr(self.transport, "close", None)
-                with contextlib.suppress(Exception):
-                    if close is not None:
-                        close(abrupt=True)
-            while not self._connect_lock.acquire(timeout=0.1):
+            while True:
+                if in_flight and not superseded() and not _transport_closed(self.transport):
+                    # Not marked unseen here, unlocked: the operation woken would take the
+                    # loss down while the slot was still held, and the next reconnect on it.
+                    # At each step: a socket the connect opened since (its CA file read,
+                    # its TCP connect, a redirect's next hop) logged in past the lease.
+                    self._shut_transport()
+                if self._connect_lock.acquire(timeout=0.1):
+                    break
                 if superseded():
                     yield False
                     return
@@ -1123,6 +1147,17 @@ class _BridgeSessionMixin:
             yield True
         finally:
             self._connect_lock.release()
+
+    def _shut_transport(self) -> None:
+        # Docstring: Shut the transport's socket under whatever is using it, best effort.
+
+        close = getattr(self.transport, "close", None)
+        with contextlib.suppress(Exception):
+            if close is not None:
+                try:
+                    close(abrupt=True)
+                except TypeError:  # a transport whose close takes no such word
+                    close()
 
     @classmethod
     def _remove_connection_slot_tree(cls, path: str, *, empty_only: bool = False) -> None:
@@ -1174,19 +1209,49 @@ class _BridgeSessionMixin:
                 # LSN was a query outside max.concurrent.connections. Nor on a client that
                 # closed itself: the read reconnected it, a login to close at once, holding
                 # the slot and both locks, on every failed read of an outage.
-                slot = getattr(self, "_connection_slot", None)
-                if slot is not None and not lost and not _transport_closed(self.transport):
-                    self._publish_connection_backlog_hint()
+                # Inside the teardown: interrupted (a cancelled task), the hint left the
+                # session open, the bridge connected and its heartbeat renewing for good.
                 try:
-                    close = getattr(self.transport, "close", None)
-                    if close:
-                        close()
+                    slot = getattr(self, "_connection_slot", None)
+                    if slot is not None and not lost and not _transport_closed(self.transport):
+                        self._publish_connection_backlog_hint()
                 finally:
-                    self._connected = False
-                    # A lost lease's release is a no-op or can't reach Lakebase (as the
-                    # poisoning's): not tried under both locks.
-                    self._release_connection_slot(release=not lost)
-                    self._clear_released_lease_loss()
+                    try:
+                        close = getattr(self.transport, "close", None)
+                        if close:
+                            close()
+                    finally:
+                        self._connected = False
+                        # A lost lease's release is a no-op or can't reach Lakebase (as the
+                        # poisoning's): not tried under both locks, a loss the heartbeat
+                        # published during the hint too.
+                        lost = lost or (lease_lost is not None and lease_lost.is_set())
+                        self._release_connection_slot(release=not lost)
+                        self._clear_released_lease_loss()
+
+    def _clear_loss_of_released_lease(self, lease_lost) -> None:
+        # Docstring: Clear a loss once no slot is held and no operation has yet to see it.
+        with getattr(self, "_lease_signal_lock", None) or contextlib.nullcontext():
+            if (
+                lease_lost is not None
+                and getattr(self, "_lakebase_slot", None) is None
+                and not self.__dict__.get("_lease_loss_unseen")
+            ):
+                lease_lost.clear()
+
+    def _settle_released_lease_loss(self) -> None:
+        # Docstring: After a connect gave its own slot back: a loss its heartbeat published
+        # stands for the operation it ran in, marked for that one to take down; with none,
+        # it goes. The heartbeat is stopped, and its poisoning returned without either:
+        # the loss stood, and every later operation of the read failed on it (12).
+
+        lease_lost = self.__dict__.get("_connection_lease_lost")
+        with getattr(self, "_lease_signal_lock", None) or contextlib.nullcontext():
+            if lease_lost is not None and lease_lost.is_set():
+                if self.__dict__.get("_operation_depth", 0) > 0:
+                    self._lease_loss_unseen = True
+                else:
+                    lease_lost.clear()
 
     def _clear_released_lease_loss(self) -> None:
         # Docstring: Clear a lost lease a heartbeat published before the release stopped it.

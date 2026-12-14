@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import os
 import socket
 import tempfile
@@ -1913,22 +1914,37 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
         # Otherwise a broken socket would strand capacity until the lease expired.
         self.assertEqual(released, [True])
 
+    @staticmethod
+    def _held_operation_lock(clock):
+        """An operation lock an operation holds throughout: each timed wait for it runs out,
+        advancing ``clock``; returns the lock and the list of the waits."""
+        waits = []
+
+        def acquire(blocking=True, timeout=-1):
+            if blocking:
+                waits.append(timeout)
+                clock[0] += timeout
+            return False
+
+        lock = mock.Mock()
+        lock.acquire.side_effect = acquire
+        return lock, waits
+
     def test_poisoning_proceeds_when_the_operation_lock_is_held(self):
         bridge = self._bridge()
         released = []
         bridge._release_connection_slot = lambda **_: released.append(True)
-        bridge._operation_lock = mock.Mock()
         # Simulate an operation that outlives the bounded wait.
-        bridge._operation_lock.acquire.return_value = False
+        clock = [1000.0]
+        bridge._operation_lock, waits = self._held_operation_lock(clock)
 
-        bridge._poison_connection_slot_lease()
+        with mock.patch.object(informix_module.time, "monotonic", lambda: clock[0]):
+            bridge._poison_connection_slot_lease()
 
-        # It must not wait forever: the releaser may be joining this very thread.
-        bridge._operation_lock.acquire.assert_called_once()
-        self.assertEqual(
-            bridge._operation_lock.acquire.call_args.kwargs["timeout"],
-            informix_module._POISON_OPERATION_LOCK_SECONDS,
-        )
+        # It must not wait forever: the releaser may be joining this very thread. In
+        # steps, so that a release begun meanwhile ends the wait.
+        self.assertAlmostEqual(sum(waits), informix_module._POISON_OPERATION_LOCK_SECONDS)
+        self.assertLessEqual(max(waits), 0.1)
         self.assertEqual(released, [True])
 
     def test_poisoning_waits_for_the_operation_no_longer_than_the_lease_has_left(self):
@@ -1941,15 +1957,13 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
             with self.subTest(left=left):
                 bridge = self._bridge()
                 bridge._release_connection_slot = lambda **_: None
-                bridge._operation_lock = mock.Mock()
-                bridge._operation_lock.acquire.return_value = False
-                now = 1000.0
-                bridge._slot_lease_deadline = now + left
-                with mock.patch.object(informix_module.time, "monotonic", lambda: now):
+                clock = [1000.0]
+                bridge._operation_lock, waits = self._held_operation_lock(clock)
+                bridge._slot_lease_deadline = clock[0] + left
+                with mock.patch.object(informix_module.time, "monotonic", lambda: clock[0]):
                     bridge._poison_connection_slot_lease()
-                waited = bridge._operation_lock.acquire.call_args.kwargs["timeout"]
                 poison = informix_module._POISON_OPERATION_LOCK_SECONDS
-                self.assertEqual(waited, poison if expected is None else expected)
+                self.assertAlmostEqual(sum(waits), poison if expected is None else expected)
         # The heartbeat records the deadline: a lease from the claim, then from each renewal.
         bridge = self._bridge()
         stop, clock = threading.Event(), [0.0]
@@ -2548,6 +2562,259 @@ class ConnectionSlotLeaseLossTests(unittest.TestCase):
         self.assertEqual(len(published), 1)
         self.assertEqual(released, [True])
         self.assertFalse(bridge._connected)
+
+
+class LeaseTeardownTests(unittest.TestCase):
+    """A session's teardown and a lost lease's shutdown, against interruptions and races."""
+
+    def _bridge(self, *, connected=True, slot=None):
+        bridge = object.__new__(informix_module.PurePythonInformixBridge)
+        bridge.options = {}
+        bridge._connected = connected
+        bridge._connect_lock = threading.RLock()
+        bridge._operation_lock = threading.RLock()
+        bridge._connection_lease_lost = threading.Event()
+        bridge._lease_signal_lock = threading.Lock()
+        bridge._connection_slot = "slot-0001" if slot is not None else None
+        bridge._lakebase_slot = slot
+        bridge._connection_slot_heartbeat_stop = None
+        bridge._connection_slot_heartbeat = None
+        bridge._slot_lease_deadline = None
+        bridge.transport = mock.Mock()
+        bridge.transport.state = None
+        bridge._lakebase_connection = mock.Mock()
+        bridge._lakebase_namespace = lambda: "ns"
+        return bridge
+
+    def test_an_interrupted_backlog_hint_still_tears_the_session_down(self):
+        # The hint ran outside the teardown and caught Exception alone: a cancelled task
+        # during it left the session open, the bridge connected, and its heartbeat renewing
+        # the slot for good once the reader dropped the bridge.
+        bridge = self._bridge(slot=object())
+        stop = threading.Event()
+        bridge._connection_slot_heartbeat_stop = stop
+        bridge.current_lsn = mock.Mock(side_effect=KeyboardInterrupt)
+        with (
+            mock.patch.object(informix_module, "publish_backlog_hint"),
+            mock.patch.object(informix_module, "release_slot"),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            bridge.release_connection()
+        bridge.transport.close.assert_called_once()
+        self.assertTrue(stop.is_set())
+        self.assertFalse(bridge._connected)
+        self.assertIsNone(bridge._lakebase_slot)
+
+    def test_a_lease_lost_during_the_backlog_hint_is_let_go_without_postgres_io(self):
+        # The loss was read before the hint: one the heartbeat published during it still
+        # sent the release, under both locks, to a Lakebase it may not reach.
+        bridge = self._bridge(slot=object())
+
+        def lsn():
+            bridge._connection_lease_lost.set()
+            return 5
+
+        bridge.current_lsn = lsn
+        with (
+            mock.patch.object(bridge, "_release_connection_slot") as release,
+            mock.patch.object(informix_module, "publish_backlog_hint"),
+        ):
+            bridge.release_connection()
+        self.assertFalse(release.call_args.kwargs["release"])
+
+    def test_an_interrupted_heartbeat_join_still_lets_the_slot_go(self):
+        # Cut short at the join, the slot stayed held with no heartbeat: the next connect
+        # took it for its own (held) and ran on it unrenewed.
+        bridge = self._bridge(slot=object())
+        bridge.current_lsn = mock.Mock(return_value=1)
+        heartbeat = mock.Mock(ident=4242)
+        heartbeat.join.side_effect = KeyboardInterrupt
+        bridge._connection_slot_heartbeat = heartbeat
+        with (
+            mock.patch.object(informix_module, "publish_backlog_hint"),
+            mock.patch.object(informix_module, "release_slot"),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            bridge.release_connection()
+        self.assertIsNone(bridge._lakebase_slot)
+
+    def test_a_release_during_a_reported_loss_does_not_wait_out_its_join(self):
+        # A loss the heartbeat reported during the hint: its shutdown waited for the
+        # operation lock the release held, and the release waited out its join (3 s)
+        # under both locks.
+        slot, stop = object(), threading.Event()
+        bridge = self._bridge(slot=slot)
+        bridge._connection_slot_heartbeat_stop = stop
+        poisoner = threading.Thread(
+            target=bridge._poison_connection_slot_lease, args=(slot, stop), daemon=True
+        )
+        bridge._connection_slot_heartbeat = poisoner
+
+        def lsn():
+            poisoner.start()
+            bridge._connection_lease_lost.wait(5)
+            time.sleep(0.2)  # the shutdown now waits for the operation lock
+            return 7
+
+        bridge.current_lsn = lsn
+        with (
+            mock.patch.object(informix_module, "publish_backlog_hint"),
+            mock.patch.object(informix_module, "release_slot"),
+        ):
+            started = time.monotonic()
+            bridge.release_connection()
+            elapsed = time.monotonic() - started
+        poisoner.join(35)
+        self.assertLess(elapsed, 1.5)
+
+    def test_a_loss_during_an_operations_first_connect_does_not_stand(self):
+        # The lease lost while the read's first connect logged in: the connect gave its slot
+        # back, the shutdown waiting behind it returned, and nothing took the loss down.
+        # Every later operation of the read failed on it (12).
+        bridge = self._bridge(connected=False)
+        lease = bridge._connection_lease_lost
+        claims, connects = [], []
+
+        def claim(_budget=None):
+            slot, stop = object(), threading.Event()
+            bridge._lakebase_slot = slot
+            bridge._connection_slot = "slot-0001"
+            bridge._connection_slot_heartbeat_stop = stop
+            target = bridge._poison_connection_slot_lease if not claims else (lambda *_: None)
+            heartbeat = threading.Thread(target=target, args=(slot, stop), daemon=True)
+            claims.append(heartbeat)
+            bridge._connection_slot_heartbeat = heartbeat
+            heartbeat.start()
+
+        def connect(*_args, **_kwargs):
+            connects.append(True)
+            if len(connects) == 1:
+                self.assertTrue(lease.wait(5))
+                time.sleep(0.3)  # the shutdown now waits behind the connect lock
+
+        bridge._claim_connection_slot = claim
+        bridge.transport.connect = mock.Mock(side_effect=connect)
+
+        @informix_module._serialized_sqli_operation
+        def connecting(owner):
+            owner._ensure_connected()
+            return "rows"
+
+        with (
+            mock.patch.object(informix_module, "_POISON_OPERATION_LOCK_SECONDS", 0.05),
+            mock.patch.object(informix_module, "release_slot"),
+        ):
+            with self.assertRaises(ConnectionCapacityUnavailable):
+                connecting(bridge)
+            self.assertFalse(lease.is_set())
+            self.assertEqual(connecting(bridge), "rows")
+
+    def test_an_operation_ending_before_the_shutdown_marks_it_leaves_no_loss(self):
+        # The operation ended between the shutdown giving up on the operation lock and its
+        # mark: it saw the loss (13) and could not take it down, and the shutdown, taking it
+        # for in flight, left it standing, so the next operation failed on it too (12).
+        slot, stop = object(), threading.Event()
+        bridge = self._bridge(slot=slot)
+        bridge._connection_slot_heartbeat_stop = stop
+        started, may_end, ended = threading.Event(), threading.Event(), threading.Event()
+        results = []
+
+        @informix_module._serialized_sqli_operation
+        def operation(_owner):
+            started.set()
+            may_end.wait(5)
+            return "rows"
+
+        @informix_module._serialized_sqli_operation
+        def later(_owner):
+            return "ok"
+
+        def run():
+            try:
+                results.append(operation(bridge))
+            except Exception as error:  # noqa: BLE001 - what the operation got
+                results.append(error)
+            finally:
+                ended.set()
+
+        def warning(message, *_args, **_kwargs):
+            if "operation lock" in str(message):  # 25: given up on the operation lock
+                may_end.set()
+                self.assertTrue(ended.wait(5))
+
+        logger = mock.Mock()
+        logger.warning.side_effect = warning
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        self.assertTrue(started.wait(5))
+        with (
+            mock.patch.object(informix_module, "_POISON_OPERATION_LOCK_SECONDS", 0.05),
+            mock.patch("logging.getLogger", return_value=logger),
+        ):
+            bridge._poison_connection_slot_lease(slot, stop)
+        worker.join(5)
+        self.assertIsInstance(results[0], ConnectionCapacityUnavailable)
+        self.assertEqual(later(bridge), "ok")
+
+    def test_a_socket_a_connect_opens_after_the_shutdown_began_is_shut(self):
+        # The shutdown shut the socket once, before the connect holding the lock had made
+        # it (its CA file read, its TCP connect): the session logged in past the lease.
+        class Transport:
+            def __init__(self):
+                self._socket, self.shut, self.state = None, [], None
+
+            def close(self, abrupt=False):
+                if abrupt and self._socket is not None:
+                    self.shut.append(self._socket)
+                self._socket = None
+
+        slot, stop = object(), threading.Event()
+        bridge = self._bridge(slot=slot)
+        bridge._connection_slot_heartbeat_stop = stop
+        transport = Transport()
+        bridge.transport = transport
+        bridge._operation_lock.acquire()  # an operation in flight
+        bridge._connect_lock.acquire()  # its connect under way, no socket made yet
+        shutter = threading.Thread(
+            target=bridge._poison_connection_slot_lease, args=(slot, stop), daemon=True
+        )
+        try:
+            with mock.patch.object(informix_module, "_POISON_OPERATION_LOCK_SECONDS", 0.05):
+                shutter.start()
+                time.sleep(0.3)
+                transport._socket = "socket-2"  # the connect opens its socket
+                time.sleep(0.5)
+                self.assertIn("socket-2", transport.shut)
+        finally:
+            bridge._connect_lock.release()
+            bridge._operation_lock.release()
+            shutter.join(5)
+
+    def test_a_rejected_renewal_waits_for_no_operation(self):
+        # Rejected, the lease is another reader's already; the shutdown still waited for an
+        # operation in flight as long as the local deadline said, which a frozen VM's clock
+        # had kept ahead.
+        slot, stop = object(), threading.Event()
+        bridge = self._bridge(slot=slot)
+        bridge._connection_slot_heartbeat_stop = stop
+        state = mock.Mock()
+        state.connect.return_value = mock.Mock(closed=False)
+        bridge._lakebase = lambda: state
+        waits = iter([False])
+        stop.wait = lambda _seconds: next(waits, True)
+        waited = []
+
+        def acquire(blocking=True, timeout=-1):
+            if blocking:
+                waited.append(timeout)
+            return False  # an operation is in flight
+
+        bridge._operation_lock = mock.Mock()
+        bridge._operation_lock.acquire.side_effect = acquire
+        on_lost = functools.partial(bridge._poison_connection_slot_lease, slot, stop)
+        with mock.patch.object(informix_module, "heartbeat_slot", return_value=False):
+            bridge._heartbeat_connection_slot(slot, stop, on_lost, claimed_at=time.monotonic() - 30)
+        self.assertEqual(waited, [0.0])
 
 
 class BatchedCatalogReadTests(unittest.TestCase):

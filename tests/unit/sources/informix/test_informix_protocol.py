@@ -7,6 +7,7 @@ import io
 import socket
 import ssl
 import struct
+import threading
 import time
 import types
 import unittest
@@ -2652,6 +2653,141 @@ class SqliPacketTests(unittest.TestCase):
                 self.assertTrue(client.long_row_id)
                 self.assertEqual(fake.output.getvalue()[2], 1)
                 self.assertEqual(context.calls, 1 if tls else 0)
+
+
+class SqliClientCloseTests(unittest.TestCase):
+    """A client closed by another thread, interrupted in its goodbye, or sent in circles."""
+
+    @staticmethod
+    def _open_client(output=None):
+        client = InformixSqliClient("h", 9088, "db", "u", "p", server_name="s", tls=False)
+        client._input = io.BytesIO(b"")
+        client._output = output if output is not None else io.BytesIO()
+        client.state = ConnectionState.DATABASE_OPEN
+        return client
+
+    def test_a_call_waiting_for_the_lock_while_the_client_closes_is_a_lost_connection(self):
+        # Checked open before the lock: the closed streams it then wrote to raised a
+        # ValueError, which no retry takes for a lost connection.
+        client = self._open_client()
+        result = {}
+
+        def call():
+            try:
+                client.execute("SELECT 1 FROM systables")
+            except BaseException as error:  # noqa: BLE001 - what the call got
+                result["error"] = error
+
+        client._lock.acquire()  # an operation of another thread in flight
+        worker = threading.Thread(target=call)
+        worker.start()
+        time.sleep(0.3)
+        client.close(abrupt=True)  # the lease's shutdown, outside the lock
+        client._lock.release()
+        worker.join(5)
+        self.assertIsInstance(result["error"], SqliProtocolError)
+        self.assertTrue(_sqli.reconnectable_error(result["error"]))
+
+    def test_a_graceful_close_waits_for_the_call_in_flight(self):
+        # Written beside another thread's statement, the goodbye landed in the middle of it.
+        client = self._open_client()
+        finished = threading.Event()
+        client._lock.acquire()
+
+        def close():
+            client.close()
+            finished.set()
+
+        closer = threading.Thread(target=close)
+        closer.start()
+        self.assertFalse(finished.wait(0.5))
+        client._lock.release()
+        closer.join(5)
+        self.assertTrue(finished.is_set())
+
+    def test_a_goodbye_cut_short_still_closes_the_socket(self):
+        # Interrupted in its flush (a cancelled task), the close left the socket open and
+        # the client open, while the slot went to another reader.
+        class Interrupted(io.BytesIO):
+            def flush(self):
+                raise KeyboardInterrupt
+
+        sock = Mock()
+        client = self._open_client(output=Interrupted())
+        client._socket = sock
+        with self.assertRaises(KeyboardInterrupt):
+            client.close()
+        sock.close.assert_called_once_with()
+        self.assertIsNone(client._socket)
+        self.assertEqual(client.state, ConnectionState.CLOSED)
+
+    def _redirected(self, **kwargs):
+        return InformixSqliClient(
+            "origin.example",
+            9088,
+            "db",
+            "u",
+            "p",
+            server_name="origin",
+            tls=False,
+            redirect_enabled=True,
+            **kwargs,
+        )
+
+    def test_a_redirect_whose_first_address_takes_the_whole_login_fails_as_its_timeout(self):
+        # The first address waited out what was left of the login: the second met the
+        # deadline, and the timeout, retried, became "login deadline exceeded", which is not.
+        client = self._redirected(
+            redirect_allowlist=frozenset({("target.example", 9089)}),
+            connect_timeout=0.3,
+            login_timeout=0.3,
+        )
+        real = InformixSqliClient._connect_once
+
+        def once(self, host, port, server, deadline, validated_address=None, context=None):
+            if validated_address is None:
+                raise SqliRedirect("redirect:x:srv:target.example:9089")
+            return real(self, host, port, server, deadline, validated_address, context=context)
+
+        def create_connection(address, timeout=None):
+            if address[0] == "8.8.4.4":
+                time.sleep(timeout)  # a SYN never answered
+                raise socket.timeout("timed out")
+            raise ConnectionRefusedError("refused")
+
+        addresses = [(2, 1, 6, "", (ip, 9089)) for ip in ("8.8.4.4", "8.8.8.8")]
+        with (
+            patch.object(InformixSqliClient, "_connect_once", once),
+            patch("socket.getaddrinfo", return_value=addresses),
+            patch("socket.create_connection", create_connection),
+            self.assertRaises(TimeoutError) as raised,
+        ):
+            client.connect()
+        self.assertTrue(_sqli.reconnectable_error(raised.exception))
+
+    def test_a_redirect_with_a_port_of_thousands_of_digits_is_refused_as_a_redirect(self):
+        # int() refuses past 4300 digits with a ValueError, which escaped the connect.
+        detail = "redirect:x:srv:db.example:" + "9" * 5000
+        with self.assertRaises(SqliUnsupportedAuthentication):
+            _sqli.parse_redirect_detail(detail, {("db.example", 9088)})
+
+    def test_a_redirect_back_to_the_origin_is_a_loop_before_it_logs_in_again(self):
+        # The first hop was recorded by name and the next by address: a redirect back to the
+        # origin logged in to it a second time before the loop was seen.
+        client = self._redirected(redirect_allowlist=frozenset({("origin.example", 9088)}))
+        calls = []
+
+        def once(self, host, port, server, deadline, validated_address=None, context=None):
+            calls.append((host, validated_address))
+            raise SqliRedirect("redirect:x:origin:origin.example:9088")
+
+        with (
+            patch.object(InformixSqliClient, "_connect_once", once),
+            patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("8.8.8.8", 9088))]),
+            self.assertRaisesRegex(SqliUnsupportedAuthentication, "loop"),
+        ):
+            client.connect()
+        self.assertEqual(len(calls), 1)
 
 
 class WireTextDecodeTests(unittest.TestCase):

@@ -330,6 +330,7 @@ class _SharedCdcShard:
         # Where the last read left the covered tables to go on from (ingest's
         # ``advanced``): with the floors of the tables not covered yet, the restart.
         self.read_position: int | None = None
+        self.read_reach: int | None = None
         # coherent snapshot, published atomically at the end of each read cycle
         self.schema: dict[str, "Table"] = {}
         self.min_lsn: int | None = None
@@ -576,7 +577,7 @@ class _SharedCdcShard:
             # poll that consumes only part of its budget re-serves the remainder.
             while buf and buf[0].commit_lsn <= checkpoint_commit_lsn:
                 buf.popleft()
-            reach = (self.read_position, self.reached_lsn, self.read_start_lsn)
+            reach = (self.read_reach, self.reached_lsn, self.read_start_lsn)
             if not buf and max([0, *(lsn for lsn in reach if lsn is not None)]) < int(
                 checkpoint_commit_lsn
             ):
@@ -830,13 +831,16 @@ class _SharedCdcShard:
             # was in flight lowered shared_restart to its floor; overwriting that here
             # left its log between the floor and this read's end unread forever, and
             # its first view then skipped that range silently.
-            pending = [
-                entry["floor"] for entry in self.subscribers.values() if not self._covered(entry)
-            ]
-            candidates = [value for value in (advanced, *pending) if value is not None]
             self.read_position = advanced
-            if candidates:
-                self.shared_restart = min(candidates)
+            # The same rule as every other change of the restart: with no covered subscriber
+            # left, the read's position is no one's (see _recompute_restart_locked).
+            self._recompute_restart_locked()
+            # Where this read's scan got to, for the reach check in snapshot: the open
+            # transactions pin read_position to their oldest BEGIN, below where the scan went.
+            last_lsn = max((int(record["lsn"]) for record in raw if "lsn" in record), default=0)
+            self.read_reach = max(
+                read_start, reached or 0, last_lsn, committed[-1].commit_lsn if committed else 0
+            )
             self._note_open_state(raw, buffer, schema_map, stale, global_open)
             self.schema = dict(schema_map)
             self.min_lsn = min_lsn
@@ -1255,15 +1259,24 @@ def _refuse_changed_capture(
     # taken the new one while the read was in flight: that one was refused instead, for
     # good, and the table read directly until its capture changed again.
 
-    for identity, _table in identities:
+    # Per-table errors, named by the table's capture label (its place in the read's captures):
+    # 56 and 57 are the metadata errors read_changes raises for one table's capture.
+    for label, identity in enumerate(captures or (), 1):
         # 32: Informix schema changed for {!r} during CDC; run a full refresh before decoding
         # additional records
-        if str(error) == _m(32, identity) and captures and identity in captures:
+        blamed = str(error) == _m(32, identity)
+        # 56: Informix emitted a second CDC metadata layout for capture label {}; run a full
+        # refresh before continuing
+        blamed = blamed or str(error) == _m(56, label)
+        # 57: CDC metadata for capture label {} does not match the requested columns
+        blamed = blamed or str(error) == _m(57, label)
+        if blamed:
             with shard.condition:
                 entry = shard.subscribers.get(identity)
                 if entry is not None and entry["capture"] == captures[identity]:
                     shard.refused[identity] = captures[identity]
                     shard.evict(identity)  # the condition's lock is reentrant
+            return
 
 
 def _shared_cdc_shard(

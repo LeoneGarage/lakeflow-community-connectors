@@ -57,6 +57,7 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _HANDOFF_CHANNEL_UPSERT,
     _IDENTIFIER,
     _IS_DELETE_FLOW_OPTION,
+    _OFFSET_ADVISORY_FIELDS,
     _PARTITIONED_SNAPSHOT_PAGES_PER_BATCH_OPTION,
     _PARTITIONED_STREAM_OPTION,
     _PIPELINE_SCOPE,
@@ -648,13 +649,15 @@ class _ReaderMixin:
             _client_encoding(self.options),
         )
 
-    def _scope_from_checkpoint(self, offset: Any) -> None:
+    def _scope_from_checkpoint(self, offset: Any, fallback: Any = None) -> None:
         # Docstring: With no registration (the connector used outside a pipeline), take the
         # scope a resumed checkpoint names, so that every step of the read runs under it.
         #
         # Each step asks for the scope on its own, and a few had the checkpoint to fall back
         # to: the others, earlier on the same read, failed it with 168. Or a replay's end.
 
+        if not isinstance(offset, dict) or set(offset) <= _OFFSET_ADVISORY_FIELDS:
+            offset = fallback
         scope = offset.get("pipeline_scope") if isinstance(offset, dict) else None
         if (
             self._registration_scope is None
@@ -667,7 +670,7 @@ class _ReaderMixin:
         self, table_name: str, start_offset: dict, table_options: dict[str, str]
     ) -> tuple[Iterator[dict], dict]:
         table_options = _options_set(table_options)
-        self._scope_from_checkpoint(start_offset or self._replayed_end(table_options))
+        self._scope_from_checkpoint(start_offset, self._replayed_end(table_options))
         rows, offset = self._read_upserts(table_name, start_offset, table_options)
 
         def columns():
@@ -874,15 +877,12 @@ class _ReaderMixin:
                 ):
                     replay_stop = self._replay_stop_lsn(table_options)
                     replaying = replay_stop is not None
-                    if (
-                        replaying
-                        and _REPLAY_STOP_PK_OPTION not in table_options
-                        and replay_stop < self._bridge.minimum_lsn()
-                    ):
-                        # Its logged end is past the log too, and holds no copy cursor: the next
-                        # batch resnapshots from it. Drained here as well, the copy was a whole
-                        # one for nothing, and past _REPLAY_MAX_CHUNK_FETCHES it failed the
-                        # replay for good (239).
+                    if replaying and replay_stop < self._bridge.minimum_lsn():
+                        # Its logged end is past the log too: the next batch resnapshots from
+                        # it, a copy's cursor in it or none (one the copy finished). Drained
+                        # here, the copy was a whole one for nothing, and past
+                        # _REPLAY_MAX_CHUNK_FETCHES it failed the replay for good (239). Landed
+                        # on without the copy: the resnapshot drops it, as the end's own.
                         # 510: Informix upsert channel for '{}' replays a batch from expired
                         # checkpoint LSN {} by landing on its logged end {} without reading: that
                         # end is past the log too, and the next batch resnapshots the table
@@ -891,7 +891,7 @@ class _ReaderMixin:
                         )
                         position = str(replay_stop)
                         return iter(()), {
-                            **effective_start,
+                            **{k: v for k, v in effective_start.items() if k != "incremental"},
                             "commit_lsn": position,
                             "change_lsn": position,
                             "begin_lsn": position,

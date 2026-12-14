@@ -665,6 +665,19 @@ class UnloadHelperTests(unittest.TestCase):
                 value(text, "DECIMAL", 0, 0xFF, 16)
         self.assertEqual(value("1.5e100", "DECIMAL", 0, 0xFF, 16), Decimal("1.5e100"))
 
+    def test_a_wide_decimals_digits_and_range_are_judged_as_informix_holds_them(self):
+        # Its digits were counted after normalize(), which rounds to 28 first: 10**32 + 1 read
+        # as one digit, and DECIMAL(28) to (32) never refused a longer value. And Informix
+        # holds up to 9.99...e125, which the bound refused from 1e125 up.
+        value = informix_module._unload_value
+        for text, precision in ((str(10**32 + 1), 1), ("1" + "0" * 30 + "1" + "0" * 3, 28)):
+            with self.subTest(text=text), self.assertRaises(InformixError):
+                value(text, "DECIMAL", 0, 0xFF, precision)
+        self.assertEqual(value("5e125", "DECIMAL", 0, 0xFF, 16), Decimal("5e125"))
+        self.assertEqual(value("9.9e125", "DECIMAL", 0, 0xFF, 16), Decimal("9.9e125"))
+        with self.assertRaises(InformixError):
+            value("1e126", "DECIMAL", 0, 0xFF, 16)
+
     def test_an_escape_its_encoding_cannot_write_is_refused_by_name(self):
         with self.assertRaisesRegex(InformixError, "single byte"):
             informix_module._unl_escape_byte("€", "iso8859-1")
@@ -792,6 +805,35 @@ class UnloadHelperTests(unittest.TestCase):
             iter([{"id": 1, "vcol": None}]), transforms, context
         )
         self.assertEqual(next(rows)["vcol"], literal)
+
+    def test_a_fallbacks_trailing_zeros_leave_its_text_as_the_functions_values(self):
+        # 12.3000 and 12.3 are one expression by their canonical text, but the fallback kept
+        # the places it was written with: a NULL row's 12.3000 had another HASH digest than
+        # the 12.30 ROUND writes for the same number.
+        columns = [
+            {"name": "id", "type_name": "INTEGER", "length": 4, "nullable": False},
+            {"name": "vcol", "type_name": "DECIMAL", "precision": 16, "scale": 255},
+        ]
+        table = Table.parse({**_table(), "columns": columns}, "demo")
+        options = {"decimal.variable.type": "string"}
+        for transform, expected in (
+            ("NVL(ROUND(vcol, 2), 12.3000)", "12.30"),
+            ("NVL(MOD(vcol, 10), 5.00)", "5"),
+            ("NVL(ROUND(vcol, 2), 12.34500)", "12.345"),
+            ("NVL(ROUND(vcol, 2), 0.000)", "0.00"),
+        ):
+            with self.subTest(transform=transform):
+                transforms = informix_module._column_transforms(
+                    {"transform_columns": json.dumps({"vcol": transform})}
+                )
+                shaped = informix_module._apply_column_transforms(
+                    table, transforms, None, options=options
+                )
+                context = {"columns": {c.name: c for c in shaped.columns}, "options": options}
+                rows = informix_module._transformed_rows(
+                    iter([{"id": 1, "vcol": None}]), transforms, context
+                )
+                self.assertEqual(next(rows)["vcol"], expected)
 
     def test_numbers_past_an_informix_decimal_are_refused_and_wide_ones_round(self):
         # Under decimal.variable.type string or double an NVL fallback had no bound:

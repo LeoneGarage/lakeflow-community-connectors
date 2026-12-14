@@ -647,6 +647,48 @@ class TransactionsContractTests(LakeflowContractCase):
         self.assertTrue(committed[0].spilled)
         self.assertTrue(writes)
 
+    def test_spilled_transactions_nobody_uses_leave_the_poll_as_others_do(self):
+        # A spilled transaction rolled back, or committed at or below the commit the poll
+        # reads past, kept its BEGIN, SPILLING, SPILLED and COMMIT records for the whole
+        # poll: enough of them reached cdc.max.poll.records before anything new, and the
+        # poll failed (54) at every retry.
+        def stream(count, rollback=False):
+            records = []
+            for number in range(count):
+                base, tx_id = 100 + number * 10, number + 1
+                records += [
+                    {"op": "BEGIN", "tx_id": tx_id, "lsn": base},
+                    {"op": "INSERT", "tx_id": tx_id, "lsn": base + 1, "label": 1, "row": {"id": 1}},
+                    {"op": "INSERT", "tx_id": tx_id, "lsn": base + 2, "label": 1, "row": {"id": 2}},
+                    {"op": "ROLLBACK" if rollback else "COMMIT", "tx_id": tx_id, "lsn": base + 3},
+                ]
+            return records + [
+                {"op": "BEGIN", "tx_id": 999, "lsn": 5000},
+                {"op": "INSERT", "tx_id": 999, "lsn": 5001, "label": 1, "row": {"id": 9}},
+                {"op": "COMMIT", "tx_id": 999, "lsn": 5002},
+                {"op": "TIMEOUT", "lsn": 5010},
+            ]
+
+        for rollback, after, count in ((False, 1000, 60), (True, None, 70)):
+            with self.subTest(rollback=rollback):
+                bridge = object.__new__(informix_module.PurePythonInformixBridge)
+                bridge.options = {"cdc.max.poll.records": "200"}
+                bridge.transport = FakeCdcTransport([stream(count, rollback)])
+                bridge.cdc_spill = self._orders_spill(1)
+                bridge.cdc_read_after = after
+                with (
+                    mock.patch.object(informix_module, "_CDC_SPILL_PAGE_RECORDS", 2),
+                    mock.patch.object(informix_module, "CdcFrameParser", RecordParser),
+                    mock.patch.object(
+                        informix_module,
+                        "decode_frame",
+                        side_effect=lambda frame, labels, **_: dict(frame),
+                    ),
+                ):
+                    records = bridge.read_changes([self._ORDERS_CAPTURE], 90, 1, 256)
+                committed = _committed_transactions(records)
+                self.assertIn(999, [tx.tx_id for tx in committed])
+
     def test_native_cdc_error_preserves_code_flags_and_payload(self):
         with self.assertRaisesRegex(InformixError, r"-12.*flags 5.*native detail"):
             TransactionBuffer().feed(

@@ -336,7 +336,7 @@ def _host_shard_try_lead(
         }
         # A connection a sibling's poll held to the leader before: kept, it reached this
         # process's own listener next, and its socket and serving thread stayed for good.
-        _close_host_shard_client(endpoints.clients.pop(key, None))
+        _retire_host_shard_client(endpoints, key, endpoints.clients.pop(key, None))
     try:
         _shared_cdc_shard(key, reader_factory=reader_factory, **config)
         threading.Thread(
@@ -374,6 +374,24 @@ def _close_host_shard_client(connection) -> None:
     if connection is not None:
         with contextlib.suppress(OSError):
             connection.close()
+
+
+def _retire_host_shard_client(endpoints: _HostShardEndpoints, key: tuple, connection) -> None:
+    # Docstring: Give up a follower's connection to a leader that is gone. Closed now, unless a
+    # request of this process is using it (its guard is held): then the socket is shut down,
+    # which wakes that request at once, and the request closes the connection when it returns.
+    import socket
+
+    if connection is None:
+        return
+    guard = endpoints.client_locks.get(key)
+    if guard is None or guard.acquire(blocking=False):
+        if guard is not None:
+            guard.release()
+        _close_host_shard_client(connection)
+        return
+    with contextlib.suppress(OSError), socket.socket(fileno=os.dup(connection.fileno())) as sock:
+        sock.shutdown(socket.SHUT_RDWR)
 
 
 def _host_shard_request(endpoints: _HostShardEndpoints, key: tuple, request: dict[str, Any]):
@@ -429,6 +447,10 @@ def _host_shard_request(endpoints: _HostShardEndpoints, key: tuple, request: dic
                 pass
             raise
     finally:
+        with endpoints.lock:
+            if connection is not None and endpoints.clients.get(key) is not connection:
+                # Given up while this request was in flight (_retire_host_shard_client).
+                _close_host_shard_client(connection)
         guard.release()
 
 

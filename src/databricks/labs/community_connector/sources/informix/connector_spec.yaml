@@ -426,14 +426,15 @@ connection:
       type: string
       required: false
       description: >
-        Whether a keyless `initial` drain writing over the `rest` transport overlaps its
-        next page fetch with the previous page's shape-and-upload, through one bounded
-        background uploader. This roughly halves wall-clock for an I/O-bound keyless
-        drain without a second connection slot, at the cost of a few more pages resident
-        in memory. Only engaged for a keyless drain on the REST transport (pipelining
-        FUSE writes would raise the mount's write frequency, which the REST transport
-        exists to avoid); keyed drains are unaffected. Default `true`. Accepts
-        `true`/`false`.
+        Whether a positional `initial` drain (a keyless table, or a keyed table with
+        `snapshot.scan=cursor`) writing over the `rest` transport overlaps its next page
+        fetch with the previous page's shape-and-upload, through one bounded background
+        uploader. This roughly halves wall-clock for an I/O-bound positional drain
+        without a second connection slot, at the cost of a few more pages resident in
+        memory. Only engaged for such a drain on the REST transport (pipelining FUSE
+        writes would raise the mount's write frequency, which the REST transport exists
+        to avoid); keyset drains (keyed tables paged by key) are unaffected. Default
+        `true`. Accepts `true`/`false`.
 
     - name: snapshot.read.timeout.seconds
       type: string
@@ -571,7 +572,7 @@ connection:
       required: false
       description: >
         Per-table operator-supplied CDC boundary LSN for a `snapshot.source` extract,
-        also accepted at connection scope; a non-negative integer. The LSN the extract
+        also accepted at connection scope; a positive integer (1 or more). The LSN the extract
         was taken at, so the CDC stream resumes at exactly that position
         (`initial_lsn == snapshot_lsn == this`). Resolution per table, first hit wins:
         this option; else a `_manifest.json` in the `snapshot.source` directory with a

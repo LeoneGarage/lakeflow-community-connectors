@@ -172,7 +172,8 @@ def _pickled_source(cls):
     # subclass defined elsewhere is pickled by its name, as any class is.
     if cls is not InformixDataSource:
         return cls.__qualname__
-    return _restored_source, (_driver_registration(_active_spark_session()),)
+    session = _active_spark_session()
+    return _restored_source, (_driver_registration(session, fresh=session is not None),)
 
 
 # Through copyreg, not a __reduce_ex__ on _InformixSourceType: pickle saves a class by its

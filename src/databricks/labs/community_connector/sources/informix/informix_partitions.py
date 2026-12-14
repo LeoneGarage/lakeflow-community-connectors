@@ -277,7 +277,7 @@ class _PartitionMixin:
             # 175: Informix does not support partitioned batch reads
             raise NotImplementedError(_m(175))
         # A first batch re-planned has only its end to name the scope it ran under.
-        self._scope_from_checkpoint(start_offset or end_offset)
+        self._scope_from_checkpoint(start_offset, end_offset)
         if start_offset == end_offset or _range_emits_nothing(start_offset, end_offset):
             # The staged pages and .unl splits a plan serves come before the replay below,
             # which would emit nothing for such a range too.
@@ -513,7 +513,7 @@ class _PartitionMixin:
         self, table_name: str, start_offset: dict, table_options: dict[str, str]
     ) -> tuple[Iterator[dict], dict]:
         table_options = _options_set(table_options)
-        self._scope_from_checkpoint(start_offset or self._replayed_end(table_options))
+        self._scope_from_checkpoint(start_offset, self._replayed_end(table_options))
         rows, offset = self._read_deletes(table_name, start_offset, table_options)
 
         def columns():

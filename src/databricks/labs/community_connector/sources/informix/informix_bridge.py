@@ -343,10 +343,18 @@ class PurePythonInformixBridge(
                 records[begin + 1 :] = [r for r in later if r.get("tx_id") != tx_id]
                 own = [r for r in later if r.get("tx_id") == tx_id]
                 begin_lsn = int((records[begin] if begin >= 0 else own[0])["lsn"])
-                for table, live in spill.start(tx_id, begin_lsn, own).items():
-                    records.append({"op": "SPILLING", "tx_id": tx_id, "lsn": live, "table": table})
+                marks = [
+                    {"op": "SPILLING", "tx_id": tx_id, "lsn": live, "table": table}
+                    for table, live in spill.start(tx_id, begin_lsn, own).items()
+                ]
+                records.extend(marks)
+                # What is left of its counts: its BEGIN, and the SPILLING records, which
+                # compaction drops with it as it does the transaction's other records.
+                held_popped = held_bytes.pop(tx_id, 0)
+                retained_bytes -= held_popped
+                tx_bytes[tx_id] = max(0, tx_bytes.get(tx_id, 0) - held_popped)
+                tx_records[tx_id] = (1 if begin >= 0 else 0) + len(marks)
                 open_transactions.release(tx_id)
-                retained_bytes -= held_bytes.pop(tx_id, 0)
 
             def _stop_at_poll_bound(bound: str) -> None:
                 # The poll bounds cap what one poll may retain, not how much the
@@ -581,8 +589,11 @@ class PurePythonInformixBridge(
                             spill.drop(tx_id)
                         elif spilling:
                             # Ahead of the COMMIT, so the transaction carries its pages.
-                            records[-1:-1] = spill.finish(tx_id, int(record["lsn"]))
-                        elif begin is not None and (
+                            pages = spill.finish(tx_id, int(record["lsn"]))
+                            records[-1:-1] = pages
+                            held += len(pages)
+                        # A spilled transaction finishes the same way: nobody uses it.
+                        if begin is not None and (
                             record["op"] == "ROLLBACK"
                             or (after is not None and int(record["lsn"]) <= after)
                         ):

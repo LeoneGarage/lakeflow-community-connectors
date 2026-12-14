@@ -10,6 +10,7 @@ import dataclasses
 import errno
 import fcntl
 import hashlib
+import multiprocessing.connection
 import os
 import pickle
 import random as random_module
@@ -612,6 +613,67 @@ class HostShardRetireRaceTests(unittest.TestCase):
         ):
             informix_module._host_shard_request(endpoints, self.KEY, {})
         self.assertNotIn(self.KEY, endpoints.clients)
+
+    def test_taking_the_lead_wakes_a_poll_still_on_the_old_connection(self):
+        # The lead closed the connection to the old leader while another thread's poll of
+        # this process was waiting on it, under its own lock: the poll waited out the whole
+        # reply timeout (60 s), and the descriptor closed under it could be reused.
+        directory = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory, True)
+        endpoints = informix_module._HostShardEndpoints(directory)
+        _lock_path, socket_path, key_path = endpoints.paths(self.KEY)
+        authkey = os.urandom(32)
+        with open(key_path, "wb") as handle:
+            handle.write(authkey)
+        listener = multiprocessing.connection.Listener(socket_path, family="AF_UNIX")
+        peers = []
+
+        def serve():  # accepts and shakes hands, and never answers a poll
+            connection = listener.accept()
+            multiprocessing.connection.deliver_challenge(connection, authkey)
+            multiprocessing.connection.answer_challenge(connection, authkey)
+            peers.append(connection)
+
+        threading.Thread(target=serve, daemon=True).start()
+
+        def cleanup():
+            informix_module._SHARED_CDC_SHARDS.pop(self.KEY, None)
+            informix_module._SHARED_CDC_THREADS.pop(self.KEY, None)
+            informix_module._host_shard_stop_leading(endpoints, self.KEY)
+            for peer in peers:
+                peer.close()
+            with contextlib.suppress(OSError):
+                listener.close()
+
+        self.addCleanup(cleanup)
+        result = {}
+
+        def follow():
+            started = time.monotonic()
+            with contextlib.suppress(Exception):
+                informix_module._host_shard_request(endpoints, self.KEY, {"poll": 1})
+            result["seconds"] = time.monotonic() - started
+
+        with mock.patch.object(informix_module, "_HOST_SHARD_REPLY_SECONDS", 4.0):
+            follower = threading.Thread(target=follow, daemon=True)
+            follower.start()
+            deadline = time.monotonic() + 5
+            while self.KEY not in endpoints.clients and time.monotonic() < deadline:
+                time.sleep(0.01)
+            connection = endpoints.clients[self.KEY]
+            time.sleep(0.2)  # the poll now waits for the leader's reply
+            with mock.patch.object(informix_module, "_run_shared_cdc_shard", lambda *_: None):
+                self.assertTrue(
+                    informix_module._host_shard_try_lead(
+                        endpoints, self.KEY, lambda: None, self.CONFIG
+                    )
+                )
+            time.sleep(0.3)
+            for peer in peers:
+                peer.close()  # the old leader goes
+            follower.join(10)
+        self.assertLess(result["seconds"], 2.0)
+        self.assertTrue(connection.closed)
 
     def test_a_lead_whose_thread_cannot_start_gives_the_lead_back(self):
         # Out of threads, the accept thread's start raised after the lead was recorded: this

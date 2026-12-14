@@ -4616,6 +4616,41 @@ class WorkspaceFilesApiTests(unittest.TestCase):
                     with self.assertRaises(lakebase_state.StagingTokenUnavailable):
                         client.get("/Volumes/c/s/v/x")
 
+    def test_a_401_on_a_token_replaced_since_is_retried_even_on_the_last_attempt(self):
+        # Sent again with the newer token, the catch-up took an attempt: on the last one it
+        # ended the loop unsent, as a bare LakebaseStateError, which no caller takes for a
+        # 401. And one replaced again and again ended there too.
+        tokens = ["dapi-old"] * 4 + ["dapi-new"]
+        credential = types.SimpleNamespace(
+            bearer=lambda: tokens.pop(0) if len(tokens) > 1 else tokens[0],
+            superseded=lambda sent: sent == "dapi-old",
+            refresh=lambda rejected: "dapi-new",
+            rejected=False,
+        )
+        client = lakebase_state.WorkspaceFilesApi("https://ws", credential)
+        fake_urlopen, calls = self._unauthorized_then(["503", "503", "503", "401", "ok"])
+        with (
+            mock.patch.object(lakebase_state.urllib.request, "urlopen", fake_urlopen),
+            mock.patch.object(lakebase_state.time, "sleep"),
+        ):
+            self.assertEqual(client.get("/Volumes/c/s/v/x"), b"body")
+        self.assertEqual(calls[-1], "Bearer dapi-new")
+        credential = types.SimpleNamespace(
+            bearer=lambda: "dapi-old",
+            superseded=lambda sent: True,
+            refresh=lambda rejected: "dapi-old",
+            rejected=False,
+        )
+        client = lakebase_state.WorkspaceFilesApi("https://ws", credential)
+        fake_urlopen, calls = self._unauthorized_then(["401"] * 20)
+        with (
+            mock.patch.object(lakebase_state.urllib.request, "urlopen", fake_urlopen),
+            mock.patch.object(lakebase_state.time, "sleep"),
+            self.assertRaises(lakebase_state.WorkspaceHttpError) as raised,
+        ):
+            client.get("/Volumes/c/s/v/x")
+        self.assertEqual(raised.exception.status_code, 401)
+
     def test_a_fixed_bearer_does_not_retry_a_401(self):
         # An executor gets one bearer per batch and can't mint; the driver's next
         # batch carries a fresh one.

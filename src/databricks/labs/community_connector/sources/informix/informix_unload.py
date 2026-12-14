@@ -177,11 +177,14 @@ def _unload_decimal(text: str, type_name: str, scale: int | None, precision: int
         # Informix {} column holds
         raise InformixError(_m(470, text, type_name))
     if scale is None or scale == 0xFF:
-        # A variable-scale DECIMAL holds a magnitude from 1e-130 to 1e125 in no more
-        # digits than its precision: unchecked, 1e400 landed as an infinite DOUBLE.
+        # A variable-scale DECIMAL holds a magnitude from 1e-130 to below 1e126 (base-100
+        # exponents -64 to 63, as the CDC decoder reads them) in no more digits than its
+        # precision: unchecked, 1e400 landed as an infinite DOUBLE. Counted unrounded:
+        # normalize() rounds to 28 digits first, which DECIMAL(28) to (32) never exceeded.
+        digits = "".join(map(str, value.as_tuple().digits)).strip("0")
         if value and (
-            not Decimal("1e-130") <= value.copy_abs() <= Decimal("1e125")
-            or (precision is not None and len(value.normalize().as_tuple().digits) > precision)
+            not Decimal("1e-130") <= value.copy_abs() < Decimal("1e126")
+            or (precision is not None and len(digits) > precision)
         ):
             # 514: UNLOAD value {!r} in snapshot.source does not fit its {} column (precision
             # {}, scale {}), which holds no such value: the extract does not match the

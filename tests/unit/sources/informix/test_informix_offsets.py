@@ -117,6 +117,26 @@ class OffsetsContractTests(LakeflowContractCase):
                 with self.assertRaisesRegex(ValueError, f"field {field!r} is not as"):
                     _validated_offset(offset)
 
+    def test_an_offsets_numbers_are_read_as_the_connector_writes_them(self):
+        # Version 10.0 compared equal and passed; an int begin_lsn 0 read as no begin_lsn
+        # (falsy), and "+100" matched no "100"; ["false"] read as a descending key column.
+        validated = informix_module._validated_offset
+        offset = _stream_offset(100)
+        with self.assertRaises(ValueError):
+            validated({**offset, "version": float(offset["version"])})
+        normal = validated({**offset, "begin_lsn": 0, "change_lsn": "+100", "commit_lsn": 100})
+        self.assertEqual(
+            (normal["begin_lsn"], normal["change_lsn"], normal["commit_lsn"]), ("0", "100", "100")
+        )
+        copying = _incremental_reader_offset(90)
+        for descending in (["false"], "ab", [0]):
+            with self.subTest(descending=descending):
+                copying["incremental"]["key_descending"] = descending
+                with self.assertRaisesRegex(ValueError, "key_descending"):
+                    validated(copying)
+        copying["incremental"]["key_descending"] = [False, True]
+        self.assertEqual(validated(copying)["incremental"]["key_descending"], [False, True])
+
     def test_backlog_rank_is_bounded_and_monotonic(self):
         # Ranks must stay bounded (cheap to compare, safe to persist) and never
         # decrease as backlog grows, or the bias would be arbitrary.

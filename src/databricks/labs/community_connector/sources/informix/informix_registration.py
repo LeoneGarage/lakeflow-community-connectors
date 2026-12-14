@@ -1018,7 +1018,7 @@ def _registration_identity(spark_session: Any | None) -> tuple[str, str | None, 
     return registration_scope, _update_request(pipeline_id, update_id), _last_reset(pipeline_id)
 
 
-def _driver_registration(spark_session: Any | None = None) -> dict[str, Any]:
+def _driver_registration(spark_session: Any | None = None, fresh: bool = False) -> dict[str, Any]:
     # Docstring: What the driver knows and no other process can find out, for a connector
     # registered by its class from an installed package: the registration's scope, what
     # the update was started for, and the workspace credentials.
@@ -1036,7 +1036,10 @@ def _driver_registration(spark_session: Any | None = None) -> dict[str, Any]:
     running = f"{pipeline_id}_@_{update_id}".lower() if pipeline_id and update_id else None
     held = _INFORMIX_REGISTRATION_CONTEXT["scope"]
     now = time.monotonic()
-    if held is None or (running is not None and running != held):
+    # ``fresh``: a registration by class on a session (Spark pickles the class as it is
+    # registered). Outside a pipeline each is a run of its own, and took the scope of the one
+    # before, its frozen trigger boundary too. In a pipeline the update decides, as ever.
+    if held is None or (running is not None and running != held) or (fresh and running is None):
         capture_workspace_credentials()
         _CREDENTIAL_CAPTURED.update(at=now, pid=os.getpid())
         scope, request, reset_at = _registration_identity(spark_session)
