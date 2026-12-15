@@ -227,10 +227,10 @@ def _landing_records(
     )
 
 
-def _spilled_page_rows(read_page, part, page_index, tx, table, options, **shape):
-    # Docstring: One spilled page's rows on one channel, shaped as _read_stream shapes an
-    # in-memory transaction. ``tx`` is (tx_id, begin, commit, restart, commit time), ``shape``
-    # the deletes, tombstones and encoding _project_transaction takes.
+def _spilled_page_records(read_page, part, page_index, tx_id, begin_lsn):
+    # Docstring: One spilled page's change records as a transaction buffer holds them:
+    # without the ranges rollbacks to savepoints took back, each UPDATE's images paired.
+    # What both the page's shaping and a copy or scan that judges it read.
 
     _header, records = read_page(
         part["native_identity"],
@@ -241,7 +241,7 @@ def _spilled_page_rows(read_page, part, page_index, tx, table, options, **shape)
         page_index,
     )
     discarded = part["discarded"]
-    buffer = Transaction(int(tx[0]), int(tx[1]))
+    buffer = Transaction(int(tx_id), int(begin_lsn))
     for record in records:
         record = _normalise_record(record)
         if not any(low <= record["lsn"] <= high for low, high in discarded):
@@ -251,9 +251,81 @@ def _spilled_page_rows(read_page, part, page_index, tx, table, options, **shape)
         # one unpaired, as an in-memory one fails at its COMMIT.
         # 141: Transaction {} committed with unpaired BEFORE_UPDATE
         raise InformixError(_m(141, buffer.tx_id))
-    committed = CommittedTransaction(
-        int(tx[0]), int(tx[1]), int(tx[2]), int(tx[3]), tuple(buffer.records), tx[4]
-    )
+    return tuple(buffer.records)
+
+
+# What a judge (the copy's or an index-ordered snapshot's) leaves of a change it judged:
+# nothing, or of an UPDATE that moved its row from one key to another, the half the pages
+# don't hold, as the INSERT or the DELETE it is to that key. None keeps it whole.
+_JUDGED_ACTIONS = ("drop", "insert", "delete")
+
+
+def _judged_record(record, action):
+    # Docstring: ``record`` as a judge left it, or None where it dropped it (see
+    # _JUDGED_ACTIONS).
+
+    if action is None:
+        return record
+    if action == "drop":
+        return None
+    half = {
+        name: value
+        for name, value in record.items()
+        if name not in {"before", "after", "before_lsn"}
+    }
+    if action == "insert":
+        half.update(op="INSERT", row=record["after"])
+    else:
+        half.update(op="DELETE", row=record["before"], lsn=_before_lsn(record))
+    return half
+
+
+def _judge_spilled_pages(read_page, tx, parts, table, decide, on_page=None):
+    # Docstring: ``tx``'s SPILLED ``parts``, each of ``table``'s with what ``decide`` (a
+    # judge's, one record to an action of _JUDGED_ACTIONS or None) made of its records,
+    # page by page in log order, as the judge goes through an in-memory transaction's: the
+    # log positions of each page's records by action, under "judged", for its shaping
+    # (_spilled_page_rows). ``on_page`` sees each page's records first, for the checks the
+    # judge makes of a transaction's.
+
+    judged_parts = []
+    for part in parts:
+        if not _record_matches(part, table):
+            judged_parts.append(part)
+            continue
+        pages = {}
+        for page in range(int(part["pages"])):
+            records = _spilled_page_records(read_page, part, page, tx.tx_id, tx.begin_lsn)
+            if on_page is not None:
+                on_page(records)
+            lists: dict[str, list[int]] = {action: [] for action in _JUDGED_ACTIONS}
+            for record in records:
+                action = decide(record)
+                if action is not None:
+                    lists[action].append(_lsn(record))
+            if any(lists.values()):
+                pages[str(page)] = lists
+        judged_parts.append({**part, "judged": pages})
+    return tuple(judged_parts)
+
+
+def _spilled_page_rows(read_page, part, page_index, tx, table, options, judged=None, **shape):
+    # Docstring: One spilled page's rows on one channel, shaped as _read_stream shapes an
+    # in-memory transaction. ``tx`` is (tx_id, begin, commit, restart, commit time), ``shape``
+    # the deletes, tombstones and encoding _project_transaction takes, ``judged`` the page's
+    # records a copy or scan judged, by action (see _judge_spilled_pages).
+
+    records = _spilled_page_records(read_page, part, page_index, tx[0], tx[1])
+    actions = {
+        int(lsn): action for action in _JUDGED_ACTIONS for lsn in (judged or {}).get(action, ())
+    }
+    if actions:
+        records = tuple(
+            record
+            for record in (_judged_record(record, actions.get(_lsn(record))) for record in records)
+            if record is not None
+        )
+    committed = CommittedTransaction(int(tx[0]), int(tx[1]), int(tx[2]), int(tx[3]), records, tx[4])
     for row in _project_transaction(committed, table, **shape, options=options):
         yield _coerce_variable_decimal_values(row, table, options)
 

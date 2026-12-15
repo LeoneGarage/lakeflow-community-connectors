@@ -32,6 +32,7 @@ from informix_test_support import (
     _read_cdc_directly,
     _schema_fingerprint,
     _ScriptedEndSource,
+    _spill_poll_records,
     _stream_offset,
     _table,
     informix_module,
@@ -120,6 +121,73 @@ class IndexScanContractTests(LakeflowContractCase):
             overlapped += net(staged, transactions) != expected
         self.assertGreater(overlapped, 10)
         self.assertGreater(settled, 5)
+
+    def test_an_index_scan_judges_a_spilled_transaction_as_one_in_memory(self):
+        # A transaction over cdc.spill.records that committed during the scan was refused
+        # (433): its changes were on staged pages, not here to judge one by one. Its pages are
+        # now judged in log order as an in-memory transaction's records are. The seeded scans
+        # of the tests below, keyless and keyed by the table's own key, with every
+        # transaction of two changes or more spilled over pages of two records: each keeps,
+        # page by page, what it kept in memory.
+        def left(connector, tx):
+            # ``tx``'s changes as the stream lands them: its records, then its pages'.
+            records = list(tx.records)
+            for part in tx.spilled:
+                for page in range(part["pages"]):
+                    judged = (part.get("judged") or {}).get(str(page)) or {}
+                    actions = {
+                        int(lsn): action
+                        for action in informix_module._JUDGED_ACTIONS
+                        for lsn in judged.get(action, ())
+                    }
+                    for record in informix_module._spilled_page_records(
+                        connector._stream_staged_page_for, part, page, tx.tx_id, tx.begin_lsn
+                    ):
+                        record = informix_module._judged_record(
+                            record, actions.get(int(record["lsn"]))
+                        )
+                        if record is not None:
+                            records.append(record)
+            return [{name: value for name, value in r.items() if name != "table"} for r in records]
+
+        spilled = 0
+        for seed in range(80):
+            keyed = seed % 2 == 1
+            if keyed:
+                random = random_module.Random(7000 + seed)
+                source = _OwnKeyIndexScanSource(random, quiet=seed % 3 == 1)
+                table = Table.parse(_table(primary_keys=("id",)), "demo")
+                options, sizes = {"append.only.ingestion": "true"}, [3, 5]
+            else:
+                random = random_module.Random(seed)
+                source = _IndexScanSource(
+                    random, descending=seed % 3 == 0, quiet=seed % 3 == 1, nulls=seed % 2 == 0
+                )
+                table, options, sizes = None, {}, [3, 5, 50]
+            with mock.patch.object(informix_module, "_INDEX_SCAN_PROOF_SECONDS", 0):
+                boundary, _staged, scan, connector, table = self._index_scan(
+                    source, random.choice(sizes), table=table, options=options
+                )
+            records = source.history(boundary)
+            connector._read_snapshot_stage_manifest = lambda *_, _scan=scan: _scan
+            connector._offset_scopes = lambda checkpoint: ("scope", "scope")
+            checkpoint = {"commit_lsn": str(boundary), "schema_id": "s"}
+            in_memory = connector._drop_scanned_changes(
+                table, checkpoint, options, informix_module._transaction_batch(records)[0]
+            )
+            capture = informix_module._capture_descriptor(table)
+            with mock.patch.object(informix_module, "_CDC_SPILL_PAGE_RECORDS", 2):
+                spill = connector._cdc_spill([capture])
+                spill.threshold = 1
+                paged = _spill_poll_records(records, spill, capture["logical_identity"])
+            judged = connector._drop_scanned_changes(
+                table, checkpoint, options, informix_module._transaction_batch(paged)[0]
+            )
+            self.assertEqual(len(judged), len(in_memory), f"seed {seed}")
+            for memory_tx, paged_tx in zip(in_memory, judged):
+                self.assertEqual(left(connector, paged_tx), list(memory_tx.records), f"seed {seed}")
+                spilled += bool(paged_tx.spilled)
+        self.assertGreater(spilled, 100)
 
     def test_an_index_scan_and_the_stream_after_it_add_up_to_the_table(self):
         # snapshot.scan=index: a keyless change log's snapshot and the stream that replays

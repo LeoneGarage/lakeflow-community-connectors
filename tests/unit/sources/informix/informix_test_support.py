@@ -9,6 +9,7 @@ a test file would run there too.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import hashlib
 import json
@@ -683,6 +684,32 @@ def _spill_poll(records, captures, spill, **options):
         return bridge.read_changes(captures, 90, 1, 256)
 
 
+def _spill_poll_records(records, spill, table_identity):
+    """``records`` (one poll's) with each committed transaction that holds more changes than
+    ``spill.threshold`` spilled as the bridge spills it: its changes on staged pages, named
+    as ``table_identity``'s, and its SPILLED records just ahead of its COMMIT."""
+    changes, begins, committed = collections.defaultdict(list), {}, set()
+    for record in records:
+        tx = record.get("tx_id")
+        if record["op"] == "BEGIN":
+            begins[tx] = int(record["lsn"])
+        elif record["op"] == "COMMIT":
+            committed.add(tx)
+        elif record["op"] not in {"ROLLBACK", "TIMEOUT"}:
+            changes[tx].append(record)
+    spilled = {tx for tx in committed if tx in begins and len(changes[tx]) > spill.threshold}
+    out = []
+    for record in records:
+        tx = record.get("tx_id")
+        if tx in spilled and record["op"] not in {"BEGIN", "COMMIT"}:
+            continue
+        if tx in spilled and record["op"] == "COMMIT":
+            spill.start(tx, begins[tx], [{**c, "table": table_identity} for c in changes[tx]])
+            out.extend(spill.finish(tx, int(record["lsn"])))
+        out.append(record)
+    return out
+
+
 def _no_shared_cdc_view(*_args, **_kwargs):
     """Stand-in for _shared_cdc_snapshot: the shard has no view, so the poll reads directly."""
     return None
@@ -1339,10 +1366,17 @@ class _CopySource(FakeBridge):
                 if after is None or record["lsn"] > after:
                     take -= 1
                 if take <= 0 and not open_now and not self.pending:
-                    return records[: at + 1]
+                    return self._spilled(records[: at + 1], captures)
         # An idle session reports the last checkpoint's position; one happens here.
         self.lsn += self.PAGE
-        return records + [{"op": "TIMEOUT", "lsn": self.lsn}]
+        return self._spilled(records + [{"op": "TIMEOUT", "lsn": self.lsn}], captures)
+
+    def _spilled(self, records, captures):
+        # With the connector's spill writer (cdc.spill.records), as the bridge's poll.
+        spill = getattr(self, "cdc_spill", None)
+        if spill is None:
+            return records
+        return _spill_poll_records(records, spill, str(captures[0]["logical_identity"]))
 
 
 class LakeflowContractCase(unittest.TestCase):

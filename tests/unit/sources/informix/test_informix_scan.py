@@ -38,6 +38,7 @@ from informix_test_support import (
     _KeylessIndexBridge,
     _OfflineLakebase,
     _read_cdc_directly,
+    _spill_poll_records,
     _stream_offset,
     _table,
     _validated_offset,
@@ -2121,11 +2122,13 @@ class IncrementalSnapshotTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires the stream phase"):
             _validated_offset(offset)
 
-    def _copy_log(self, source, options, scope, random):
+    def _copy_log(self, source, options, scope, random, connection=None):
         """Read a change-log copy of ``source`` to its end as Spark would, and return its rows
         in order. Batches are replayed at random, the first one too, and must give the rows
-        they gave; the reader is started afresh at random. Every staged page is gone after."""
-        connectors = [self.connector(source, registration_scope=scope)]
+        they gave; the reader is started afresh at random. Every staged page is gone after.
+        ``connection`` adds connection options."""
+        connection = connection or {}
+        connectors = [self.connector(source, registration_scope=scope, **connection)]
         offset, rows, quiet = {}, [], 0
         for _ in range(400):
             start = offset
@@ -2142,7 +2145,7 @@ class IncrementalSnapshotTests(unittest.TestCase):
                 # The same rows; read in several polls, its chunk can come before the rest.
                 self.assertCountEqual(list(replayed), batch)
             if random.random() < 0.15:
-                connectors.append(self.connector(source, registration_scope=scope))
+                connectors.append(self.connector(source, registration_scope=scope, **connection))
             rows += batch
             quiet = 0 if batch or start != offset or source.left or source.pending else quiet + 1
             if quiet == 3:
@@ -2177,6 +2180,41 @@ class IncrementalSnapshotTests(unittest.TestCase):
                 state[key] = row["value"]
         final = {row["id"]: row["value"] for row in source.rows}
         return None if state == final else (state, final)
+
+    def test_a_keyed_change_log_copy_judges_spilled_transactions_as_it_judges_others(self):
+        # Every transaction of two changes or more spilled (cdc.spill.records 1, pages of
+        # two records), each a batch of its own served from its pages: the copy's stream
+        # judges their pages as it judges records in memory, through replays and restarts,
+        # and the log is still a history of the table.
+        judge = informix_module._judge_spilled_pages
+        judged = []
+
+        def counted(*args, **kwargs):
+            parts = judge(*args, **kwargs)
+            judged.append(sum(len(part.get("judged") or {}) for part in parts))
+            return parts
+
+        for seed in range(60):
+            random = random_module.Random(9100 + seed)
+            source = _CopySource(random)
+            options = {
+                "append.only.ingestion": "true",
+                "snapshot.mode": "incremental",
+                "snapshot.page.size": str(random.choice([2, 3, 5])),
+                "max.records.per.batch": str(random.choice([1, 4, 100])),
+            }
+            with (
+                mock.patch.object(informix_module, "_CDC_SPILL_PAGE_RECORDS", 2),
+                mock.patch.object(informix_module, "_judge_spilled_pages", side_effect=counted),
+            ):
+                rows = self._copy_log(
+                    source, options, f"spilled-{seed}", random, {"cdc.spill.records": "1"}
+                )
+            self.assertIsNone(self._history_fault(source, rows), f"seed {seed}")
+        # Spilled transactions were judged from their pages, and some pages held what the
+        # copy held.
+        self.assertGreater(len(judged), 50)
+        self.assertGreater(sum(judged), 10)
 
     def test_a_copy_of_a_table_empty_at_its_bound_judges_the_boundary_page_too(self):
         # The boundary is its log page's start, so the stream reads again what committed on
@@ -2375,8 +2413,12 @@ class IncrementalSnapshotTests(unittest.TestCase):
                 warned,
             )
 
-    def test_a_keyed_change_log_copy_refuses_a_spilled_transaction_it_must_judge(self):
-        connector = self.connector(FakeBridge())
+    def test_a_keyed_change_log_copy_judges_a_spilled_transaction_as_one_in_memory(self):
+        # A transaction over cdc.spill.records committed while the copy ran was refused
+        # (494): its changes were on staged pages, not here to judge one by one. Its pages
+        # are now judged in log order as an in-memory transaction's records are, and each
+        # page's shaping leaves out what the copy holds: the same rows, and the same marks.
+        connector = self.connector(FakeBridge(), registration_scope="spill-judge")
         table = Table.parse(_table(), "demo")
         copy = {
             "max_pk": [9],
@@ -2386,18 +2428,83 @@ class IncrementalSnapshotTests(unittest.TestCase):
             "exact": ["s" * 32, "t" * 32],
             "windows": [],
         }
-        part = {"op": "SPILLED", "identity": table.native_identity, "table": table.identity}
-        tx = informix_module.CommittedTransaction(7, 100, 150, 100, (), spilled=(part,))
-        with mock.patch.object(informix_module, "_record_matches", return_value=True):
-            with self.assertRaisesRegex(informix_module.InformixError, "cdc.spill.records"):
-                connector._drop_copied_changes(table, copy, {}, [tx])
-            kept, _marks = connector._drop_copied_changes(table, {**copy, "done": True}, {}, [tx])
-        self.assertEqual(kept, [tx])
+        raw = [{"op": "BEGIN", "tx_id": 7, "lsn": 101}]
+        for op, *rows in (
+            # Keys 4 to 9 are the copy's still: changes to them are its own.
+            ("INSERT", {"id": 2, "value": "a"}),
+            ("INSERT", {"id": 5, "value": "a"}),
+            ("UPDATE", {"id": 5, "value": "a"}, {"id": 5, "value": "b"}),
+            # A key change out of the copy's keys (5 to 12), and one into them (2 to 6).
+            ("UPDATE", {"id": 5, "value": "b"}, {"id": 12, "value": "b"}),
+            ("UPDATE", {"id": 2, "value": "a"}, {"id": 6, "value": "a"}),
+            ("DELETE", {"id": 12, "value": "b"}),
+        ):
+            for image, row in zip(
+                ("BEFORE_UPDATE", "AFTER_UPDATE") if op == "UPDATE" else (op,), rows
+            ):
+                raw.append({"op": image, "tx_id": 7, "lsn": raw[-1]["lsn"] + 1, "row": row})
+        raw.append({"op": "COMMIT", "tx_id": 7, "lsn": 150, "timestamp": 1_700_000_000})
+        capture = informix_module._capture_descriptor(table)
+        (in_memory,) = informix_module._transaction_batch(raw)[0]
+        with mock.patch.object(informix_module, "_CDC_SPILL_PAGE_RECORDS", 2):
+            spill = connector._cdc_spill([capture])
+            spill.threshold = 1
+            paged = _spill_poll_records(raw, spill, capture["logical_identity"])
+        (spilled,) = informix_module._transaction_batch(paged)[0]
+        self.assertEqual((len(spilled.records), spilled.spilled[0]["pages"]), (0, 5))
+        kept, marks = connector._drop_copied_changes(table, copy, {}, [in_memory])
+        judged, judged_marks = connector._drop_copied_changes(table, copy, {}, [spilled])
+        self.assertEqual(judged_marks, marks)
+        options = {"append.only.ingestion": "true"}
+        shape = {"deletes": False, "tombstones": True, "encoding": "utf-8"}
+        expected = [
+            informix_module._coerce_variable_decimal_values(row, table, options)
+            for row in informix_module._project_transaction(
+                kept[0], table, options=options, **shape
+            )
+        ]
+        self.assertEqual(
+            [(row["id"], row["_informix_op"]) for row in expected],
+            [(2, "c"), (12, "c"), (2, "d"), (12, "d")],
+        )
+        rows = informix_module._SpilledRows(
+            connector._stream_staged_page_for,
+            list(judged[0].spilled),
+            judged[0],
+            table,
+            options,
+            **shape,
+        )
+        self.assertEqual(list(rows), expected)
+        # As executors serve it: each page's descriptor carries its own page's actions only.
+        descriptors = rows.descriptors({})
+        self.assertTrue(all("judged" not in descriptor["part"] for descriptor in descriptors))
+        served = [
+            row
+            for descriptor in descriptors
+            for row in informix_module._spilled_page_rows(
+                connector._stream_staged_page_for,
+                descriptor["part"],
+                descriptor["page_index"],
+                descriptor["tx"],
+                table,
+                options,
+                judged=descriptor["judged"],
+                **shape,
+            )
+        ]
+        self.assertEqual(served, expected)
+        # A finished copy with no window open leaves the stream's changes alone, pages unread.
+        finished = {**copy, "done": True}
+        self.assertEqual(
+            connector._drop_copied_changes(table, finished, {}, [spilled])[0], [spilled]
+        )
 
     def test_a_copy_judges_only_the_transactions_its_batch_can_take(self):
         # The stream judged every transaction its poll returned, those past the batch's bound
         # too, by the copy as the batch began: a spilled one committed after the end of the
-        # batch that finished the copy failed it (494), and its every replay.
+        # batch that finished the copy failed it (494), and its every replay. One past the
+        # bound goes on unjudged, its pages unread; within it, its pages are judged.
         connector = self.connector(FakeBridge())
         table = Table.parse(_table(), "demo")
         copy = {
@@ -2411,11 +2518,21 @@ class IncrementalSnapshotTests(unittest.TestCase):
         part = {"op": "SPILLED", "identity": table.native_identity, "table": table.identity}
         later = informix_module.CommittedTransaction(7, 260, 300, 260, (), spilled=(part,))
         within = informix_module.CommittedTransaction(6, 140, 150, 140, ())
-        with mock.patch.object(informix_module, "_record_matches", return_value=True):
+        judged = []
+
+        def judge(read_page, tx, parts, *args):
+            judged.append(tx.tx_id)
+            return parts
+
+        with (
+            mock.patch.object(informix_module, "_record_matches", return_value=True),
+            mock.patch.object(informix_module, "_judge_spilled_pages", side_effect=judge),
+        ):
             kept, marks = connector._judge_copied_changes(table, copy, {}, [within, later], 200)
-            self.assertEqual((kept, len(marks)), ([within, later], 2))
-            with self.assertRaisesRegex(informix_module.InformixError, "cdc.spill.records"):
-                connector._judge_copied_changes(table, copy, {}, [within, later], None)
+            self.assertEqual((kept, len(marks), judged), ([within, later], 2, []))
+            kept, marks = connector._judge_copied_changes(table, copy, {}, [within, later], None)
+        self.assertEqual((kept[0], len(marks), judged), (within, 3, [7]))
+        self.assertEqual((kept[1].tx_id, kept[1].spilled), (7, (part,)))
 
     def test_a_copy_judges_a_staged_row_holding_a_nan_as_the_row_it_is(self):
         # NaN is not equal to itself in Python, so a staged row with a NaN fitted neither
@@ -2454,11 +2571,11 @@ class IncrementalSnapshotTests(unittest.TestCase):
         self.assertEqual([t.records for t in kept], [(record,)])
         self.assertEqual(list(marks[-1][0].values()), [1])
 
-    def test_a_finished_copy_refuses_a_spilled_transaction_an_open_window_holds(self):
+    def test_a_finished_copy_judges_a_spilled_transaction_an_open_window_holds(self):
         # The copy is done but a window is still open: its chunk, read ahead of the stream,
         # holds the changes committed before the window, which the stream drops record by
-        # record. A spilled transaction can't be judged so, from before or during the window;
-        # one after every open window is the stream's alone.
+        # record. A spilled transaction from before or during the window is judged so page by
+        # page; one after every open window is the stream's alone, its pages unread.
         connector = self.connector(FakeBridge())
         table = Table.parse(_table(), "demo")
         copy = {
@@ -2476,13 +2593,18 @@ class IncrementalSnapshotTests(unittest.TestCase):
                 7, 100, commit_lsn, 100, (), spilled=(part,)
             )
 
-        with mock.patch.object(informix_module, "_record_matches", return_value=True):
-            for commit_lsn in (150, 200, 250, 300):
-                with (
-                    self.subTest(commit_lsn=commit_lsn),
-                    self.assertRaisesRegex(informix_module.InformixError, "cdc.spill.records"),
-                ):
-                    connector._drop_copied_changes(table, copy, {}, [spilled(commit_lsn)])
+        judged = []
+        with (
+            mock.patch.object(informix_module, "_record_matches", return_value=True),
+            mock.patch.object(
+                informix_module,
+                "_judge_spilled_pages",
+                side_effect=lambda _read, tx, parts, *_: judged.append(tx.commit_lsn) or parts,
+            ),
+        ):
+            for commit_lsn in (150, 200, 250, 300, 301):
+                connector._drop_copied_changes(table, copy, {}, [spilled(commit_lsn)])
             after = spilled(301)
             kept, _marks = connector._drop_copied_changes(table, copy, {}, [after])
-        self.assertEqual(kept, [after])
+        self.assertEqual(judged, [150, 200, 250, 300])
+        self.assertIs(kept[0], after)

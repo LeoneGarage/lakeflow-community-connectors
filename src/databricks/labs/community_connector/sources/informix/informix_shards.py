@@ -75,7 +75,14 @@ class _SpilledRows:
         if self._rows is None:
             self._rows = itertools.chain.from_iterable(
                 _spilled_page_rows(
-                    self._read_page, part, page, self.tx, self.table, self._options, **self.shape
+                    self._read_page,
+                    part,
+                    page,
+                    self.tx,
+                    self.table,
+                    self._options,
+                    judged=(part.get("judged") or {}).get(str(page)),
+                    **self.shape,
                 )
                 for part in self.parts
                 for page in range(part["pages"])
@@ -87,7 +94,9 @@ class _SpilledRows:
         return [
             {
                 "kind": "spill",
-                "part": part,
+                # A judged run's actions go only with their own page.
+                "part": {name: value for name, value in part.items() if name != "judged"},
+                "judged": (part.get("judged") or {}).get(str(page)),
                 "page_index": page,
                 "tx": list(self.tx),
                 "table": table,

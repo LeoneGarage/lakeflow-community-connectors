@@ -1254,8 +1254,7 @@ class _StagingMixin:
                     incremental={
                         **copy,
                         "last_pk": None,
-                        # As it was seeded: an empty table's copy is done from the start, and
-                        # set going again a spilled transaction it had not judged was refused.
+                        # As it was seeded: an empty table's copy is done from the start.
                         "done": copy.get("max_pk") is None,
                         "chunks": 0,
                         "windows": [copy["seed"]],

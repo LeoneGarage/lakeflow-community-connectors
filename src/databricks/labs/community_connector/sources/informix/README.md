@@ -755,9 +755,10 @@ Requirements and limits:
   isn't the one Informix holds. Under `keep` it fails where the scan has to give the value
   to Informix SQL, which can't take it. `snapshot.scan: cursor` reads such a table.
 - One index value may have at most a million rows: they are read and staged together.
-- A `TRUNCATE` during the snapshot fails it. So does a transaction larger than
-  `cdc.spill.records` that commits during the scan. Set `snapshot.scan: cursor` if a
-  table cannot avoid these.
+- A `TRUNCATE` during the snapshot fails it. Set `snapshot.scan: cursor` if a table
+  cannot avoid one. A transaction larger than `cdc.spill.records` that commits during the
+  scan is checked against the scan's pages one staged page at a time, as a smaller one is
+  in memory.
 - An `UPDATE` that changes one of the columns the snapshot pages by moves its row from
   one index value to another, and the scan can have read either before the update and
   the other after it. For a keyless table the two halves are settled apart: the row
@@ -1970,10 +1971,11 @@ This needs a `NOT NULL` key of the table's own (a primary key, or a unique index
 used as its key) that the index-ordered snapshot can page by: integer, decimal,
 date or character columns. A table without one, one keyed by `primary.keys`, one
 with `row_filter`, `snapshot.filter` or `snapshot.scan: cursor`, and one on a
-database with buffered logging takes the snapshot `initial` takes instead. The copy
-fails, for a full refresh, on a transaction to the table larger than
-`cdc.spill.records` while it runs, and on a key whose staged row fits none of the
-changes made during its chunk's read.
+database with buffered logging takes the snapshot `initial` takes instead. A
+transaction to the table larger than `cdc.spill.records` while the copy runs is checked
+against the copy one staged page at a time, as a smaller one is in memory. The copy
+fails, for a full refresh, on a key whose staged row fits none of the changes made
+during its chunk's read.
 
 #### File-sourced initial snapshot
 

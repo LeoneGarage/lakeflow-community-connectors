@@ -492,6 +492,7 @@ class _PartitionMixin:
                 partition["tx"],
                 _unwire_json_table(partition["table"]),
                 table_options,
+                judged=partition.get("judged"),
                 deletes=bool(partition["deletes"]),
                 tombstones=bool(partition["tombstones"]),
                 encoding=str(partition["encoding"]),

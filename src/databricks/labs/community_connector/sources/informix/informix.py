@@ -25,6 +25,7 @@ from databricks.labs.community_connector.interface.supports_partition import (
 from databricks.labs.community_connector.sources.informix.informix_bridge import (
     PurePythonInformixBridge,
 )
+from databricks.labs.community_connector.sources.informix.informix_copy_judge import _CopyJudgeMixin
 from databricks.labs.community_connector.sources.informix.informix_deletes import (
     _DeleteChannelMixin,
 )
@@ -162,6 +163,7 @@ class InformixLakeflowConnect(  # pylint: disable=too-many-ancestors
     _ScanMixin,
     _ScanProgressMixin,
     _IndexScanMixin,
+    _CopyJudgeMixin,
     _UnlMixin,
     _StreamMixin,
     _SchemaMixin,

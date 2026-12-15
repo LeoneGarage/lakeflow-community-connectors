@@ -1,4 +1,4 @@
-"""The index-ordered snapshot scan, the copy's change filters, and .unl snapshot sources."""
+"""The index-ordered snapshot scan, the changes its pages hold, and .unl snapshot sources."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import bisect
 import collections
 import json
 import logging
-import math
 import os
 import time
 from dataclasses import replace
@@ -26,7 +25,6 @@ from databricks.labs.community_connector.sources.informix.informix_keys import (
     _coerce_variable_decimal_values,
     _framework_row,
     _index_scan_key,
-    _index_scan_key_text,
     _index_scan_lookups,
     _index_scan_order,
     _index_scan_plain,
@@ -59,11 +57,6 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _UNL_DELIMITER_OPTION,
     _UNL_ESCAPE_OPTION,
     _UNL_SNAPSHOT_MODES,
-    COMMIT_LSN,
-    COMMIT_TIME,
-    CURSOR,
-    OP,
-    TX_ID,
     InformixError,
     _m,
     _sql_name,
@@ -71,6 +64,10 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
 from databricks.labs.community_connector.sources.informix.informix_registration import (
     ConnectionCapacityUnavailable,
     Table,
+)
+from databricks.labs.community_connector.sources.informix.informix_table_rows import (
+    _judge_spilled_pages,
+    _judged_record,
 )
 from databricks.labs.community_connector.sources.informix.informix_transactions import (
     _before_lsn,
@@ -1027,9 +1024,43 @@ class _IndexScanMixin:
                 raise InformixError(_m(438, table.exposed_name))
             return False
 
+        def decide(tx, record):
+            # What the scan's pages hold of ``record``: nothing (None), all of it ("drop"),
+            # or of an UPDATE that moved its row from one key to another, all but the half
+            # it goes on as ("insert" or "delete": see _judged_record).
+            if not _record_matches(record, table):
+                return None
+            old, new = record.get("before"), record.get("after")
+            if None in (old, new):
+                row = new or record.get("row") or old
+                return "drop" if row is not None and held(tx, row, _lsn(record)) else None
+            # An UPDATE that changed an index value took its row out of one key and put it
+            # into another, and the scan can hold either half without the other: the
+            # before-image is then named by its own position. The half the pages do not
+            # hold goes on alone, as the DELETE or the INSERT it is to that key.
+            same = _index_scan_key(present(old), keys) == _index_scan_key(present(new), keys)
+            gone = held(tx, old, _lsn(record) if same else _before_lsn(record))
+            come = held(tx, new, _lsn(record))
+            if (
+                gone != come
+                and table.primary_keys
+                and _index_scan_row_key(old, table, options)
+                == _index_scan_row_key(new, table, options)
+            ):
+                # One row by primary.keys cannot take a half. The scan reads such a row
+                # again, so this is an UPDATE its follower never got.
+                # 438: A change to keyless table '{}' committed
+                # while its snapshot was reading the rows it
+                # applies to, and reached Informix CDC only after
+                # the snapshot was staged, so the change log may
+                # hold it twice or not at all; run a full refresh
+                raise InformixError(_m(438, table.exposed_name))
+            if gone and come:
+                return "drop"
+            return "insert" if gone else "delete" if come else None
+
         kept = []
         checked = (*keys, *(moved["keys"] if relocated else ()), *table.primary_keys)
-        # pylint: disable-next=too-many-nested-blocks
         for tx in transactions:
             if tx.commit_lsn > end:
                 kept.append(tx)
@@ -1041,231 +1072,28 @@ class _IndexScanMixin:
             # included: those are the projection's to leave out. Read as this table's, a
             # row without its index columns failed, and one with them named a change the
             # manifest did not, for a full refresh.
-            if any(_record_matches(part, table) for part in tx.spilled):
-                # 433: The index-ordered snapshot does not support {} on '{}'; set
-                # snapshot.scan=cursor to read the table without index order
-                raise InformixError(
-                    _m(433, "a transaction over cdc.spill.records during it", table.exposed_name)
-                )
-
-            records, halved = [], False
-            for record in tx.records:
-                if not _record_matches(record, table):
-                    records.append(record)
-                    continue
-                old, new = record.get("before"), record.get("after")
-                if None not in (old, new):
-                    # An UPDATE that changed an index value took its row out of one key
-                    # and put it into another, and the scan can hold either half without
-                    # the other: the before-image is then named by its own position. The
-                    # half the pages do not hold goes on alone, as the DELETE or the
-                    # INSERT it is to that key.
-                    same = _index_scan_key(present(old), keys) == _index_scan_key(
-                        present(new), keys
-                    )
-                    gone = held(tx, old, _lsn(record) if same else _before_lsn(record))
-                    come = held(tx, new, _lsn(record))
-                    if (
-                        gone != come
-                        and table.primary_keys
-                        and _index_scan_row_key(old, table, options)
-                        == _index_scan_row_key(new, table, options)
-                    ):
-                        # One row by primary.keys cannot take a half. The scan reads
-                        # such a row again, so this is an UPDATE its follower never got.
-                        # 438: A change to keyless table '{}' committed
-                        # while its snapshot was reading the rows it
-                        # applies to, and reached Informix CDC only after
-                        # the snapshot was staged, so the change log may
-                        # hold it twice or not at all; run a full refresh
-                        raise InformixError(_m(438, table.exposed_name))
-                    if gone or come:
-                        if not (gone and come):
-                            half = {
-                                name: value
-                                for name, value in record.items()
-                                if name not in {"before", "after", "before_lsn"}
-                            }
-                            if gone:
-                                half.update(op="INSERT", row=new)
-                            else:
-                                half.update(op="DELETE", row=old, lsn=_before_lsn(record))
-                            records.append(half)
-                            halved = True
-                        continue
-                else:
-                    row = new or record.get("row") or old
-                    if row is not None and held(tx, row, _lsn(record)):
-                        continue
-                records.append(record)
-            records = tuple(records)
-            whole = len(records) == len(tx.records) and not halved
-            kept.append(tx if whole else replace(tx, records=records))
-        return kept
-
-    def _judge_copied_changes(self, table, copy, options, transactions, bound):
-        # Docstring: _drop_copied_changes over the transactions a batch can take, those that
-        # committed at or below its ``bound``; the rest follow unjudged, for the batch to stop
-        # at. Judged by the copy as the batch began, a spilled one committed past the end of
-        # the batch that finished the copy failed it (494), and its every replay.
-
-        within = len(transactions)
-        if bound is not None:
-            within = next(
-                (index for index, tx in enumerate(transactions) if tx.commit_lsn > bound), within
-            )
-        kept, marks = self._drop_copied_changes(table, copy, options, transactions[:within])
-        return [*kept, *transactions[within:]], marks
-
-    # pylint: disable-next=too-many-locals,too-many-statements
-    def _drop_copied_changes(self, table, copy, options, transactions):
-        # Docstring: ``transactions`` without the changes an incremental copy that follows the
-        # stream holds or will hold (see _copy_chunk), and what each window of its chunks has
-        # judged before each of them and after the last.
-        #
-        # On the append path nothing merges what the copy and the stream both hold. A change
-        # to a key the copy has yet to read is the chunk's that will read it, and one to a key
-        # above the copy's bound the stream's alone. A chunk holds each change to its keys
-        # that committed before its window and none that committed after it. Of those that
-        # committed during it, it read each key once, so it holds the key's first changes in
-        # commit order, up to the first whose image before or after is the key's staged row;
-        # the rest are the stream's. What a window has judged rides in the offset, so a batch
-        # can end inside one; a key the staged row fits none of fails it once it closes.
-
-        keys = list(table.primary_keys)
-        descending = (
-            list(table.key_descending)
-            if len(table.key_descending) == len(keys)
-            else [False] * len(keys)
-        )
-        scope, schema_id = copy["exact"]
-
-        def order(row):
-            return _index_scan_order(_index_scan_key(row, keys), descending)
-
-        def cursor(value):
-            return order(dict(zip(keys, _decode_snapshot_stage_value(value))))
-
-        # No top for a table empty at its bound: every key is above it.
-        top = copy["max_pk"] and cursor(copy["max_pk"])
-        at = copy["last_pk"] and cursor(copy["last_pk"])
-        windows = [
-            (
-                window[0],
-                window[1] and cursor(window[1]),
-                window[2] and cursor(window[2]),
-                *map(int, window[3:5]),
-            )
-            for window in copy["windows"]
-        ]
-        pages: dict[int, dict] = {}
-        states = {window[0]: dict(window[5] if window[5:] else {}) for window in copy["windows"]}
-        marks = [states]
-        connector_columns = {CURSOR, COMMIT_LSN, TX_ID, OP, COMMIT_TIME}
-
-        def same(image, row) -> bool:
-            # Whether a change's image is a staged row, shaped alike, by the columns of both.
-            if image is None or row is None:
-                return image is row
-            shaped = _framework_row(_coerce_variable_decimal_values(image, table, options))
-            # A NaN is its own value here, as the staged and landed keys take it: unequal to
-            # itself, a staged row with one fitted neither image of the change that made it.
-            return all(
-                shaped[name] == value
-                or (
-                    isinstance(value, float)
-                    and isinstance(shaped[name], float)
-                    and math.isnan(value)
-                    and math.isnan(shaped[name])
-                )
-                for name, value in row.items()
-                if name in shaped and name not in connector_columns
-            )
-
-        def dropped(tx, row, old, new) -> bool:
-            # Whether the copy holds the change of ``row``'s key from ``old`` to ``new``.
-            nonlocal states
-            point = order(row)
-            if top is not None and point <= top and not copy["done"] and (at is None or point > at):
-                return True
-            for number, low, high, before, after in windows:
-                if (low is None or point > low) and (high is None or point <= high):
-                    break
-            else:
-                return False
-            if not before < tx.commit_lsn <= after:
-                return tx.commit_lsn <= before
-            if number not in pages:
-                # The bound's window (-1) holds no row.
-                pages[number] = {
-                    _index_scan_key(item, keys): item
-                    for item in _decode_snapshot_stage_value(
-                        self._read_snapshot_stage_page_record(
-                            table, scope, schema_id, int(copy["boundary_lsn"]), number
-                        )["rows"]
-                        if number >= 0
-                        else []
-                    )
-                }
-            held = pages[number].get(_index_scan_key(row, keys))
-            key = _index_scan_key_text(_index_scan_key(row, keys))
-            if states is marks[-1]:
-                states = {number: dict(state) for number, state in states.items()}
-            state = states[number]
-            if state.get(key) or same(old, held):
-                state[key] = 1
-                return False
-            state[key] = int(same(new, held))
-            return True
-
-        kept = []
-        for tx in transactions:
-            # A spilled transaction's records aren't here to judge one by one: any window
-            # still open that it committed before the end of is refused, as a chunk holds the
-            # changes that committed before its window as well as some of those during it.
-            if any(_record_matches(part, table) for part in tx.spilled) and (
-                not copy["done"] or any(tx.commit_lsn <= w[4] for w in windows)
-            ):
-                # 494: Informix incremental copy of '{}', which lands as a change log, cannot
-                # judge a transaction over cdc.spill.records while the copy runs; raise
-                # cdc.spill.records, or set snapshot.mode=initial and run a full refresh
-                raise InformixError(_m(494, table.exposed_name))
-            _refuse_altered_changes(tx.records, keys, table, self.options)
             records, changed = [], False
             for record in tx.records:
-                op = _operation(record)
-                old = record.get("before", record.get("row") if op == "DELETE" else None)
-                new = record.get("after", record.get("row") if op == "INSERT" else None)
-                if not _record_matches(record, table) or old is new is None:
-                    records.append(record)
-                    continue
-                if None in (old, new) or _index_scan_key(old, keys) == _index_scan_key(new, keys):
-                    if dropped(tx, old or new, old, new):
-                        changed = True
-                    else:
-                        records.append(record)
-                    continue
-                # A key-changing UPDATE: each half by its own key, as the DELETE or the INSERT
-                # it is to that key.
-                gone, come = dropped(tx, old, old, None), dropped(tx, new, None, new)
-                if gone or come:
-                    changed = True
-                    if not (gone and come):
-                        half = {
-                            name: value
-                            for name, value in record.items()
-                            if name not in {"before", "after", "before_lsn"}
-                        }
-                        if gone:
-                            half.update(op="INSERT", row=new)
-                        else:
-                            half.update(op="DELETE", row=old, lsn=_before_lsn(record))
-                        records.append(half)
-                    continue
-                records.append(record)
-            kept.append(replace(tx, records=tuple(records)) if changed else tx)
-            marks.append(states)
-        return kept, marks
+                action = decide(tx, record)
+                changed = changed or action is not None
+                judged = _judged_record(record, action)
+                if judged is not None:
+                    records.append(judged)
+            spilled = tx.spilled
+            if any(_record_matches(part, table) for part in tx.spilled):
+                # A spilled transaction's changes are on its staged pages: judged page by
+                # page, in log order as these are.
+                spilled = _judge_spilled_pages(
+                    self._stream_staged_page_for,
+                    tx,
+                    tx.spilled,
+                    table,
+                    lambda record, tx=tx: decide(tx, record),
+                    lambda page: _refuse_altered_changes(page, checked, table, self.options),
+                )
+                changed = True
+            kept.append(replace(tx, records=tuple(records), spilled=spilled) if changed else tx)
+        return kept
 
     @staticmethod
     def _validate_unl_source_options(options: dict[str, str]) -> None:
