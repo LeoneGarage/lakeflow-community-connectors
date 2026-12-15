@@ -42,6 +42,23 @@ everything its source had when it began. The Informix bronze job runs one just b
 bronze full refresh; a bronze catch-up before it is best effort, as broken source CDC is
 what a full refresh mends. A check failing fails the update before any flow runs.
 
+The refreshes a plan comes from: each update records its plan on every flow of a table
+(append_flow's spark_conf, changes_sql.plan_conf), and the next plans from those flows'
+latest definitions in this pipeline's event log (changes_sql.recorded_plans), not from
+bronze's whole history. Delta keeps a table's history for delta.logRetentionDuration (30
+days by default): a refresh that had aged out of it read as none, which renamed the flow
+from bronze and appended bronze's whole snapshot again; and listing and reading every
+table's history was most of the time an update spent building its graph. Bronze's history
+is read only for a table whose flows a bronze full refresh reset since the record (their
+definitions in the bronze event log say isResetting, however the refresh was started), from
+its newest commits back to that refresh. It is read whole for a table with no record yet
+(a new changes table), or one its record can't stand in for: flows from before plans were
+recorded that hold or correct a refresh (a flow from bronze alone is planned from its name
+and the epoch its definition shows), or a changes.correct_refreshes_after earlier than the
+one the record was made with. The update fails, before any flow runs, when a changes table
+exists without flow definitions in this pipeline's event log, or when a plan would rename a
+table's flow with no bronze refresh since the record.
+
 Every flow casts to the changes table's current column types, read from
 information_schema: a pipeline's own tables can't be read while its graph builds.
 Silver must not update between a bronze full refresh and the changes update after it: it
@@ -81,6 +98,12 @@ BRONZE_EVENT_LOG = _conf("changes.bronze_event_log")
 OWN_EVENT_LOG = _conf("changes.event_log", "")
 CORRECT_AFTER = _conf("changes.correct_refreshes_after")
 CATALOG, SCHEMA = BRONZE.split(".")
+# How many of a bronze table's newest commits a read of its recent history takes, widening
+# until it finds what it needs (None: the whole history).
+HISTORY_LIMITS = (64, 1024, None)
+# How long before a recorded plan's definition a refresh's flows may have been defined and
+# its truncate still be one the plan didn't see.
+RESET_MARGIN_MICROS = 3600 * 1_000_000
 
 
 @dataclass
@@ -106,36 +129,72 @@ def _rows_or_none(text: str):
         raise
 
 
-def _bronze(changes: str) -> Bronze:
-    table = f"{BRONZE}.{changes_sql.bronze_name(changes, SUFFIX)}"
-    history = _sql(
+def _history(table: str, limit: int | None = None) -> list:
+    # Bronze's history, newest first: all of it, or its last ``limit`` commits.
+    clause = f" LIMIT {int(limit)}" if limit else ""
+    return _sql(
         "SELECT version, timestamp, unix_micros(timestamp) AS micros, operation, "
-        f"operationParameters FROM (DESCRIBE HISTORY {table})"
+        f"operationParameters FROM (DESCRIBE HISTORY {table}{clause})"
     ).collect()
-    refreshes = [
+
+
+def _refreshes_in(rows, updates=None) -> list:
+    # The DLT REFRESH commits among history rows, those of ``updates`` when given.
+    return [
         changes_sql.Refresh(row["version"], row["operationParameters"]["updateId"], row["micros"])
-        for row in history
+        for row in rows
         if row["operation"] == "DLT REFRESH"
+        and (updates is None or row["operationParameters"]["updateId"] in updates)
     ]
-    return Bronze(table, refreshes, {row["version"]: row["timestamp"] for row in history})
 
 
-def _target_types() -> dict[str, dict[str, str]]:
-    names = ", ".join(f"'{name}'" for name in TABLES)
+def _bronze(changes: str) -> Bronze:
+    # The table's whole history: for a table with no recorded plan to start from, or one
+    # its record can't stand in for (changes_sql.planned_refreshes).
+    table = f"{BRONZE}.{changes_sql.bronze_name(changes, SUFFIX)}"
+    history = _history(table)
+    commit_times = {row["version"]: row["timestamp"] for row in history}
+    return Bronze(table, _refreshes_in(history), commit_times)
+
+
+def _recent_history(table: str, enough) -> list:
+    # Bronze's newest commits, more of them until ``enough`` says they reach back far enough
+    # or there are no more. Listing and reading a table's whole history took up to a minute
+    # and a half each, for tables of a thousand versions.
+    for limit in HISTORY_LIMITS:
+        rows = _history(table, limit)
+        if limit is None or len(rows) < limit or enough(rows):
+            return rows
+    return rows
+
+
+def _columns() -> tuple[dict[str, dict[str, str]], dict[str, list[str]]]:
+    # The changes tables' column types, and each bronze table's columns in order (for the
+    # flows' casts, which then need no round trip to read a frame's columns).
+    bronze_of = {changes_sql.bronze_name(name, SUFFIX): name for name in TABLES}
+    names = ", ".join(f"'{name}'" for name in [*TABLES, *bronze_of])
     rows = _sql(
-        "SELECT table_name, column_name, full_data_type FROM "
+        "SELECT table_name, column_name, full_data_type, ordinal_position FROM "
         f"{CATALOG}.information_schema.columns "
         f"WHERE table_schema = '{SCHEMA}' AND table_name IN ({names})"
     ).collect()
     types: dict[str, dict[str, str]] = collections.defaultdict(dict)
-    for row in rows:
-        types[row["table_name"]][row["column_name"]] = row["full_data_type"]
-    return types
+    bronze: dict[str, list[str]] = collections.defaultdict(list)
+    for row in sorted(rows, key=lambda r: (r["table_name"], r["ordinal_position"])):
+        if row["table_name"] in TABLES:
+            types[row["table_name"]][row["column_name"]] = row["full_data_type"]
+        if row["table_name"] in bronze_of:
+            bronze[bronze_of[row["table_name"]]].append(row["column_name"])
+    return types, bronze
 
 
-def _cast(frame, types: dict[str, str]):
+def _cast(frame, types: dict[str, str], columns=None):
+    # ``columns``: the frame's, when known; reading them from the frame is a round trip.
     return frame.select(
-        [frame[c].cast(types[c]).alias(c) if c in types else frame[c] for c in frame.columns]
+        [
+            frame[c].cast(types[c]).alias(c) if c in types else frame[c]
+            for c in (columns or frame.columns)
+        ]
     )
 
 
@@ -178,6 +237,79 @@ def _flows(event_log: str) -> list:
     )
 
 
+def _recorded_flows() -> list:
+    # Each changes table's flows as this pipeline's last update that defined them recorded
+    # them, with the plan on their spark_conf (changes_sql.recorded_plans).
+    return _rows_or_none(
+        "WITH defs AS (SELECT origin.update_id AS update_id, timestamp, "
+        "origin.flow_name AS flow, "
+        "CAST(details:flow_definition.output_dataset AS STRING) AS target, "
+        "CAST(details:flow_definition.spark_conf AS STRING) AS spark_conf, "
+        "CAST(details:flow_definition.explain_text AS STRING) AS explain_text "
+        f"FROM {OWN_EVENT_LOG} WHERE event_type = 'flow_definition'), "
+        "latest AS (SELECT target, max_by(update_id, timestamp) AS update_id, "
+        "unix_micros(max(timestamp)) AS defined_micros FROM defs GROUP BY target) "
+        "SELECT defs.target, defs.flow, defs.update_id, latest.defined_micros, "
+        "defs.spark_conf, defs.explain_text FROM defs JOIN latest USING (target, update_id)"
+    )
+
+
+def _resets(since_micros: int) -> list:
+    # The bronze flows a full refresh reset since then, however the refresh was started (all
+    # tables, selected ones, from a job or by hand): their definitions say so.
+    return _sql(
+        "SELECT DISTINCT origin.update_id AS update_id, "
+        "CAST(details:flow_definition.output_dataset AS STRING) AS target "
+        f"FROM {BRONZE_EVENT_LOG} WHERE event_type = 'flow_definition' "
+        f"AND timestamp >= timestamp_micros({int(since_micros)}) AND exists("
+        "from_json(CAST(details:flow_definition.spark_conf AS STRING), "
+        "'array<struct<key:string,value:string>>'), "
+        "c -> c.key = 'spark.pipelines.flow.isResetting' AND c.value = 'true')"
+    ).collect()
+
+
+def _planned(changes: str):
+    # The table's bronze as the plan sees it, the corrected tags its record carries, and the
+    # refreshes found since the record (None: read from the whole history).
+    table = f"{BRONZE}.{changes_sql.bronze_name(changes, SUFFIX)}"
+    recorded = RECORDED.get(changes)
+    if recorded is None:
+        if OWN_EVENT_LOG and changes in TYPES:
+            # The table exists, but nothing says which refresh its flow reads from. Planned
+            # from bronze's history, a refresh that aged out of it would read as none: the
+            # flow renamed, bronze's whole snapshot appended again.
+            raise RuntimeError(
+                f"{changes} exists, but {OWN_EVENT_LOG} has no definition of its flows: "
+                "the pipeline can't tell which bronze refresh it reads from. Check that "
+                "changes.event_log names this pipeline's event log."
+            )
+        return _bronze(changes), set(), None
+    updates = changes_sql.reset_updates(RESETS, table, recorded)
+    rows, found = [], []
+    if updates:
+        top = max((refresh.version for refresh in recorded.refreshes), default=-1)
+
+        def enough(history):
+            seen = {r.update_id for r in _refreshes_in(history, updates)}
+            return updates <= seen or (top >= 0 and min(r["version"] for r in history) <= top)
+
+        rows = _recent_history(table, enough)
+        found = _refreshes_in(rows, updates)
+    planned = changes_sql.planned_refreshes(recorded, found, correct_after)
+    if planned is None:
+        return _bronze(changes), set(), None
+    refreshes, corrected = planned
+    commit_times = {row["version"]: row["timestamp"] for row in rows}
+    return Bronze(table, refreshes, commit_times), corrected, found
+
+
+def _commit_time_of(bronze: Bronze, version: int) -> None:
+    # Bronze's commit time of ``version`` (for _check_caught_up), read back as far as needed.
+    if version >= 0 and version not in bronze.commit_times:
+        rows = _recent_history(bronze.table, lambda h: min(r["version"] for r in h) <= version)
+        bronze.commit_times.update({row["version"]: row["timestamp"] for row in rows})
+
+
 def _corrected_tags() -> dict[str, set[str]]:
     # The refreshes each table's corrections flow has completed for, by the flow's name:
     # <table>_changes_corrections_<tag>.
@@ -208,7 +340,18 @@ def _check_caught_up(changes: str, bronze: Bronze, plan, own_updates) -> None:
         )
 
 
-def _define(changes: str, keys, bronze: Bronze, plan, types: dict[str, str]) -> None:
+def _define(
+    changes: str,
+    keys,
+    bronze: Bronze,
+    plan,
+    types: dict[str, str],
+    conf: dict[str, str],
+    corrections=None,
+) -> None:
+    # ``conf``: the plan every flow records (changes_sql.plan_conf), for the next update to
+    # plan from. ``corrections``: the bronze columns before the refresh and now, for a plan
+    # that corrects.
     target = f"{BRONZE}.{changes}"
     dp.create_streaming_table(
         name=target,
@@ -220,34 +363,29 @@ def _define(changes: str, keys, bronze: Bronze, plan, types: dict[str, str]) -> 
         # can be dropped from the catalog: a run-once flow that appends nothing keeps it.
         print(f"{changes}: held, nothing read from bronze: {plan.note}")
 
-        @dp.append_flow(target=target, name=f"{changes}_hold_{plan.tag}", once=True)
+        @dp.append_flow(
+            target=target, name=f"{changes}_hold_{plan.tag}", once=True, spark_conf=conf
+        )
         def _hold():
             return _nothing(types, bronze.table)
 
         return
 
-    @dp.append_flow(target=target, name=f"{changes}_from_{plan.tag}")
+    @dp.append_flow(target=target, name=f"{changes}_from_{plan.tag}", spark_conf=conf)
     def _from_bronze():
         # No startingVersion: a new flow starts from bronze's current snapshot, which holds
         # exactly the rows since the latest refresh (or all rows before any). Replaying the
         # log from plan.start_version re-reads files that OPTIMIZE compacted and VACUUM
         # deleted, and fails with DELTA_FILE_NOT_FOUND.
         stream = spark.readStream.option("skipChangeCommits", "true").table(bronze.table)  # noqa: F821
-        return _cast(stream, types).withColumn(
+        return _cast(stream, types, BRONZE_COLUMNS.get(changes)).withColumn(
             changes_sql.EPOCH_COLUMN, functions.lit(plan.epoch).cast("bigint")
         )
 
     if plan.action != "correct":
         return
     old_source = f"{bronze.table} VERSION AS OF {plan.old_version}"
-    old_columns = [
-        (f.name, f.dataType.simpleString())
-        for f in _sql(f"SELECT * FROM {old_source}").schema.fields
-    ]
-    new_columns = [
-        (f.name, f.dataType.simpleString())
-        for f in spark.table(bronze.table).schema.fields  # noqa: F821
-    ]
+    old_columns, new_columns = corrections
     query = changes_sql.corrections_sql(
         old_source,
         bronze.table,
@@ -260,9 +398,24 @@ def _define(changes: str, keys, bronze: Bronze, plan, types: dict[str, str]) -> 
         plan.epoch,
     )
 
-    @dp.append_flow(target=target, name=f"{changes}_corrections_{plan.tag}", once=True)
+    output = changes_sql.corrections_columns(old_columns, new_columns, types)
+
+    @dp.append_flow(
+        target=target, name=f"{changes}_corrections_{plan.tag}", once=True, spark_conf=conf
+    )
     def _corrections():
-        return _cast(_sql(query), types)
+        return _cast(_sql(query), types, output)
+
+
+def _correction_columns(changes: str):
+    # A correcting table's bronze columns before its first uncorrected refresh and now.
+    bronze, plan = BRONZES[changes], PLANS[changes]
+    old = _sql(f"SELECT * FROM {bronze.table} VERSION AS OF {plan.old_version}").schema
+    new = spark.table(bronze.table).schema  # noqa: F821
+    return (
+        [(f.name, f.dataType.simpleString()) for f in old.fields],
+        [(f.name, f.dataType.simpleString()) for f in new.fields],
+    )
 
 
 # One silver SQL file, or several of one pipeline, comma-separated (newhealth's).
@@ -271,24 +424,41 @@ for _path in (path.strip() for path in SILVER_SQL.split(",") if path.strip()):
     with open(_path, encoding="utf-8") as handle:
         _silver_sqls.append(handle.read())
 TABLES = changes_sql.silver_tables_of(_silver_sqls)
-with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-    BRONZES = dict(zip(TABLES, pool.map(_bronze, TABLES)))
-TYPES = _target_types()
+TYPES, BRONZE_COLUMNS = _columns()
 correct_after = _sql(f"SELECT unix_micros(TIMESTAMP'{CORRECT_AFTER}') AS m").first()["m"]
+# Each table's plan as the last update recorded it on its flows, and the refreshes bronze's
+# event log shows since: only a table a refresh reset reads its recent history.
+RECORDED = changes_sql.recorded_plans(_recorded_flows()) if OWN_EVENT_LOG else {}
+_since = min((plan.defined_micros for plan in RECORDED.values()), default=None)
+RESETS = _resets(_since - RESET_MARGIN_MICROS) if _since is not None else []
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    PLANNED = dict(zip(TABLES, pool.map(_planned, TABLES)))
+BRONZES = {changes: planned[0] for changes, planned in PLANNED.items()}
 bronze_updates = _updates(BRONZE_EVENT_LOG)
 states = {row["update_id"]: row["final"] for row in bronze_updates}
 completions = changes_sql.table_completions(_flows(BRONZE_EVENT_LOG), states)
 corrected = _corrected_tags() if OWN_EVENT_LOG else {}
+CORRECTED = {changes: corrected.get(changes, set()) | PLANNED[changes][1] for changes in TABLES}
 PLANS = {
     changes: changes_sql.plan_epoch(
         BRONZES[changes].refreshes,
         states,
         completions.get(changes_sql.normalized_name(BRONZES[changes].table), {}),
-        corrected.get(changes, set()),
+        CORRECTED[changes],
         correct_after,
     )
     for changes in TABLES
 }
+for changes, plan in sorted(PLANS.items()):
+    # No refresh since the record, yet another plan; or one from the whole history that
+    # starts a table whose flows read from a refresh: the refresh aged out of the history.
+    recorded, found = RECORDED.get(changes), PLANNED[changes][2]
+    if recorded is not None and plan.tag != recorded.tag and (plan.tag == "start" or found == []):
+        raise RuntimeError(
+            f"{changes}: planned from refresh {plan.tag}, but its flows read from refresh "
+            f"{recorded.tag} (update {recorded.update_id}) and bronze shows no refresh since. "
+            "A changes update doesn't rename a table's flow without a new bronze refresh."
+        )
 waiting = sorted(
     f"{changes}: {plan.note}" for changes, plan in PLANS.items() if plan.action == "wait"
 )
@@ -298,8 +468,28 @@ if any(plan.action == "correct" for plan in PLANS.values()):
     if not OWN_EVENT_LOG:
         raise RuntimeError("changes.event_log is not set: bronze refreshes can't be checked")
     own_updates = _updates(OWN_EVENT_LOG)
-    for changes, plan in sorted(PLANS.items()):
-        if plan.action == "correct":
-            _check_caught_up(changes, BRONZES[changes], plan, own_updates)
+    correcting = sorted(changes for changes, plan in PLANS.items() if plan.action == "correct")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        list(
+            pool.map(
+                lambda c: _commit_time_of(BRONZES[c], PLANS[c].first_uncorrected.version - 1),
+                correcting,
+            )
+        )
+        CORRECTIONS = dict(zip(correcting, pool.map(_correction_columns, correcting)))
+    for changes in correcting:
+        _check_caught_up(changes, BRONZES[changes], PLANS[changes], own_updates)
+else:
+    CORRECTIONS = {}
 for changes, keys in TABLES.items():
-    _define(changes, keys, BRONZES[changes], PLANS[changes], TYPES.get(changes, {}))
+    _define(
+        changes,
+        keys,
+        BRONZES[changes],
+        PLANS[changes],
+        TYPES.get(changes, {}),
+        changes_sql.plan_conf(
+            PLANS[changes], BRONZES[changes].refreshes, CORRECTED[changes], correct_after
+        ),
+        CORRECTIONS.get(changes),
+    )

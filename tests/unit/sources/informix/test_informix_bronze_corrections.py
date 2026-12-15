@@ -8,9 +8,11 @@ The name handling and the silver SQL parsing need no Spark.
 
 from __future__ import annotations
 
+import collections
 import json
 import os
 import pathlib
+import random
 import re
 import sys
 import unittest
@@ -363,6 +365,15 @@ class CorrectionsTests(unittest.TestCase):
         new = frame(self.keyed, [])
         self.assertEqual(collected(corrections(old, new, ("k",)), "k"), [("A",), ("B",)])
 
+    def test_the_corrections_columns_are_known_without_reading_the_query(self):
+        old = frame(self.keyed, [("A", "a1", "r", 1, at(0))])
+        new = frame("k STRING, w STRING", [("B", "b1", "r", 100, at(30))])
+        rows = corrections(old, new, ("k",), {"v": "string"})
+        self.assertEqual(
+            rows.columns,
+            changes_sql.corrections_columns(columns_of(old), columns_of(new), {"v": "string"}),
+        )
+
     def test_an_unchanged_table_needs_no_keyed_corrections(self):
         old = frame(self.keyed, [("A", "a1", "r", 1, at(0))])
         new = frame(self.keyed, [("A", "a1", "r", 100, at(30))])
@@ -533,6 +544,195 @@ class PlanEpochTests(unittest.TestCase):
         r1 = changes_sql.Refresh(15, "refresh", 2_000)
         plan = self.plan([r1], states, (), completions["members.b.tw060_log"])
         self.assertEqual(plan.action, "correct")
+
+
+def definitions(plan, conf, changes="t_changes", update="u1", defined=5_000):
+    # A changes table's flow definitions as this pipeline's event log keeps them, for a plan
+    # whose flows carry ``conf`` (changes_sql.plan_conf; empty for flows from before).
+    kinds = ["hold"] if plan.action == "hold" else ["from"]
+    if plan.action == "correct":
+        kinds.append("corrections")
+    pairs = [{"key": "spark.pipelines.flow.isResetting", "value": "false"}]
+    pairs += [{"key": key, "value": value} for key, value in conf.items()]
+    return [
+        {
+            "target": f"members.b.{changes}",
+            "flow": f"members.b.{changes}_{kind}_{plan.tag}",
+            "update_id": update,
+            "defined_micros": defined,
+            "spark_conf": json.dumps(pairs),
+            "explain_text": (
+                "'Project [unresolvedstarwithcolumns(_changes_epoch, "
+                f"cast({plan.epoch} as bigint), None)]"
+                if kind == "from"
+                else ""
+            ),
+        }
+        for kind in kinds
+    ]
+
+
+def summary(plan):
+    return (
+        plan.action,
+        plan.tag,
+        plan.epoch,
+        plan.start_version,
+        plan.old_version,
+        plan.first_uncorrected,
+    )
+
+
+class RecordedPlanTests(unittest.TestCase):
+    CUTOFF = 1_000
+
+    def test_a_plan_from_its_record_and_the_refreshes_since_is_the_whole_historys(self):
+        # Updates one after another, each planning a table from what the last update that
+        # defined its flows recorded on them and from the refreshes bronze shows since,
+        # decide as the whole history does: completed, failed, cancelled and running
+        # refreshes, held tables taken up, corrections that complete or don't, and refreshes
+        # before the cutoff. An update whose plan waits fails, recording nothing. Planning
+        # from the record sees only the corrections completed since it: the record carries
+        # the rest, should this pipeline's event log no longer show them.
+        actions = collections.Counter()
+        for seed in range(300):
+            rng = random.Random(seed)
+            history, states, corrected, completions = [], {}, set(), {}
+            record, since, recent = None, [], set()
+            version, micros = 0, 400
+            for step in range(14):
+                version += rng.randint(1, 30)
+                micros += rng.randint(50, 600)
+                for update, state in list(states.items()):
+                    if state == "RUNNING" and rng.random() < 0.7:
+                        states[update] = rng.choice(["COMPLETED", "FAILED", "CANCELED"])
+                if rng.random() < 0.45:
+                    update = f"{rng.getrandbits(32):08x}-0000-0000-0000-{seed:012d}"
+                    refresh = changes_sql.Refresh(version, update, micros)
+                    history.append(refresh)
+                    since.append(refresh)
+                    states[update] = rng.choice(
+                        ["COMPLETED", "COMPLETED", "FAILED", "CANCELED", "RUNNING"]
+                    )
+                if rng.random() < 0.3:
+                    # A bronze update that read the table to the end.
+                    completions[f"read-{step}"] = micros + 1
+                whole = changes_sql.plan_epoch(history, states, completions, corrected, self.CUTOFF)
+                if record is None:
+                    refreshes, kept = list(history), set()
+                else:
+                    refreshes, kept = changes_sql.planned_refreshes(record, since, self.CUTOFF)
+                seen = (corrected if record is None else recent) | kept
+                planned = changes_sql.plan_epoch(refreshes, states, completions, seen, self.CUTOFF)
+                self.assertEqual(summary(planned), summary(whole), f"seed {seed} step {step}")
+                actions[whole.action] += 1
+                if whole.action == "wait":
+                    continue
+                conf = changes_sql.plan_conf(planned, refreshes, seen, self.CUTOFF)
+                rows = definitions(planned, conf, update=f"u{step}", defined=micros)
+                record = changes_sql.recorded_plans(rows)["t_changes"]
+                self.assertEqual((record.action, record.tag), (planned.action, planned.tag))
+                since, recent = [], set()
+                if planned.action == "correct" and rng.random() < 0.8:
+                    corrected.add(planned.tag)
+                    recent.add(planned.tag)
+        self.assertTrue(all(actions[a] > 50 for a in ("start", "steady", "correct", "hold")))
+        self.assertGreater(actions["wait"], 50)
+
+    def test_a_record_keeps_only_the_refreshes_its_plan_depends_on(self):
+        done = changes_sql.Refresh(10, "cccccccc-0", 1_500)
+        failed = changes_sql.Refresh(15, "aaaaaaaa-0", 2_000)
+        later = changes_sql.Refresh(22, "dddddddd-0", 3_000)
+        old = changes_sql.Refresh(3, "eeeeeeee-0", 900)
+        kept = changes_sql.kept_refreshes([later, old, failed, done], {"cccccccc"}, self.CUTOFF)
+        self.assertEqual(kept, [done, failed, later])
+        self.assertEqual(changes_sql.kept_refreshes([failed], set(), self.CUTOFF), [failed])
+        self.assertEqual(changes_sql.kept_refreshes([old, done], set(), self.CUTOFF), [old, done])
+
+    def test_a_flow_from_before_plans_were_recorded_reads_on_from_its_name_and_epoch(self):
+        rows = definitions(
+            changes_sql.EpochPlan("steady", 0, "821301f1", epoch=1_797_325_363_000_000), {}
+        )
+        recorded = changes_sql.recorded_plans(rows)["t_changes"]
+        self.assertEqual(
+            (recorded.action, recorded.tag, recorded.epoch, recorded.kinds),
+            (None, "821301f1", 1_797_325_363_000_000, frozenset({"from"})),
+        )
+        # Its refresh has aged out of bronze's history: the plan reads on, named as before.
+        refreshes, corrected = changes_sql.planned_refreshes(recorded, [], self.CUTOFF)
+        plan = changes_sql.plan_epoch(refreshes, {}, {}, corrected, self.CUTOFF)
+        self.assertEqual(
+            (plan.action, plan.tag, plan.epoch), ("steady", "821301f1", 1_797_325_363_000_000)
+        )
+        # The whole history without it plans a start: the rename the record prevents.
+        self.assertEqual(changes_sql.plan_epoch([], {}, {}, set(), self.CUTOFF).tag, "start")
+        # A refresh since is corrected against the version before it, in its own epoch.
+        new = changes_sql.Refresh(40, "aaaaaaaa-0000", 1_797_400_000_000_000)
+        refreshes, corrected = changes_sql.planned_refreshes(recorded, [new], self.CUTOFF)
+        plan = changes_sql.plan_epoch(
+            refreshes, {new.update_id: "COMPLETED"}, {}, corrected, self.CUTOFF
+        )
+        self.assertEqual(
+            (plan.action, plan.tag, plan.old_version, plan.epoch),
+            ("correct", "aaaaaaaa", 39, new.micros),
+        )
+        # One before the cutoff (its epoch 0), and one from a table never refreshed.
+        zero = changes_sql.recorded_plans(
+            definitions(changes_sql.EpochPlan("steady", 0, "bbbbbbbb", epoch=0), {})
+        )["t_changes"]
+        refreshes, corrected = changes_sql.planned_refreshes(zero, [], self.CUTOFF)
+        plan = changes_sql.plan_epoch(refreshes, {}, {}, corrected, self.CUTOFF)
+        self.assertEqual((plan.action, plan.tag, plan.epoch), ("steady", "bbbbbbbb", 0))
+        start = changes_sql.recorded_plans(definitions(changes_sql.EpochPlan("start"), {}))
+        refreshes, corrected = changes_sql.planned_refreshes(start["t_changes"], [], 1_000)
+        self.assertEqual(changes_sql.plan_epoch(refreshes, {}, {}, corrected, 1_000).tag, "start")
+
+    def test_the_whole_history_is_read_when_the_record_cannot_stand_for_it(self):
+        failed = changes_sql.Refresh(15, "aaaaaaaa-0", 2_000)
+        held = changes_sql.EpochPlan("hold", 15, "aaaaaaaa", latest=failed, epoch=2_000)
+        # Flows from before plans were recorded that hold or correct a refresh.
+        old_hold = changes_sql.recorded_plans(definitions(held, {}))["t_changes"]
+        self.assertIsNone(changes_sql.planned_refreshes(old_hold, [], self.CUTOFF))
+        correct = changes_sql.EpochPlan("correct", 15, "aaaaaaaa", 14, failed, failed, epoch=2_000)
+        old_correct = changes_sql.recorded_plans(definitions(correct, {}))["t_changes"]
+        self.assertIsNone(changes_sql.planned_refreshes(old_correct, [], self.CUTOFF))
+        # A cutoff moved earlier than the one the record was made with.
+        conf = changes_sql.plan_conf(held, [failed], set(), self.CUTOFF)
+        recorded = changes_sql.recorded_plans(definitions(held, conf))["t_changes"]
+        self.assertIsNotNone(changes_sql.planned_refreshes(recorded, [], self.CUTOFF))
+        self.assertIsNotNone(changes_sql.planned_refreshes(recorded, [], self.CUTOFF + 1))
+        self.assertIsNone(changes_sql.planned_refreshes(recorded, [], self.CUTOFF - 1))
+
+    def test_only_resets_of_its_bronze_the_record_does_not_know_are_read(self):
+        known = changes_sql.Refresh(10, "aaaaaaaa-0000-0000-0000-000000000001", 2_000)
+        plan = changes_sql.EpochPlan("steady", 10, "aaaaaaaa", latest=known, epoch=2_000)
+        conf = changes_sql.plan_conf(plan, [known], {"aaaaaaaa"}, self.CUTOFF)
+        recorded = changes_sql.recorded_plans(definitions(plan, conf))["t_changes"]
+        resets = [
+            {"update_id": known.update_id, "target": "members.b.t_log"},
+            {
+                "update_id": "bbbbbbbb-0000-0000-0000-000000000002",
+                "target": "`members`.`b`.`T_log`",
+            },
+            {"update_id": "cccccccc-0000-0000-0000-000000000003", "target": "members.b.other_log"},
+            {"update_id": "aaaaaaaa-0000-0000-0000-000000000009", "target": "members.b.t_log"},
+        ]
+        self.assertEqual(
+            changes_sql.reset_updates(resets, "members.b.t_log", recorded),
+            {"bbbbbbbb-0000-0000-0000-000000000002"},
+        )
+
+    def test_a_tables_last_flows_must_name_one_refresh_of_one_update(self):
+        rows = definitions(changes_sql.EpochPlan("steady", 0, "aaaaaaaa"), {})
+        rows += definitions(changes_sql.EpochPlan("hold", 0, "bbbbbbbb"), {})
+        with self.assertRaisesRegex(ValueError, "name refreshes"):
+            changes_sql.recorded_plans(rows)
+
+    def test_every_flow_records_its_plan(self):
+        source = (_TOOLS / "cycles" / "informix_changes.py").read_text()
+        calls = re.findall(r"@dp\.append_flow\((.*?)\)\n", source, re.S)
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all("spark_conf=conf" in call for call in calls), calls)
 
 
 def flow(update_id, started, target, *statuses):
