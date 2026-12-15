@@ -758,7 +758,8 @@ Requirements and limits:
 - A `TRUNCATE` during the snapshot fails it. Set `snapshot.scan: cursor` if a table
   cannot avoid one. A transaction larger than `cdc.spill.records` that commits during the
   scan is checked against the scan's pages one staged page at a time, as a smaller one is
-  in memory.
+  in memory; transactions during the scan itself remain bounded by
+  `cdc.max.transaction.records` because the scan's follower holds them in memory.
 - An `UPDATE` that changes one of the columns the snapshot pages by moves its row from
   one index value to another, and the scan can have read either before the update and
   the other after it. For a keyless table the two halves are settled apart: the row

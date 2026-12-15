@@ -280,13 +280,74 @@ def _judged_record(record, action):
     return half
 
 
+def _encode_judged_page(
+    record_count: int, drops: list[int], inserts: list[int], deletes: list[int]
+):
+    # Docstring: Compact JSON-safe representation of a judged page's per-record actions.
+    #
+    # - None: every record kept as-is (omit page entry).
+    # - "all": every record dropped (skip page completely in _SpilledRows & descriptors).
+    # - {"idx": True, ...}: 0-based page record indices (using a "keep" complement when
+    #   more than half the page is dropped so descriptors stay small on bulk transactions).
+
+    if not (drops or inserts or deletes):
+        return None
+    if record_count > 0 and len(drops) == record_count and not (inserts or deletes):
+        return "all"
+    entry: dict[str, Any] = {"idx": True}
+    if len(drops) > record_count // 2:
+        drop_set = set(drops)
+        entry["keep"] = [index for index in range(record_count) if index not in drop_set]
+    elif drops:
+        entry["drop"] = drops
+    if inserts:
+        entry["insert"] = inserts
+    if deletes:
+        entry["delete"] = deletes
+    return entry
+
+
+def _apply_judged_page(records, judged):
+    # Docstring: Apply one page's ``judged`` actions (compact index form, "all", or legacy
+    # LSN-keyed dict) to ``records``.
+
+    if not judged:
+        return records
+    if judged == "all":
+        return ()
+    if isinstance(judged, dict) and judged.get("idx"):
+        inserts = set(judged.get("insert") or ())
+        deletes = set(judged.get("delete") or ())
+        keep = set(judged["keep"]) if "keep" in judged else None
+        drops = set(judged.get("drop") or ()) if keep is None else None
+        out = []
+        for index, record in enumerate(records):
+            if (keep is not None and index not in keep) or (drops is not None and index in drops):
+                continue
+            action = "insert" if index in inserts else "delete" if index in deletes else None
+            shaped = _judged_record(record, action)
+            if shaped is not None:
+                out.append(shaped)
+        return tuple(out)
+    actions = {
+        int(lsn): action for action in _JUDGED_ACTIONS for lsn in (judged or {}).get(action, ())
+    }
+    if not actions:
+        return records
+    return tuple(
+        record
+        for record in (_judged_record(record, actions.get(_lsn(record))) for record in records)
+        if record is not None
+    )
+
+
 def _judge_spilled_pages(read_page, tx, parts, table, decide, on_page=None):
     # Docstring: ``tx``'s SPILLED ``parts``, each of ``table``'s with what ``decide`` (a
     # judge's, one record to an action of _JUDGED_ACTIONS or None) made of its records,
-    # page by page in log order, as the judge goes through an in-memory transaction's: the
-    # log positions of each page's records by action, under "judged", for its shaping
-    # (_spilled_page_rows). ``on_page`` sees each page's records first, for the checks the
-    # judge makes of a transaction's.
+    # page by page in log order, as the judge goes through an in-memory transaction's:
+    # compact per-page decisions under "judged", for its shaping (_spilled_page_rows).
+    # ``on_page`` sees each page's records first, for the checks the judge makes of a
+    # transaction's. Parts with no dropped or halved records are returned unchanged.
 
     judged_parts = []
     for part in parts:
@@ -298,14 +359,21 @@ def _judge_spilled_pages(read_page, tx, parts, table, decide, on_page=None):
             records = _spilled_page_records(read_page, part, page, tx.tx_id, tx.begin_lsn)
             if on_page is not None:
                 on_page(records)
-            lists: dict[str, list[int]] = {action: [] for action in _JUDGED_ACTIONS}
-            for record in records:
+            drops: list[int] = []
+            inserts: list[int] = []
+            deletes: list[int] = []
+            for index, record in enumerate(records):
                 action = decide(record)
-                if action is not None:
-                    lists[action].append(_lsn(record))
-            if any(lists.values()):
-                pages[str(page)] = lists
-        judged_parts.append({**part, "judged": pages})
+                if action == "drop":
+                    drops.append(index)
+                elif action == "insert":
+                    inserts.append(index)
+                elif action == "delete":
+                    deletes.append(index)
+            encoded = _encode_judged_page(len(records), drops, inserts, deletes)
+            if encoded is not None:
+                pages[str(page)] = encoded
+        judged_parts.append({**part, "judged": pages} if pages else part)
     return tuple(judged_parts)
 
 
@@ -313,18 +381,15 @@ def _spilled_page_rows(read_page, part, page_index, tx, table, options, judged=N
     # Docstring: One spilled page's rows on one channel, shaped as _read_stream shapes an
     # in-memory transaction. ``tx`` is (tx_id, begin, commit, restart, commit time), ``shape``
     # the deletes, tombstones and encoding _project_transaction takes, ``judged`` the page's
-    # records a copy or scan judged, by action (see _judge_spilled_pages).
+    # records a copy or scan judged (see _judge_spilled_pages).
 
-    records = _spilled_page_records(read_page, part, page_index, tx[0], tx[1])
-    actions = {
-        int(lsn): action for action in _JUDGED_ACTIONS for lsn in (judged or {}).get(action, ())
-    }
-    if actions:
-        records = tuple(
-            record
-            for record in (_judged_record(record, actions.get(_lsn(record))) for record in records)
-            if record is not None
-        )
+    if judged == "all":
+        return
+    records = _apply_judged_page(
+        _spilled_page_records(read_page, part, page_index, tx[0], tx[1]), judged
+    )
+    if not records:
+        return
     committed = CommittedTransaction(int(tx[0]), int(tx[1]), int(tx[2]), int(tx[3]), records, tx[4])
     for row in _project_transaction(committed, table, **shape, options=options):
         yield _coerce_variable_decimal_values(row, table, options)

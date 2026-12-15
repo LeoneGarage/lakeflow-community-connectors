@@ -14613,13 +14613,74 @@ def register_lakeflow_source(spark):
         return half
 
 
+    def _encode_judged_page(
+        record_count: int, drops: list[int], inserts: list[int], deletes: list[int]
+    ):
+        # Docstring: Compact JSON-safe representation of a judged page's per-record actions.
+        #
+        # - None: every record kept as-is (omit page entry).
+        # - "all": every record dropped (skip page completely in _SpilledRows & descriptors).
+        # - {"idx": True, ...}: 0-based page record indices (using a "keep" complement when
+        #   more than half the page is dropped so descriptors stay small on bulk transactions).
+
+        if not (drops or inserts or deletes):
+            return None
+        if record_count > 0 and len(drops) == record_count and not (inserts or deletes):
+            return "all"
+        entry: dict[str, Any] = {"idx": True}
+        if len(drops) > record_count // 2:
+            drop_set = set(drops)
+            entry["keep"] = [index for index in range(record_count) if index not in drop_set]
+        elif drops:
+            entry["drop"] = drops
+        if inserts:
+            entry["insert"] = inserts
+        if deletes:
+            entry["delete"] = deletes
+        return entry
+
+
+    def _apply_judged_page(records, judged):
+        # Docstring: Apply one page's ``judged`` actions (compact index form, "all", or legacy
+        # LSN-keyed dict) to ``records``.
+
+        if not judged:
+            return records
+        if judged == "all":
+            return ()
+        if isinstance(judged, dict) and judged.get("idx"):
+            inserts = set(judged.get("insert") or ())
+            deletes = set(judged.get("delete") or ())
+            keep = set(judged["keep"]) if "keep" in judged else None
+            drops = set(judged.get("drop") or ()) if keep is None else None
+            out = []
+            for index, record in enumerate(records):
+                if (keep is not None and index not in keep) or (drops is not None and index in drops):
+                    continue
+                action = "insert" if index in inserts else "delete" if index in deletes else None
+                shaped = _judged_record(record, action)
+                if shaped is not None:
+                    out.append(shaped)
+            return tuple(out)
+        actions = {
+            int(lsn): action for action in _JUDGED_ACTIONS for lsn in (judged or {}).get(action, ())
+        }
+        if not actions:
+            return records
+        return tuple(
+            record
+            for record in (_judged_record(record, actions.get(_lsn(record))) for record in records)
+            if record is not None
+        )
+
+
     def _judge_spilled_pages(read_page, tx, parts, table, decide, on_page=None):
         # Docstring: ``tx``'s SPILLED ``parts``, each of ``table``'s with what ``decide`` (a
         # judge's, one record to an action of _JUDGED_ACTIONS or None) made of its records,
-        # page by page in log order, as the judge goes through an in-memory transaction's: the
-        # log positions of each page's records by action, under "judged", for its shaping
-        # (_spilled_page_rows). ``on_page`` sees each page's records first, for the checks the
-        # judge makes of a transaction's.
+        # page by page in log order, as the judge goes through an in-memory transaction's:
+        # compact per-page decisions under "judged", for its shaping (_spilled_page_rows).
+        # ``on_page`` sees each page's records first, for the checks the judge makes of a
+        # transaction's. Parts with no dropped or halved records are returned unchanged.
 
         judged_parts = []
         for part in parts:
@@ -14631,14 +14692,21 @@ def register_lakeflow_source(spark):
                 records = _spilled_page_records(read_page, part, page, tx.tx_id, tx.begin_lsn)
                 if on_page is not None:
                     on_page(records)
-                lists: dict[str, list[int]] = {action: [] for action in _JUDGED_ACTIONS}
-                for record in records:
+                drops: list[int] = []
+                inserts: list[int] = []
+                deletes: list[int] = []
+                for index, record in enumerate(records):
                     action = decide(record)
-                    if action is not None:
-                        lists[action].append(_lsn(record))
-                if any(lists.values()):
-                    pages[str(page)] = lists
-            judged_parts.append({**part, "judged": pages})
+                    if action == "drop":
+                        drops.append(index)
+                    elif action == "insert":
+                        inserts.append(index)
+                    elif action == "delete":
+                        deletes.append(index)
+                encoded = _encode_judged_page(len(records), drops, inserts, deletes)
+                if encoded is not None:
+                    pages[str(page)] = encoded
+            judged_parts.append({**part, "judged": pages} if pages else part)
         return tuple(judged_parts)
 
 
@@ -14646,18 +14714,15 @@ def register_lakeflow_source(spark):
         # Docstring: One spilled page's rows on one channel, shaped as _read_stream shapes an
         # in-memory transaction. ``tx`` is (tx_id, begin, commit, restart, commit time), ``shape``
         # the deletes, tombstones and encoding _project_transaction takes, ``judged`` the page's
-        # records a copy or scan judged, by action (see _judge_spilled_pages).
+        # records a copy or scan judged (see _judge_spilled_pages).
 
-        records = _spilled_page_records(read_page, part, page_index, tx[0], tx[1])
-        actions = {
-            int(lsn): action for action in _JUDGED_ACTIONS for lsn in (judged or {}).get(action, ())
-        }
-        if actions:
-            records = tuple(
-                record
-                for record in (_judged_record(record, actions.get(_lsn(record))) for record in records)
-                if record is not None
-            )
+        if judged == "all":
+            return
+        records = _apply_judged_page(
+            _spilled_page_records(read_page, part, page_index, tx[0], tx[1]), judged
+        )
+        if not records:
+            return
         committed = CommittedTransaction(int(tx[0]), int(tx[1]), int(tx[2]), int(tx[3]), records, tx[4])
         for row in _project_transaction(committed, table, **shape, options=options):
             yield _coerce_variable_decimal_values(row, table, options)
@@ -14864,6 +14929,7 @@ def register_lakeflow_source(spark):
                     )
                     for part in self.parts
                     for page in range(part["pages"])
+                    if (part.get("judged") or {}).get(str(page)) != "all"
                 )
             return next(self._rows)
 
@@ -14883,6 +14949,7 @@ def register_lakeflow_source(spark):
                 }
                 for part in self.parts
                 for page in range(part["pages"])
+                if (part.get("judged") or {}).get(str(page)) != "all"
             ]
 
 
@@ -21728,7 +21795,105 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/informix/informix_copy_judge.py
     ########################################################
 
+    def _channel_spilled_parts(tx, shape_table, deletes: bool, tombstones: bool):
+        # Docstring: ``(matching, active)`` SPILLED parts of ``tx`` for ``shape_table``.
+        #
+        # ``matching`` names every run belonging to the table (so _note_spilled_runs registers
+        # the channel); ``active`` drops runs whose ops cannot land a row on this channel
+        # (INSERT-only runs on the delete channel, DELETE-only runs without tombstones).
+
+        matching = [part for part in tx.spilled if _record_matches(part, shape_table)]
+        if deletes:
+            active = [
+                part
+                for part in matching
+                if part.get("ops") is None or _SPILL_DELETE_OPS.intersection(part["ops"])
+            ]
+        elif not tombstones:
+            active = [part for part in matching if part.get("ops") != ["DELETE"]]
+        else:
+            active = matching
+        return matching, active
+
+
+    def _copy_with_states(copy: dict, states: dict) -> dict:
+        # Docstring: ``copy`` with each window's judged key states replaced by ``states``.
+
+        windows = [
+            [*window[:5], states[window[0]]] if states.get(window[0]) else window[:5]
+            for window in copy["windows"]
+        ]
+        return {**copy, "windows": windows}
+
+
     class _CopyJudgeMixin:
+        def _judge_stream_prefix(
+            self,
+            table,
+            shape_table,
+            checkpoint,
+            copy,
+            options,
+            recovered,
+            reached,
+            stop_lsn,
+            deletes: bool,
+            tombstones: bool,
+        ):
+            # Docstring: Judge only the in-memory prefix of ``recovered`` ahead of the first
+            # active spilled transaction (or ``stop_lsn``), deferring spilled-page Volume reads
+            # until the consumption loop actually consumes a spilled transaction.
+
+            prefix_end = len(recovered)
+            for index, tx in enumerate(recovered):
+                if stop_lsn is not None and tx.commit_lsn > stop_lsn:
+                    prefix_end = index
+                    break
+                _, active = _channel_spilled_parts(tx, shape_table, deletes, tombstones)
+                if active:
+                    prefix_end = index
+                    break
+            prefix = self._drop_scanned_changes(
+                table,
+                checkpoint,
+                options,
+                recovered[:prefix_end],
+                reached,
+                bound=stop_lsn,
+                judge_spilled=False,
+                all_transactions=recovered,
+            )
+            marks = None
+            if not deletes and isinstance(copy, dict) and copy.get("exact"):
+                prefix, marks = self._judge_copied_changes(table, copy, options, prefix, stop_lsn)
+            return [*prefix, *recovered[prefix_end:]], marks, prefix_end
+
+        def _judge_one_spilled_tx(
+            self, table, checkpoint, copy, options, recovered, index: int, reached, stop_lsn, marks
+        ):
+            # Docstring: Lazily judge ``recovered[index]``, the spilled transaction the batch is
+            # about to consume, updating ``marks`` for ``index + 1``.
+            #
+            # The batch consumed every transaction before it, so ``marks[index]`` holds what the
+            # prefix left the copy's windows. The scan's state is read over all of ``recovered``,
+            # as the prefix's call read it.
+
+            (tx,) = self._drop_scanned_changes(
+                table,
+                checkpoint,
+                options,
+                [recovered[index]],
+                reached,
+                bound=stop_lsn,
+                judge_spilled=True,
+                all_transactions=recovered,
+            )
+            if marks is not None and isinstance(copy, dict) and copy.get("exact"):
+                seeded = _copy_with_states(copy, marks[index])
+                (tx,), tx_marks = self._judge_copied_changes(table, seeded, options, [tx], stop_lsn)
+                marks = [*marks[: index + 1], tx_marks[1]]
+            return tx, marks
+
         def _judge_copied_changes(self, table, copy, options, transactions, bound):
             # Docstring: _drop_copied_changes over the transactions a batch can take, those that
             # committed at or below its ``bound``; the rest follow unjudged, for the batch to stop
@@ -21888,7 +22053,7 @@ def register_lakeflow_source(spark):
                         lambda record, tx=tx: decide(tx, record),
                         lambda page: _refuse_altered_changes(page, keys, table, self.options),
                     )
-                    changed = True
+                    changed = changed or spilled != tx.spilled
                 kept.append(replace(tx, records=tuple(records), spilled=spilled) if changed else tx)
                 marks.append(states)
             return kept, marks
@@ -23515,7 +23680,18 @@ def register_lakeflow_source(spark):
             return boundary
 
         # pylint: disable-next=too-many-locals,too-many-statements
-        def _drop_scanned_changes(self, table, checkpoint, options, transactions, reached=None):
+        def _drop_scanned_changes(
+            self,
+            table,
+            checkpoint,
+            options,
+            transactions,
+            reached=None,
+            *,
+            bound=None,
+            judge_spilled: bool = True,
+            all_transactions=None,
+        ):
             # Docstring: ``transactions`` without the changes a keyless table's index-ordered
             # snapshot already holds (see _index_scan_snapshot).
             #
@@ -23598,7 +23774,8 @@ def register_lakeflow_source(spark):
             # A poll that went idle past the scan's end with nothing at or below it has seen the
             # last change the scan could hold: a quiet table's offset stays where it is, and
             # would name the snapshot's update for good.
-            past = (reached or 0) > end and all(tx.commit_lsn > end for tx in transactions)
+            full = transactions if all_transactions is None else all_transactions
+            past = (reached or 0) > end and all(tx.commit_lsn > end for tx in full)
             live[table.identity] = None if past else (scope, schema_id, end)
 
             def present(row):
@@ -23698,7 +23875,7 @@ def register_lakeflow_source(spark):
             kept = []
             checked = (*keys, *(moved["keys"] if relocated else ()), *table.primary_keys)
             for tx in transactions:
-                if tx.commit_lsn > end:
+                if tx.commit_lsn > end or (bound is not None and tx.commit_lsn > bound):
                     kept.append(tx)
                     continue
                 # The follower refuses such a change too, but one it never read (after an
@@ -23716,7 +23893,7 @@ def register_lakeflow_source(spark):
                     if judged is not None:
                         records.append(judged)
                 spilled = tx.spilled
-                if any(_record_matches(part, table) for part in tx.spilled):
+                if judge_spilled and any(_record_matches(part, table) for part in tx.spilled):
                     # A spilled transaction's changes are on its staged pages: judged page by
                     # page, in log order as these are.
                     spilled = _judge_spilled_pages(
@@ -23727,7 +23904,7 @@ def register_lakeflow_source(spark):
                         lambda record, tx=tx: decide(tx, record),
                         lambda page: _refuse_altered_changes(page, checked, table, self.options),
                     )
-                    changed = True
+                    changed = changed or spilled != tx.spilled
                 kept.append(replace(tx, records=tuple(records), spilled=spilled) if changed else tx)
             return kept
 
@@ -37013,31 +37190,6 @@ def register_lakeflow_source(spark):
                 committed, caught_up, open_begin, reached = _transaction_batch(raw_records)
                 open_floor = open_begin
                 restart_floor = _cap_restart(open_floor, safe_restart)
-            recovered = self._drop_scanned_changes(
-                table, checkpoint, options, _recover(committed, checkpoint), reached
-            )
-            # A copy that follows the stream (see _copy_chunk): ``marks`` holds what its windows
-            # had judged before each transaction, and after the last.
-            copy, marks = checkpoint.get("incremental"), None
-            if not deletes and isinstance(copy, dict) and copy.get("exact"):
-                recovered, marks = self._judge_copied_changes(table, copy, options, recovered, stop_lsn)
-            output: list[dict[str, Any]] = []
-            end = dict(start)
-            end["pipeline_scope"] = pipeline_scope
-            if projection_schema_transition:
-                # A metadata-only poll still has to commit the successor schema so
-                # Spark can evolve the target before the next batch.  Keep every
-                # positional field unchanged: schema discovery is not evidence that
-                # CDC reached a newer LSN.
-                end["schema_id"] = capture_schema_id
-                end["schema_fingerprint"] = _schema_fingerprint(capture_table)
-            consumed = 0
-            crossed_transition = False
-            crossed_trigger_boundary = False
-            # Set when the row budget, rather than the end of the log, ended this read.
-            # It is the one proof a reader has that work remains for *this* table, so
-            # it is what the backlog rank is built from.
-            row_budget_reached = False
             # Delete handling on the upsert channel follows the destination. A keyed table's
             # upsert view merges every row it receives, so its DELETEs are skipped here and
             # applied only through the separate delete channel (``deletes=True``). An append
@@ -37058,7 +37210,39 @@ def register_lakeflow_source(spark):
                 and self._append_only_table(shape_table, options)
                 and self._append_delete_tombstones(options)
             )
-            for tx in recovered:
+            # Judge only the in-memory prefix ahead of the first active spilled transaction
+            # (and stop_lsn); spilled pages are judged lazily only when this batch consumes them.
+            copy = checkpoint.get("incremental")
+            recovered, marks, lazy_spilled_at = self._judge_stream_prefix(
+                table,
+                shape_table,
+                checkpoint,
+                copy,
+                options,
+                _recover(committed, checkpoint),
+                reached,
+                stop_lsn,
+                deletes,
+                tombstones,
+            )
+            output: list[dict[str, Any]] = []
+            end = dict(start)
+            end["pipeline_scope"] = pipeline_scope
+            if projection_schema_transition:
+                # A metadata-only poll still has to commit the successor schema so
+                # Spark can evolve the target before the next batch.  Keep every
+                # positional field unchanged: schema discovery is not evidence that
+                # CDC reached a newer LSN.
+                end["schema_id"] = capture_schema_id
+                end["schema_fingerprint"] = _schema_fingerprint(capture_table)
+            consumed = 0
+            crossed_transition = False
+            crossed_trigger_boundary = False
+            # Set when the row budget, rather than the end of the log, ended this read.
+            # It is the one proof a reader has that work remains for *this* table, so
+            # it is what the backlog rank is built from.
+            row_budget_reached = False
+            for index, tx in enumerate(recovered):
                 if transition_lsn is not None and tx.commit_lsn > transition_lsn:
                     if tx.begin_lsn < transition_lsn:
                         # 285: Transaction {} spans schema transition LSN {} for '{}'; keep source
@@ -37069,24 +37253,18 @@ def register_lakeflow_source(spark):
                 if stop_lsn is not None and tx.commit_lsn > stop_lsn:
                     crossed_trigger_boundary = True
                     break
-                spilled = [part for part in tx.spilled if _record_matches(part, shape_table)]
-                if spilled:
-                    self._note_spilled_runs(spilled, tx, deletes)
-                if deletes:
-                    # The delete channel shapes nothing from a run of inserts: it skips its pages.
-                    spilled = [
-                        part
-                        for part in spilled
-                        if part.get("ops") is None or _SPILL_DELETE_OPS.intersection(part["ops"])
-                    ]
-                elif not tombstones:
-                    # Nor does an upsert channel without tombstones from a run of DELETEs. A
-                    # TRUNCATE is not a DELETE, so it still reaches the shaping that rejects it.
-                    spilled = [part for part in spilled if part.get("ops") != ["DELETE"]]
+                matching, spilled = _channel_spilled_parts(tx, shape_table, deletes, tombstones)
+                if matching:
+                    self._note_spilled_runs(matching, tx, deletes)
                 if spilled and output:
                     # A spilled transaction is a batch of its own: it waits for the next one.
                     row_budget_reached = True
                     break
+                if spilled and index >= lazy_spilled_at:
+                    tx, marks = self._judge_one_spilled_tx(
+                        table, checkpoint, copy, options, recovered, index, reached, stop_lsn, marks
+                    )
+                    _, spilled = _channel_spilled_parts(tx, shape_table, deletes, tombstones)
                 projected = _project_transaction(
                     tx,
                     shape_table,

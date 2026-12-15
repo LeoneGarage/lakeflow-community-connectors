@@ -2608,3 +2608,302 @@ class IncrementalSnapshotTests(unittest.TestCase):
             kept, _marks = connector._drop_copied_changes(table, copy, {}, [after])
         self.assertEqual(judged, [150, 200, 250, 300])
         self.assertIs(kept[0], after)
+
+    def test_all_dropped_and_compact_spilled_pages_avoid_descriptor_bloat_and_reads(self):
+        # Fully dropped pages encode as "all", skip executor descriptors and Volume reads;
+        # majority-dropped pages use a compact "keep" complement; untouched pages omit
+        # "judged" completely; legacy LSN-keyed judged dicts remain readable.
+        connector = self.connector(FakeBridge(), registration_scope="compact-spill")
+        table = Table.parse(_table(), "demo")
+        capture = informix_module._capture_descriptor(table)
+        copy = {
+            "max_pk": [9],
+            "last_pk": [3],
+            "done": False,
+            "boundary_lsn": "100",
+            "exact": ["s" * 32, "t" * 32],
+            "windows": [],
+        }
+        # 1. All-dropped 6-record / 3-page transaction (keys 4..9 belong to copy).
+        all_drop_raw = [{"op": "BEGIN", "tx_id": 11, "lsn": 101}]
+        for idx in range(6):
+            all_drop_raw.append(
+                {
+                    "op": "INSERT",
+                    "tx_id": 11,
+                    "lsn": 102 + idx,
+                    "row": {"id": 4 + idx, "value": "x"},
+                }
+            )
+        all_drop_raw.append({"op": "COMMIT", "tx_id": 11, "lsn": 120, "timestamp": 1_700_000_000})
+        with mock.patch.object(informix_module, "_CDC_SPILL_PAGE_RECORDS", 2):
+            spill = connector._cdc_spill([capture])
+            spill.threshold = 1
+            paged = _spill_poll_records(all_drop_raw, spill, capture["logical_identity"])
+        (tx_all_drop,) = informix_module._transaction_batch(paged)[0]
+        judged, _ = connector._drop_copied_changes(table, copy, {}, [tx_all_drop])
+        self.assertEqual(judged[0].spilled[0]["judged"], {"0": "all", "1": "all", "2": "all"})
+
+        reads = []
+        rows = informix_module._SpilledRows(
+            lambda *a, **k: reads.append(a) or connector._stream_staged_page_for(*a, **k),
+            list(judged[0].spilled),
+            judged[0],
+            table,
+            {"append.only.ingestion": "true"},
+            deletes=False,
+            tombstones=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(rows.descriptors({}), [])
+        self.assertEqual(list(rows), [])
+        self.assertEqual(reads, [])
+
+        # 2. Untouched transaction (all keys > max_pk): no "judged" attached, tx unchanged.
+        kept_raw = [
+            {"op": "BEGIN", "tx_id": 12, "lsn": 130},
+            {"op": "INSERT", "tx_id": 12, "lsn": 131, "row": {"id": 20, "value": "k"}},
+            {"op": "INSERT", "tx_id": 12, "lsn": 132, "row": {"id": 21, "value": "k"}},
+            {"op": "COMMIT", "tx_id": 12, "lsn": 135, "timestamp": 1_700_000_001},
+        ]
+        with mock.patch.object(informix_module, "_CDC_SPILL_PAGE_RECORDS", 2):
+            spill2 = connector._cdc_spill([capture])
+            spill2.threshold = 1
+            paged2 = _spill_poll_records(kept_raw, spill2, capture["logical_identity"])
+        (tx_kept,) = informix_module._transaction_batch(paged2)[0]
+        judged_kept, _ = connector._drop_copied_changes(table, copy, {}, [tx_kept])
+        self.assertIs(judged_kept[0], tx_kept)
+        self.assertNotIn("judged", judged_kept[0].spilled[0])
+
+        # 3. Majority-dropped page (3 of 4 dropped) uses compact "keep" complement + indices,
+        # and legacy LSN-keyed judged dicts still work in _spilled_page_rows.
+        mixed_raw = [
+            {"op": "BEGIN", "tx_id": 13, "lsn": 140},
+            {"op": "INSERT", "tx_id": 13, "lsn": 141, "row": {"id": 5, "value": "d"}},
+            {"op": "INSERT", "tx_id": 13, "lsn": 142, "row": {"id": 6, "value": "d"}},
+            {"op": "INSERT", "tx_id": 13, "lsn": 143, "row": {"id": 7, "value": "d"}},
+            {"op": "INSERT", "tx_id": 13, "lsn": 144, "row": {"id": 20, "value": "k"}},
+            {"op": "COMMIT", "tx_id": 13, "lsn": 145, "timestamp": 1_700_000_002},
+        ]
+        with mock.patch.object(informix_module, "_CDC_SPILL_PAGE_RECORDS", 4):
+            spill3 = connector._cdc_spill([capture])
+            spill3.threshold = 1
+            paged3 = _spill_poll_records(mixed_raw, spill3, capture["logical_identity"])
+        (tx_mixed,) = informix_module._transaction_batch(paged3)[0]
+        judged_mixed, _ = connector._drop_copied_changes(table, copy, {}, [tx_mixed])
+        self.assertEqual(judged_mixed[0].spilled[0]["judged"]["0"], {"idx": True, "keep": [3]})
+        legacy_rows = list(
+            informix_module._spilled_page_rows(
+                connector._stream_staged_page_for,
+                tx_mixed.spilled[0],
+                0,
+                (13, 140, 145, 140, 1_700_000_002),
+                table,
+                {"append.only.ingestion": "true"},
+                judged={"drop": [141, 142, 143], "insert": [], "delete": []},
+                deletes=False,
+                tombstones=True,
+                encoding="utf-8",
+            )
+        )
+        self.assertEqual([r["id"] for r in legacy_rows], [20])
+
+    def test_unconsumed_spilled_transactions_are_not_judged_until_their_own_batch(self):
+        # When an in-memory tx precedes two spilled transactions in one poll, batch 1 emits
+        # only the in-memory tx and must NOT download/judge either spilled tx; batch 2 judges
+        # only spilled tx 1; batch 3 judges only spilled tx 2.
+        bridge = FakeBridge()
+        bridge.now = 500
+        connector = self.connector(bridge, registration_scope="lazy-spill")
+        table = Table.parse(_table(), "demo")
+        capture = informix_module._capture_descriptor(table)
+        raw = [
+            {"op": "BEGIN", "tx_id": 1, "lsn": 101},
+            {"op": "INSERT", "tx_id": 1, "lsn": 102, "row": {"id": 20, "value": "m"}},
+            {"op": "COMMIT", "tx_id": 1, "lsn": 110, "timestamp": 1_700_000_000},
+            {"op": "BEGIN", "tx_id": 2, "lsn": 115},
+            {"op": "INSERT", "tx_id": 2, "lsn": 116, "row": {"id": 5, "value": "d1"}},
+            {"op": "INSERT", "tx_id": 2, "lsn": 117, "row": {"id": 21, "value": "s1"}},
+            {"op": "COMMIT", "tx_id": 2, "lsn": 120, "timestamp": 1_700_000_001},
+            {"op": "BEGIN", "tx_id": 3, "lsn": 125},
+            {"op": "INSERT", "tx_id": 3, "lsn": 126, "row": {"id": 6, "value": "d2"}},
+            {"op": "INSERT", "tx_id": 3, "lsn": 127, "row": {"id": 22, "value": "s2"}},
+            {"op": "COMMIT", "tx_id": 3, "lsn": 130, "timestamp": 1_700_000_002},
+            {"op": "TIMEOUT", "lsn": 140},
+        ]
+        with mock.patch.object(informix_module, "_CDC_SPILL_PAGE_RECORDS", 2):
+            spill = connector._cdc_spill([capture])
+            spill.threshold = 1
+            bridge.changes = _spill_poll_records(raw, spill, capture["logical_identity"])
+        scope = connector._pipeline_scope()
+        cp = {
+            **_stream_offset(100),
+            "incremental": {
+                "started": True,
+                "scope": scope,
+                "max_pk": [9],
+                "last_pk": [3],
+                "done": False,
+                "chunks": 1,
+                "boundary_lsn": "100",
+                "exact": [scope, "1" * 32],
+                "seed": [-1, None, None, "99", "100"],
+                "windows": [],
+            },
+        }
+        options = {"append.only.ingestion": "true"}
+        real_judge = informix_module._judge_spilled_pages
+        judged_txs: list[int] = []
+
+        def tracked_judge(read_page, tx, *args, **kwargs):
+            judged_txs.append(tx.tx_id)
+            return real_judge(read_page, tx, *args, **kwargs)
+
+        with mock.patch.object(informix_module, "_judge_spilled_pages", side_effect=tracked_judge):
+            rows1, cp1 = connector._read_stream(table, cp, options, deletes=False)
+            self.assertEqual([r["id"] for r in rows1], [20])
+            self.assertEqual(judged_txs, [])
+
+            rows2, cp2 = connector._read_stream(table, cp1, options, deletes=False)
+            self.assertEqual([r["id"] for r in rows2], [21])
+            self.assertEqual(judged_txs, [2])
+
+            rows3, _cp3 = connector._read_stream(table, cp2, options, deletes=False)
+            self.assertEqual([r["id"] for r in rows3], [22])
+            self.assertEqual(judged_txs, [2, 3])
+
+    def test_an_index_scan_judges_no_page_of_a_spilled_run_its_channel_skips(self):
+        # During an index-ordered snapshot's tail, a run of INSERTs lands nothing on the
+        # delete channel, so that channel neither reads nor judges its staged pages. The
+        # upsert channel judges the same run's pages.
+        bridge = FakeBridge()
+        bridge.now = 500
+        bridge.tables = [_table(primary_keys=())]
+        connector = self.connector(bridge, registration_scope="skip-insert-spill")
+        # Keyless in Informix and keyed by primary.keys: its stream follows the scan on
+        # both channels.
+        table = dataclasses.replace(
+            Table.parse(_table(primary_keys=()), "demo"),
+            primary_keys=("id",),
+            key_override=True,
+            key_only_from_option=True,
+        )
+        capture = informix_module._capture_descriptor(table)
+        raw = [
+            {"op": "BEGIN", "tx_id": 9, "lsn": 101},
+            {"op": "INSERT", "tx_id": 9, "lsn": 102, "row": {"id": 1, "value": "a"}},
+            {"op": "INSERT", "tx_id": 9, "lsn": 103, "row": {"id": 2, "value": "b"}},
+            {"op": "COMMIT", "tx_id": 9, "lsn": 110, "timestamp": 1_700_000_000},
+            {"op": "TIMEOUT", "lsn": 140},
+        ]
+        with mock.patch.object(informix_module, "_CDC_SPILL_PAGE_RECORDS", 2):
+            spill = connector._cdc_spill([capture])
+            spill.threshold = 1
+            bridge.changes = _spill_poll_records(raw, spill, capture["logical_identity"])
+        # The scan read its one page by LSN 95 and ended at 120: the run, committed at 110,
+        # is within the scan and the stream's alone.
+        connector._read_snapshot_stage_manifest = lambda *_: {
+            "index_scan": {
+                "keys": ["id"],
+                "descending": [False],
+                "pages": [[None, 90, 95]],
+                "end": 120,
+                "suppress": [],
+                "keep": [],
+                "settled": [],
+                "time": None,
+            }
+        }
+        cp = {
+            **_stream_offset(100),
+            "scan_scope": connector._pipeline_scope(),
+            "scan_schema": "1" * 32,
+        }
+        judge = informix_module._judge_spilled_pages
+        judged = []
+
+        def counted(read_page, tx, *args, **kwargs):
+            judged.append(tx.tx_id)
+            return judge(read_page, tx, *args, **kwargs)
+
+        with mock.patch.object(informix_module, "_judge_spilled_pages", side_effect=counted):
+            rows, end = connector._read_stream(table, cp, {}, deletes=True)
+            self.assertEqual(list(rows), [])
+            self.assertEqual(end["commit_lsn"], "110")
+            self.assertEqual(judged, [])
+            rows, end = connector._read_stream(table, cp, {}, deletes=False)
+            self.assertEqual([row["id"] for row in rows], [1, 2])
+            self.assertEqual(end["commit_lsn"], "110")
+        self.assertEqual(judged, [9])
+
+    def test_a_spilled_transaction_judged_late_takes_the_window_states_its_batch_left(self):
+        # A batch whose first transactions land nothing goes on to a spilled one, judged
+        # then from the states those left the copy's open window. With tombstones off: A
+        # updates key 5 to the chunk's staged row (dropped, and the key's later changes are
+        # the stream's); B deletes it, which the stream keeps and nothing lands; then C,
+        # spilled, inserts it again. Judged from the states the batch began with, C's insert
+        # looks like one the chunk holds, and is lost.
+        bridge = FakeBridge()
+        bridge.now = 500
+        connector = self.connector(bridge, registration_scope="late-spill-states")
+        table = Table.parse(_table(), "demo")
+        capture = informix_module._capture_descriptor(table)
+        held = {"id": 5, "value": "held"}
+        raw = [
+            {"op": "BEGIN", "tx_id": 1, "lsn": 101},
+            {"op": "BEFORE_UPDATE", "tx_id": 1, "lsn": 102, "row": {"id": 5, "value": "x"}},
+            {"op": "AFTER_UPDATE", "tx_id": 1, "lsn": 103, "row": dict(held)},
+            {"op": "COMMIT", "tx_id": 1, "lsn": 110, "timestamp": 1_700_000_000},
+            {"op": "BEGIN", "tx_id": 2, "lsn": 111},
+            {"op": "DELETE", "tx_id": 2, "lsn": 112, "row": dict(held)},
+            {"op": "COMMIT", "tx_id": 2, "lsn": 120, "timestamp": 1_700_000_001},
+            {"op": "BEGIN", "tx_id": 3, "lsn": 121},
+            {"op": "INSERT", "tx_id": 3, "lsn": 122, "row": {"id": 5, "value": "new"}},
+            {"op": "INSERT", "tx_id": 3, "lsn": 123, "row": {"id": 20, "value": "c"}},
+            {"op": "INSERT", "tx_id": 3, "lsn": 124, "row": {"id": 21, "value": "c"}},
+            {"op": "COMMIT", "tx_id": 3, "lsn": 130, "timestamp": 1_700_000_002},
+            {"op": "TIMEOUT", "lsn": 140},
+        ]
+        with mock.patch.object(informix_module, "_CDC_SPILL_PAGE_RECORDS", 2):
+            spill = connector._cdc_spill([capture])
+            # A and B stay in memory; C spills.
+            spill.threshold = 2
+            bridge.changes = _spill_poll_records(raw, spill, capture["logical_identity"])
+        scope = connector._pipeline_scope()
+        cp = {
+            **_stream_offset(100),
+            "incremental": {
+                "started": True,
+                "scope": scope,
+                "max_pk": [9],
+                "last_pk": [9],
+                "done": True,
+                "chunks": 1,
+                "boundary_lsn": "100",
+                "exact": [scope, "1" * 32],
+                "seed": [-1, None, None, "99", "100"],
+                "windows": [[0, None, None, "100", "200"]],
+            },
+        }
+        options = {"append.only.ingestion": "true", "append.delete.tombstones": "false"}
+        page = {"rows": informix_module._encode_snapshot_stage_value([held])}
+        judge = informix_module._judge_spilled_pages
+        judged = []
+
+        def counted(read_page, tx, *args, **kwargs):
+            judged.append(tx.tx_id)
+            return judge(read_page, tx, *args, **kwargs)
+
+        with (
+            mock.patch.object(connector, "_read_snapshot_stage_page_record", return_value=page),
+            mock.patch.object(informix_module, "_judge_spilled_pages", side_effect=counted),
+        ):
+            rows, end = connector._read_stream(table, cp, options, deletes=False)
+            ids = [row["id"] for row in rows]
+        # One batch took all three, judging C's pages after A and B.
+        self.assertEqual(judged, [3])
+        self.assertEqual(end["commit_lsn"], "130")
+        self.assertEqual(ids, [5, 20, 21])
+        # The window is still open, and keeps that key 5's changes are the stream's.
+        (window,) = end["incremental"]["windows"]
+        self.assertEqual(window[5][informix_module._index_scan_key_text((5,))], 1)

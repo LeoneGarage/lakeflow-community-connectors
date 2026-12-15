@@ -16,6 +16,9 @@ from typing import Any, Callable, Sequence
 from databricks.labs.community_connector.sources.informix.informix_bridge import (
     PurePythonInformixBridge,
 )
+from databricks.labs.community_connector.sources.informix.informix_copy_judge import (
+    _channel_spilled_parts,
+)
 from databricks.labs.community_connector.sources.informix.informix_frontier import (
     _UNBUFFERED_COMMITS_OPTION,
     _cap_restart,
@@ -81,7 +84,6 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _SNAPSHOT_SCAN_CURSOR,
     _SNAPSHOT_SCAN_KEYSET,
     _SNAPSHOT_SCAN_OPTION,
-    _SPILL_DELETE_OPS,
     _SPILL_RUN_NAME,
     _T,
     InformixError,
@@ -108,7 +110,6 @@ from databricks.labs.community_connector.sources.informix.informix_transactions 
     CommittedTransaction,
     _CdcSpill,
     _is_path,
-    _record_matches,
     _spill_run_consumed,
     _spill_scope,
 )
@@ -1207,31 +1208,6 @@ class _StreamMixin:
             committed, caught_up, open_begin, reached = _transaction_batch(raw_records)
             open_floor = open_begin
             restart_floor = _cap_restart(open_floor, safe_restart)
-        recovered = self._drop_scanned_changes(
-            table, checkpoint, options, _recover(committed, checkpoint), reached
-        )
-        # A copy that follows the stream (see _copy_chunk): ``marks`` holds what its windows
-        # had judged before each transaction, and after the last.
-        copy, marks = checkpoint.get("incremental"), None
-        if not deletes and isinstance(copy, dict) and copy.get("exact"):
-            recovered, marks = self._judge_copied_changes(table, copy, options, recovered, stop_lsn)
-        output: list[dict[str, Any]] = []
-        end = dict(start)
-        end["pipeline_scope"] = pipeline_scope
-        if projection_schema_transition:
-            # A metadata-only poll still has to commit the successor schema so
-            # Spark can evolve the target before the next batch.  Keep every
-            # positional field unchanged: schema discovery is not evidence that
-            # CDC reached a newer LSN.
-            end["schema_id"] = capture_schema_id
-            end["schema_fingerprint"] = _schema_fingerprint(capture_table)
-        consumed = 0
-        crossed_transition = False
-        crossed_trigger_boundary = False
-        # Set when the row budget, rather than the end of the log, ended this read.
-        # It is the one proof a reader has that work remains for *this* table, so
-        # it is what the backlog rank is built from.
-        row_budget_reached = False
         # Delete handling on the upsert channel follows the destination. A keyed table's
         # upsert view merges every row it receives, so its DELETEs are skipped here and
         # applied only through the separate delete channel (``deletes=True``). An append
@@ -1252,7 +1228,39 @@ class _StreamMixin:
             and self._append_only_table(shape_table, options)
             and self._append_delete_tombstones(options)
         )
-        for tx in recovered:
+        # Judge only the in-memory prefix ahead of the first active spilled transaction
+        # (and stop_lsn); spilled pages are judged lazily only when this batch consumes them.
+        copy = checkpoint.get("incremental")
+        recovered, marks, lazy_spilled_at = self._judge_stream_prefix(
+            table,
+            shape_table,
+            checkpoint,
+            copy,
+            options,
+            _recover(committed, checkpoint),
+            reached,
+            stop_lsn,
+            deletes,
+            tombstones,
+        )
+        output: list[dict[str, Any]] = []
+        end = dict(start)
+        end["pipeline_scope"] = pipeline_scope
+        if projection_schema_transition:
+            # A metadata-only poll still has to commit the successor schema so
+            # Spark can evolve the target before the next batch.  Keep every
+            # positional field unchanged: schema discovery is not evidence that
+            # CDC reached a newer LSN.
+            end["schema_id"] = capture_schema_id
+            end["schema_fingerprint"] = _schema_fingerprint(capture_table)
+        consumed = 0
+        crossed_transition = False
+        crossed_trigger_boundary = False
+        # Set when the row budget, rather than the end of the log, ended this read.
+        # It is the one proof a reader has that work remains for *this* table, so
+        # it is what the backlog rank is built from.
+        row_budget_reached = False
+        for index, tx in enumerate(recovered):
             if transition_lsn is not None and tx.commit_lsn > transition_lsn:
                 if tx.begin_lsn < transition_lsn:
                     # 285: Transaction {} spans schema transition LSN {} for '{}'; keep source
@@ -1263,24 +1271,18 @@ class _StreamMixin:
             if stop_lsn is not None and tx.commit_lsn > stop_lsn:
                 crossed_trigger_boundary = True
                 break
-            spilled = [part for part in tx.spilled if _record_matches(part, shape_table)]
-            if spilled:
-                self._note_spilled_runs(spilled, tx, deletes)
-            if deletes:
-                # The delete channel shapes nothing from a run of inserts: it skips its pages.
-                spilled = [
-                    part
-                    for part in spilled
-                    if part.get("ops") is None or _SPILL_DELETE_OPS.intersection(part["ops"])
-                ]
-            elif not tombstones:
-                # Nor does an upsert channel without tombstones from a run of DELETEs. A
-                # TRUNCATE is not a DELETE, so it still reaches the shaping that rejects it.
-                spilled = [part for part in spilled if part.get("ops") != ["DELETE"]]
+            matching, spilled = _channel_spilled_parts(tx, shape_table, deletes, tombstones)
+            if matching:
+                self._note_spilled_runs(matching, tx, deletes)
             if spilled and output:
                 # A spilled transaction is a batch of its own: it waits for the next one.
                 row_budget_reached = True
                 break
+            if spilled and index >= lazy_spilled_at:
+                tx, marks = self._judge_one_spilled_tx(
+                    table, checkpoint, copy, options, recovered, index, reached, stop_lsn, marks
+                )
+                _, spilled = _channel_spilled_parts(tx, shape_table, deletes, tombstones)
             projected = _project_transaction(
                 tx,
                 shape_table,

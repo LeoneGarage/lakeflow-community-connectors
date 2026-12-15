@@ -86,6 +86,7 @@ class _SpilledRows:
                 )
                 for part in self.parts
                 for page in range(part["pages"])
+                if (part.get("judged") or {}).get(str(page)) != "all"
             )
         return next(self._rows)
 
@@ -105,6 +106,7 @@ class _SpilledRows:
             }
             for part in self.parts
             for page in range(part["pages"])
+            if (part.get("judged") or {}).get(str(page)) != "all"
         ]
 
 

@@ -879,7 +879,18 @@ class _IndexScanMixin:
         return boundary
 
     # pylint: disable-next=too-many-locals,too-many-statements
-    def _drop_scanned_changes(self, table, checkpoint, options, transactions, reached=None):
+    def _drop_scanned_changes(
+        self,
+        table,
+        checkpoint,
+        options,
+        transactions,
+        reached=None,
+        *,
+        bound=None,
+        judge_spilled: bool = True,
+        all_transactions=None,
+    ):
         # Docstring: ``transactions`` without the changes a keyless table's index-ordered
         # snapshot already holds (see _index_scan_snapshot).
         #
@@ -962,7 +973,8 @@ class _IndexScanMixin:
         # A poll that went idle past the scan's end with nothing at or below it has seen the
         # last change the scan could hold: a quiet table's offset stays where it is, and
         # would name the snapshot's update for good.
-        past = (reached or 0) > end and all(tx.commit_lsn > end for tx in transactions)
+        full = transactions if all_transactions is None else all_transactions
+        past = (reached or 0) > end and all(tx.commit_lsn > end for tx in full)
         live[table.identity] = None if past else (scope, schema_id, end)
 
         def present(row):
@@ -1062,7 +1074,7 @@ class _IndexScanMixin:
         kept = []
         checked = (*keys, *(moved["keys"] if relocated else ()), *table.primary_keys)
         for tx in transactions:
-            if tx.commit_lsn > end:
+            if tx.commit_lsn > end or (bound is not None and tx.commit_lsn > bound):
                 kept.append(tx)
                 continue
             # The follower refuses such a change too, but one it never read (after an
@@ -1080,7 +1092,7 @@ class _IndexScanMixin:
                 if judged is not None:
                     records.append(judged)
             spilled = tx.spilled
-            if any(_record_matches(part, table) for part in tx.spilled):
+            if judge_spilled and any(_record_matches(part, table) for part in tx.spilled):
                 # A spilled transaction's changes are on its staged pages: judged page by
                 # page, in log order as these are.
                 spilled = _judge_spilled_pages(
@@ -1091,7 +1103,7 @@ class _IndexScanMixin:
                     lambda record, tx=tx: decide(tx, record),
                     lambda page: _refuse_altered_changes(page, checked, table, self.options),
                 )
-                changed = True
+                changed = changed or spilled != tx.spilled
             kept.append(replace(tx, records=tuple(records), spilled=spilled) if changed else tx)
         return kept
 

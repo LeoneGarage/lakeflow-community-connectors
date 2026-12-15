@@ -134,20 +134,13 @@ class IndexScanContractTests(LakeflowContractCase):
             records = list(tx.records)
             for part in tx.spilled:
                 for page in range(part["pages"]):
-                    judged = (part.get("judged") or {}).get(str(page)) or {}
-                    actions = {
-                        int(lsn): action
-                        for action in informix_module._JUDGED_ACTIONS
-                        for lsn in judged.get(action, ())
-                    }
-                    for record in informix_module._spilled_page_records(
+                    judged = (part.get("judged") or {}).get(str(page))
+                    if judged == "all":
+                        continue
+                    page_records = informix_module._spilled_page_records(
                         connector._stream_staged_page_for, part, page, tx.tx_id, tx.begin_lsn
-                    ):
-                        record = informix_module._judged_record(
-                            record, actions.get(int(record["lsn"]))
-                        )
-                        if record is not None:
-                            records.append(record)
+                    )
+                    records.extend(informix_module._apply_judged_page(page_records, judged))
             return [{name: value for name, value in r.items() if name != "table"} for r in records]
 
         spilled = 0

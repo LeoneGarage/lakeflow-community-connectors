@@ -13,6 +13,7 @@ from databricks.labs.community_connector.sources.informix.informix_keys import (
     _index_scan_order,
 )
 from databricks.labs.community_connector.sources.informix.informix_options import (
+    _SPILL_DELETE_OPS,
     COMMIT_LSN,
     COMMIT_TIME,
     CURSOR,
@@ -33,7 +34,105 @@ from databricks.labs.community_connector.sources.informix.informix_unload import
 )
 
 
+def _channel_spilled_parts(tx, shape_table, deletes: bool, tombstones: bool):
+    # Docstring: ``(matching, active)`` SPILLED parts of ``tx`` for ``shape_table``.
+    #
+    # ``matching`` names every run belonging to the table (so _note_spilled_runs registers
+    # the channel); ``active`` drops runs whose ops cannot land a row on this channel
+    # (INSERT-only runs on the delete channel, DELETE-only runs without tombstones).
+
+    matching = [part for part in tx.spilled if _record_matches(part, shape_table)]
+    if deletes:
+        active = [
+            part
+            for part in matching
+            if part.get("ops") is None or _SPILL_DELETE_OPS.intersection(part["ops"])
+        ]
+    elif not tombstones:
+        active = [part for part in matching if part.get("ops") != ["DELETE"]]
+    else:
+        active = matching
+    return matching, active
+
+
+def _copy_with_states(copy: dict, states: dict) -> dict:
+    # Docstring: ``copy`` with each window's judged key states replaced by ``states``.
+
+    windows = [
+        [*window[:5], states[window[0]]] if states.get(window[0]) else window[:5]
+        for window in copy["windows"]
+    ]
+    return {**copy, "windows": windows}
+
+
 class _CopyJudgeMixin:
+    def _judge_stream_prefix(
+        self,
+        table,
+        shape_table,
+        checkpoint,
+        copy,
+        options,
+        recovered,
+        reached,
+        stop_lsn,
+        deletes: bool,
+        tombstones: bool,
+    ):
+        # Docstring: Judge only the in-memory prefix of ``recovered`` ahead of the first
+        # active spilled transaction (or ``stop_lsn``), deferring spilled-page Volume reads
+        # until the consumption loop actually consumes a spilled transaction.
+
+        prefix_end = len(recovered)
+        for index, tx in enumerate(recovered):
+            if stop_lsn is not None and tx.commit_lsn > stop_lsn:
+                prefix_end = index
+                break
+            _, active = _channel_spilled_parts(tx, shape_table, deletes, tombstones)
+            if active:
+                prefix_end = index
+                break
+        prefix = self._drop_scanned_changes(
+            table,
+            checkpoint,
+            options,
+            recovered[:prefix_end],
+            reached,
+            bound=stop_lsn,
+            judge_spilled=False,
+            all_transactions=recovered,
+        )
+        marks = None
+        if not deletes and isinstance(copy, dict) and copy.get("exact"):
+            prefix, marks = self._judge_copied_changes(table, copy, options, prefix, stop_lsn)
+        return [*prefix, *recovered[prefix_end:]], marks, prefix_end
+
+    def _judge_one_spilled_tx(
+        self, table, checkpoint, copy, options, recovered, index: int, reached, stop_lsn, marks
+    ):
+        # Docstring: Lazily judge ``recovered[index]``, the spilled transaction the batch is
+        # about to consume, updating ``marks`` for ``index + 1``.
+        #
+        # The batch consumed every transaction before it, so ``marks[index]`` holds what the
+        # prefix left the copy's windows. The scan's state is read over all of ``recovered``,
+        # as the prefix's call read it.
+
+        (tx,) = self._drop_scanned_changes(
+            table,
+            checkpoint,
+            options,
+            [recovered[index]],
+            reached,
+            bound=stop_lsn,
+            judge_spilled=True,
+            all_transactions=recovered,
+        )
+        if marks is not None and isinstance(copy, dict) and copy.get("exact"):
+            seeded = _copy_with_states(copy, marks[index])
+            (tx,), tx_marks = self._judge_copied_changes(table, seeded, options, [tx], stop_lsn)
+            marks = [*marks[: index + 1], tx_marks[1]]
+        return tx, marks
+
     def _judge_copied_changes(self, table, copy, options, transactions, bound):
         # Docstring: _drop_copied_changes over the transactions a batch can take, those that
         # committed at or below its ``bound``; the rest follow unjudged, for the batch to stop
@@ -193,7 +292,7 @@ class _CopyJudgeMixin:
                     lambda record, tx=tx: decide(tx, record),
                     lambda page: _refuse_altered_changes(page, keys, table, self.options),
                 )
-                changed = True
+                changed = changed or spilled != tx.spilled
             kept.append(replace(tx, records=tuple(records), spilled=spilled) if changed else tx)
             marks.append(states)
         return kept, marks
