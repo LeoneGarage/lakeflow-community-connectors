@@ -27,7 +27,9 @@ from databricks.labs.community_connector.sources.informix.informix_bridge_sessio
     _BridgeSessionMixin,
 )
 from databricks.labs.community_connector.sources.informix.informix_frontier import (
+    _LOG_PAGE_SIZE,
     _NON_DATA_FRONTIER_OPS,
+    _UNBUFFERED_COMMITS_OPTION,
     CdcReadResult,
     _note_frontier_hold,
     _prepare_frontiers,
@@ -189,7 +191,7 @@ class PurePythonInformixBridge(
         # What a frontier sample's margin rests on (_commits_reach_disk): whether the
         # connection vouches that no session buffers the database's commits, and the name
         # sysdatabases holds the database under.
-        self._frontier_unbuffered_commits = _option_bool(options, "cdc.unbuffered.commits", False)
+        self._frontier_unbuffered_commits = _option_bool(options, _UNBUFFERED_COMMITS_OPTION, False)
         self._frontier_database_name = _sysmaster_database_name(self.config["database"])
         # Reentrant: release_connection reads the backlog hint's log position under it, and
         # in an ANSI database a session broken under that read's COMMIT WORK resets the
@@ -777,6 +779,9 @@ class PurePythonInformixBridge(
                 start_lsn,
                 safe_restart,
                 pre_frontier,
+                page_bytes=int(
+                    getattr(self, "_frontier_log_page_bytes", _LOG_PAGE_SIZE) or _LOG_PAGE_SIZE
+                ),
             )
             # A poll that reached cdc.max.records with every transaction complete stops on
             # purpose, so its last cdc.read.bytes read can end inside the next record. Like a

@@ -17,10 +17,12 @@ from databricks.labs.community_connector.sources.informix.informix_bridge import
     PurePythonInformixBridge,
 )
 from databricks.labs.community_connector.sources.informix.informix_frontier import (
+    _UNBUFFERED_COMMITS_OPTION,
     _cap_restart,
     _capped_idle_offset,
     _checkpoint_frontier_tuple,
     _direct_stream_read,
+    _shard_key_namespace,
     _shared_view_floors,
     _with_frontier,
 )
@@ -850,22 +852,16 @@ class _StreamMixin:
         # flow of the same database through a connection with others got the leader's. And
         # by the user it captures as, so no flow reads through another user's session.
         key = (
-            self._lakebase_state_namespace()
-            + ":"
-            + hashlib.sha256(
-                repr(
-                    [
-                        self.options.get("user"),
-                        self.options.get(_CDC_SPILL_RECORDS_OPTION),
-                        _null_byte_mode(self.options),
-                        _database_encoding(self.options),
-                        getattr(self, "_snapshot_staging_location", None),
-                        self.options.get("lakebase.project.id"),
-                        self.options.get("lakebase.database"),
-                        _option_bool(self.options, _PROMOTE_UNIQUE_INDEX_OPTION, True),
-                    ]
-                ).encode()
-            ).hexdigest()[:12],
+            _shard_key_namespace(
+                self._lakebase_state_namespace(),
+                self.options,
+                getattr(self, "_snapshot_staging_location", None),
+                _null_byte_mode(self.options),
+                _database_encoding(self.options),
+                _option_bool(self.options, _PROMOTE_UNIQUE_INDEX_OPTION, True),
+                _option_bool(self.options, _UNBUFFERED_COMMITS_OPTION, False),
+                _CDC_SPILL_RECORDS_OPTION,
+            ),
             pipeline_scope,
             channel,
             shard_id,

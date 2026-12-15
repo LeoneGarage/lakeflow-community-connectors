@@ -32,6 +32,10 @@ export INFORMIXSERVER=${INFORMIXSERVER:-informix}
 export PATH="$INFORMIXDIR/bin:$PATH"
 
 workers=${CONCURRENT_CDC_WORKERS:-3}
+if ! [[ "$workers" =~ ^[1-9]$ ]]; then
+    echo "CONCURRENT_CDC_WORKERS must be an integer between 1 and 9 (got '$workers')" >&2
+    exit 1
+fi
 duration_minutes=${CONCURRENT_CDC_DURATION_MINUTES:-30}
 dbaccess_command=${CONCURRENT_CDC_DBACCESS:-dbaccess testdb -}
 lock_dir=${CONCURRENT_CDC_LOCK_DIR:-/tmp/informix-concurrent-cdc-workload.lock}
@@ -143,9 +147,10 @@ worker() {
     # Each transaction is one session, fed statement by statement through a FIFO from this
     # shell, so the pauses fall inside the transaction and the ids it records stay here. A
     # session that ended early fails the writes that follow instead of ending the worker.
-    local fifo
+    local fifo db_pid
     fifo=$(mktemp -u "/tmp/concurrent-cdc-worker-$w.XXXXXX")
     mkfifo "$fifo" || return 1
+    trap 'rm -f "$fifo"' RETURN
     trap '' PIPE
     local count=0
     while [ $(($(date +%s) + longest_seconds + 10)) -lt "$ends_at" ]; do
@@ -155,8 +160,14 @@ worker() {
         table=${captured[RANDOM % ${#captured[@]}]}
         other=${keyed[RANDOM % ${#keyed[@]}]}
         kind=$((RANDOM % 20))
-        $dbaccess_command <"$fifo" >/dev/null 2>&1 &
+        # Open the FIFO read-write first so opening the write FD never deadlocks if
+        # dbaccess exits before opening its read end, then drop the dummy read-write FD so
+        # closing FD 3 delivers EOF to dbaccess and an early child exit surfaces as EPIPE.
+        exec 4<>"$fifo"
+        $dbaccess_command <"$fifo" 4>&- >/dev/null 2>&1 &
+        db_pid=$!
         exec 3>"$fifo"
+        exec 4>&-
         {
             echo "SET LOCK MODE TO WAIT 30;"
             echo "BEGIN WORK;"
@@ -210,7 +221,7 @@ worker() {
         fi
         echo "COMMIT WORK;" >&3
         exec 3>&-
-        wait
+        wait "$db_pid"
         echo "$(date -u +%H:%M:%S) worker $w transaction $n kind $kind"
         if [ $((RANDOM % 15)) -eq 0 ]; then
             # A quiet stretch.

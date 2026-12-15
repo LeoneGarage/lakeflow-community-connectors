@@ -17,10 +17,13 @@ from databricks.labs.community_connector.sources.informix.informix_bridge import
 from databricks.labs.community_connector.sources.informix.informix_frontier import (
     FrontierSample,
     _advance_lsn_by_bytes,
+    _advance_lsn_by_pages,
     _frontier_covered_stats,
     _frontier_from_offset,
     _frontier_from_wire,
+    _lsn_gap_description,
     _prepare_frontiers,
+    _query_min_log_size_pages,
     _resolve_safe_restart,
     _sample_bridge_frontier,
     _with_frontier,
@@ -30,7 +33,10 @@ from databricks.labs.community_connector.sources.informix.informix_shards import
     _run_shared_cdc_shard,
     _SharedCdcShard,
 )
-from databricks.labs.community_connector.sources.informix.sqli_codec import SqliProtocolError
+from databricks.labs.community_connector.sources.informix.sqli_codec import (
+    SqliProtocolError,
+    SqliTransportError,
+)
 from informix_test_support import (
     FakeBridge,
     LakeflowContractCase,
@@ -242,6 +248,11 @@ class _SimulatorTransport:
                         "size": self.sim.LOG_SIZE_PAGES,
                         "utc_now": self.sim.utc_now,
                     }
+                ]
+            if "min(size)" in lower:
+                self.sim.query_log.append("syslogs_min_size")
+                return [
+                    {"min_size": getattr(self.sim, "min_log_size_pages", self.sim.LOG_SIZE_PAGES)}
                 ]
             if "min(" in lower:
                 self.sim.query_log.append("syslogs_min")
@@ -681,31 +692,214 @@ class FrontierMarginTests(LakeflowContractCase):
             expected = sample.safe_lsn if moves else start
             self.assertEqual(bridge.last_safe_restart, expected, vouched)
 
-    def test_a_bound_written_without_its_margin_is_widened_once(self):
-        # Offsets written before the margin was counted in the log's own pages bound a
-        # pending sample by 3 x LOGBUFF in 4 KB pages, half the buffers on a log of 2 KB
-        # pages. That bound lies the margin and at least a page past safe_lsn, so adding
-        # the gap again covers the buffers in any page size.
+    def test_a_bound_written_without_its_margin_is_widened_once_with_log_rollover(self):
+        # Legacy offsets lacking frontier_pages (or with a stale/malformed frontier_pages)
+        # are widened inside _prepare_frontiers using the live log's page size and file size
+        # rather than raw LSN subtraction (which failed open at log rollover and wildly
+        # overshot across log files).
         base = _stream_offset(100)
+        # 1. Near end of 25,000-page log 604 on a 2 KB buffered log (margin=1536 -> add 768):
+        # 24,968 + 768 wraps cleanly into log 605 page 736 (NOT 604:page 25,736!).
+        safe_604 = (604 << 32) | (24200 << 12)
+        upper_604 = (604 << 32) | (24968 << 12)
         carried = _frontier_from_offset(
-            {**base, "frontier_begin": "1000", "frontier_until": "1800"}
+            {**base, "frontier_begin": str(safe_604), "frontier_until": str(upper_604)}
         )
-        self.assertEqual(
-            (carried.safe_lsn, carried.upper_lsn, carried.margin_pages), (1000, 2600, 0)
+        self.assertIsNone(carried.margin_pages)
+        pre = FrontierSample(
+            safe_lsn=(605 << 32) | (10 << 12),
+            upper_lsn=(605 << 32) | (1546 << 12),
+            margin_pages=1536,
         )
-        # Written back, it names its margin and bound, so it isn't widened again.
-        self.assertEqual(_frontier_from_offset(_with_frontier(base, carried)), carried)
-        # A version that doesn't write the margin replaces the bound beside it and keeps the
-        # field: it then names another bound, and the new one is widened.
+        bridge_2k = types.SimpleNamespace(
+            _frontier_log_page_bytes=2048, _frontier_min_log_size_pages=25000
+        )
+        widened, _ = _prepare_frontiers(carried, pre, bridge_2k)
+        self.assertEqual(widened.upper_lsn, (605 << 32) | (736 << 12))
+        self.assertEqual(widened.margin_pages, 0)
+
+        # Written back, frontier_pages="0@safe@widened" prevents any second widening.
+        reloaded = _frontier_from_offset(_with_frontier(base, widened))
+        self.assertEqual(reloaded, widened)
+        widened_again, _ = _prepare_frontiers(reloaded, pre, bridge_2k)
+        self.assertEqual(widened_again, widened)
+
+        # 2. Across log files (safe in 602, upper in 604): adds only 768 pages to 604,
+        # never jumping two entire log files into 606!
+        cross = _frontier_from_offset(
+            {
+                **base,
+                "frontier_begin": str((602 << 32) | (100 << 12)),
+                "frontier_until": str((604 << 32) | (200 << 12)),
+            }
+        )
+        cross_widened, _ = _prepare_frontiers(cross, pre, bridge_2k)
+        self.assertEqual(cross_widened.upper_lsn, (604 << 32) | (968 << 12))
+
+        # 3. Replaced or malformed frontier_pages resets margin_pages to None -> widened once.
         replaced = {
-            **_with_frontier(base, carried),
-            "frontier_begin": "1500",
-            "frontier_until": "2000",
+            **_with_frontier(base, widened),
+            "frontier_begin": str((604 << 32) | (100 << 12)),
+            "frontier_until": str((604 << 32) | (200 << 12)),
         }
-        self.assertEqual(_frontier_from_offset(replaced).upper_lsn, 2500)
+        self.assertIsNone(_frontier_from_offset(replaced).margin_pages)
         for malformed in ("1536", "x@1500@2000", "1@1500@2000@1", 1536):
-            widened = _frontier_from_offset({**replaced, "frontier_pages": malformed})
-            self.assertEqual(widened.upper_lsn, 2500, malformed)
+            self.assertIsNone(
+                _frontier_from_offset({**replaced, "frontier_pages": malformed}).margin_pages,
+                malformed,
+            )
+
+        # 4. On a 4 KB log or 1-page unbuffered margin, legacy bound needs 0 extra pages.
+        bridge_4k = types.SimpleNamespace(
+            _frontier_log_page_bytes=4096, _frontier_min_log_size_pages=25000
+        )
+        pre_4k = FrontierSample(safe_lsn=1, upper_lsn=2, margin_pages=768)
+        kept_4k, _ = _prepare_frontiers(carried, pre_4k, bridge_4k)
+        self.assertEqual((kept_4k.upper_lsn, kept_4k.margin_pages), (upper_604, 0))
+
+        # 5. Without a live pre_frontier (log sizes unknown), legacy un-margined bound fails closed.
+        self.assertEqual(_prepare_frontiers(carried, None, bridge_2k), [])
+
+        # 6. Legacy bound in a smaller earlier log file (5,000 pages) while current log is
+        # 32,768 pages: queries server MIN(size) (5,000) and wraps 604:4900 + 768 -> 605:668!
+        sim_mixed, bridge_mixed = self._bridge(page_bytes=2048)
+        sim_mixed.LOG_SIZE_PAGES = 32768
+        sim_mixed.min_log_size_pages = 5000
+        sim_mixed.uniqid = 605
+        sim_mixed.offset = 100 * sim_mixed.PAGE
+        pre_mixed = _sample_bridge_frontier(bridge_mixed)
+        legacy_small = _frontier_from_offset(
+            {
+                **base,
+                "frontier_begin": str((604 << 32) | (4000 << 12)),
+                "frontier_until": str((604 << 32) | (4900 << 12)),
+            }
+        )
+        widened_mixed, _ = _prepare_frontiers(legacy_small, pre_mixed, bridge_mixed)
+        self.assertEqual(widened_mixed.upper_lsn, (605 << 32) | (668 << 12))
+
+        # 7. When MIN(size) is unknown (0), legacy widening fails closed instead of leaving
+        # an un-wrapped LSN in log 604.
+        bridge_no_size = types.SimpleNamespace(
+            _frontier_log_page_bytes=2048, _frontier_min_log_size_pages=0
+        )
+        self.assertEqual(_prepare_frontiers(legacy_small, pre, bridge_no_size), [pre])
+
+    def test_mixed_log_file_sizes_wrap_using_smallest_log_size(self):
+        # Log 604 has 5000 pages (1 page left), log 605 has 1000 pages, extra = 1536:
+        # must wrap past 605 into 606:page 535, not stay at 605:page 1535!
+        wrapped = _advance_lsn_by_pages(604, 4999, 5000, 1536, next_size_pages=1000)
+        self.assertEqual(wrapped >> 32, 606)
+        self.assertEqual((wrapped & 0xFFFFFFFF) >> 12, 535)
+
+    def test_transient_probe_error_retries_and_does_not_permanently_cache_fallback(self):
+        # A transient transport drop on the first sysmaster probe must retry once and never
+        # permanently cache _frontier_database_unbuffered=False or log warning 522.
+        sim, bridge = self._bridge(page_bytes=2048, unbuffered_commits=True, buffered=False)
+        failures = {"sysdatabases": 1}
+        orig_execute = bridge.transport.execute
+
+        def flaky_execute(sql, parameters=()):
+            if "sysdatabases" in sql.lower() and failures["sysdatabases"] > 0:
+                failures["sysdatabases"] -= 1
+                raise SqliTransportError("transient reset")
+            return orig_execute(sql, parameters)
+
+        bridge.transport.execute = flaky_execute
+        # First call hits 1 transient error, reconnects via _ensure_connected (restoring
+        # working transport), and succeeds with 1-page margin and zero warnings!
+        with self.assertNoLogs(informix_modules.LOGGER, level="WARNING"):
+            sample = _sample_bridge_frontier(bridge)
+        self.assertEqual(sample.margin_pages, 1)
+        self.assertTrue(bridge._frontier_database_unbuffered)
+
+        # If BOTH attempts fail transiently, fallback is used for this read ONLY (not cached).
+        sim2, bridge2 = self._bridge(page_bytes=2048, unbuffered_commits=True, buffered=False)
+        always_drop = mock.Mock(side_effect=OSError("network blip"))
+        bridge2._ensure_connected = lambda: None
+        bridge2.reset_transport = lambda: None
+        bridge2.transport.execute = always_drop
+        with self.assertNoLogs(informix_modules.LOGGER, level="WARNING"):
+            self.assertEqual(informix_module._frontier_margin_pages(bridge2), 6144)
+        self.assertIsNone(getattr(bridge2, "_frontier_database_unbuffered", None))
+        self.assertIsNone(getattr(bridge2, "_frontier_logbuff_bytes", None))
+        self.assertIsNone(getattr(bridge2, "_frontier_log_page_bytes", None))
+
+    def test_shard_key_separates_cdc_unbuffered_commits_modes(self):
+        # Two connections differing only in cdc.unbuffered.commits must not share a shard.
+        c_safe = self.connector(
+            FakeBridge(), shared_cdc=True, **{"cdc.unbuffered.commits": "false"}
+        )
+        c_unbuf = self.connector(
+            FakeBridge(), shared_cdc=True, **{"cdc.unbuffered.commits": "true"}
+        )
+        table = c_safe._table("app.orders", {})
+        cp = _stream_offset(100)
+        seen_keys: list[tuple] = []
+
+        def record_key(key, *args, **kwargs):
+            seen_keys.append(key)
+            return None
+
+        with mock.patch.object(informix_module, "_host_shard_poll", side_effect=record_key):
+            c_safe._shared_cdc_snapshot(table, cp, {}, False, c_safe._pipeline_scope())
+            c_unbuf._shared_cdc_snapshot(table, cp, {}, False, c_unbuf._pipeline_scope())
+        self.assertEqual(len(seen_keys), 2)
+        self.assertNotEqual(seen_keys[0], seen_keys[1])
+
+    def test_the_smallest_log_size_is_read_again_once_the_current_log_changes(self):
+        # Log files can be added or dropped while a pipeline runs: a size kept for good would
+        # miss a smaller file added later, so it is read again after each log switch, and so
+        # is one that could not be read.
+        sizes = [5000, 1000]
+        calls = []
+
+        class Transport:
+            def execute(self, sql, parameters=()):
+                calls.append(sql)
+                return [{"min_size": sizes[len(calls) - 1]}]
+
+        bridge = types.SimpleNamespace(transport=Transport(), _frontier_current_uniqid=604)
+        self.assertEqual(_query_min_log_size_pages(bridge), 5000)
+        self.assertEqual(_query_min_log_size_pages(bridge), 5000)
+        self.assertEqual(len(calls), 1)
+        bridge._frontier_current_uniqid = 605
+        self.assertEqual(_query_min_log_size_pages(bridge), 1000)
+        self.assertEqual(len(calls), 2)
+
+        class Refusing:
+            def execute(self, sql, parameters=()):
+                calls.append(sql)
+                raise SqliProtocolError("SQL error -272: no SELECT permission on syslogs")
+
+        refused = types.SimpleNamespace(
+            transport=Refusing(),
+            _frontier_current_uniqid=604,
+            reset_transport=lambda: None,
+            _ensure_connected=lambda: None,
+        )
+        calls.clear()
+        self.assertEqual(_query_min_log_size_pages(refused), 0)
+        self.assertEqual(_query_min_log_size_pages(refused), 0)
+        self.assertEqual(len(calls), 1)
+        refused._frontier_current_uniqid = 605
+        self.assertEqual(_query_min_log_size_pages(refused), 0)
+        self.assertEqual(len(calls), 2)
+
+    def test_lsn_gap_description_uses_actual_log_page_bytes(self):
+        lo = (604 << 32) | (10 << 12)
+        hi = (604 << 32) | (20 << 12)
+        self.assertEqual(_lsn_gap_description(hi, lo, page_bytes=2048), (20480, "20480 bytes"))
+        self.assertEqual(_lsn_gap_description(hi, lo, page_bytes=4096), (40960, "40960 bytes"))
+        # Even when commits reach disk (1-page margin, no upfront syslogfil query), an open
+        # tx holding safe_lsn back resolves the log's 2 KB page size for accurate gap bytes.
+        sim, bridge = self._bridge(page_bytes=2048, ansi=True)
+        tx = sim.begin_tx()
+        sim.write_uncaptured(tx, size=10 * sim.PAGE)
+        sample = _sample_bridge_frontier(bridge)
+        self.assertIsNotNone(sample.oldest_open)
+        self.assertEqual(bridge._frontier_log_page_bytes, 2048)
+        self.assertEqual(sample.oldest_open[3], 10 * 2048)
 
     def test_a_carried_sample_keeps_its_margin_when_its_time_is_dropped(self):
         carried = FrontierSample(1000, 2000, utc_time=500, margin_pages=1)

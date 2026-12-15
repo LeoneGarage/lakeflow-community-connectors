@@ -28,6 +28,9 @@ from databricks.labs.community_connector.sources.informix.informix_bridge import
 from databricks.labs.community_connector.sources.informix.informix_deletes import (
     _DeleteChannelMixin,
 )
+from databricks.labs.community_connector.sources.informix.informix_frontier import (
+    _UNBUFFERED_COMMITS_OPTION,
+)
 from databricks.labs.community_connector.sources.informix.informix_host_sharing import (
     _client_encoding,
     _database_encoding,
@@ -341,7 +344,7 @@ class InformixLakeflowConnect(  # pylint: disable=too-many-ancestors
         # Read when the first connection is made, deep inside a read: checked here instead.
         _option_bool(options, "encrypt", True)
         _option_bool(options, "redirect.enabled", False)
-        _option_bool(options, "cdc.unbuffered.commits", False)
+        _option_bool(options, _UNBUFFERED_COMMITS_OPTION, False)
         _database_encoding(options)
         _client_encoding(options)
         if str(options.get("authentication.mode", "password")).lower() not in {"password", "pam"}:
