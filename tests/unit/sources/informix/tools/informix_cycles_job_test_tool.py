@@ -69,23 +69,24 @@
 # reaches anything new. Seen 2026-12-15 with the concurrent workload: 11 of 12 sessions had
 # returned records, each up to the last commit bronze held for its tables, and the engine
 # restart delivered the rest. The cycle's final update is checked first, as soon as the targets
-# differ: a stall there restarts the engine before the extra run, which then reads what the
-# stall held back and whose compare gives the verdict. Otherwise the extra run's update is
-# checked once its targets still differ, as below. Seen on 2026-12-11 and 12-12: the reader
-# stopped at the workload's tail in almost every cycle, and an update started after it had
-# ended got nothing. Most stalls also show every session at the one same count of log records
-# examined, the reader having read nothing in between; on 2026-12-11 the counts differed
-# (cycle 4: 24 sessions at one activation position, three counts) and the engine restart
-# still cleared it, so the counts are recorded but not required. Either restart is of the
-# Informix engine inside the container (testdb stays and no workload starts). After one the
-# extra run finds, one more triggered update of each pipeline runs and the targets are
-# compared again. The verdict comes from the compare after the restart: still differing,
-# the cycle is a MISMATCH and cancels the cycles after it, as above, and its result says
-# the engine was restarted. A connector that lost changes can look the same, its sessions
-# finding nothing past a checkpoint beyond them; the restart does not bring them back, so
-# its cycle still ends MISMATCH, after a restart. A connector that stopped short shows no
-# stall, as its sessions read on and the next update writes rows. restart_on_stall=false
-# records a stall and does not restart.
+# differ; otherwise the extra run's update is checked once its targets still differ. Seen on
+# 2026-12-11 and 12-12: the reader stopped at the workload's tail in almost every cycle, and an
+# update started after it had ended got nothing. Most stalls also show every session at the
+# one same count of log records examined, the reader having read nothing in between; on
+# 2026-12-11 the counts differed (cycle 4: 24 sessions at one activation position, three
+# counts) and the engine restart still cleared it, so the counts are recorded but not
+# required. A stall is met with the least that may release it, each step then compared, the
+# first that leaves the targets equal named in the result as what released it: the extra run
+# alone (a reader that only lagged); then a no-op update of one row of NUDGE_TABLE and one
+# more triggered update of each pipeline (on 2026-10-24 one new captured change released a
+# held-back tail of a quiet log, which the workload's end leaves); then the engine restart
+# inside the container (testdb stays and no workload starts) and one more triggered update.
+# The verdict comes from the last compare: still differing, the cycle is a MISMATCH and
+# cancels the cycles after it, as above. A connector that lost changes can look the same, its
+# sessions finding nothing past a checkpoint beyond them; nothing here brings them back, so
+# its cycle still ends MISMATCH. A connector that stopped short shows no stall, as its
+# sessions read on and the next update writes rows. restart_on_stall=false takes every step
+# but the restart.
 #
 # A cycle that still differs without a stall is checked for stuck reads in bronze's last
 # update (the extra run's, else the cycle's last): tables whose reads ended where the update
@@ -643,6 +644,23 @@ timeout 60 onmode -kuy; echo "__ONMODE=$?"
 oninit -w 300 </dev/null; echo "__ONINIT=$?"
 onstat - | sed -n 2p
 """
+# A captured, keyed table the NewHealth workload already updates in place (sect_no=sect_no):
+# an update of one of its rows to itself is a new captured change that leaves every target as
+# it was. Informix refuses a subquery on the table an UPDATE changes, so its key is unloaded.
+NUDGE_TABLE = "tw241_ovhc"
+NUDGE = rf"""
+export APP_VENDOR_DIR=ibm
+. /opt/ibm/scripts/informix_inf.env
+f=/tmp/informix-cycles-nudge.unl
+rm -f $f
+echo "UNLOAD TO '$f' SELECT FIRST 1 agt_no, sect_no FROM {NUDGE_TABLE} ORDER BY 1, 2;" | \
+    dbaccess testdb - >/dev/null 2>&1
+key=$(head -n 1 $f 2>/dev/null); agt=${{key%%|*}}; rest=${{key#*|}}; sect=${{rest%%|*}}
+if [ -z "$agt" ] || [ -z "$sect" ]; then echo "__NUDGE=none"; exit 0; fi
+echo "UPDATE {NUDGE_TABLE} SET sect_no = sect_no WHERE agt_no = $agt AND sect_no = $sect;" | \
+    dbaccess testdb - 2>&1 | grep -i -E "row\(s\) updated|error|^ *-?[0-9]+:"
+echo "__NUDGE=agt_no $agt, sect_no $sect"
+"""
 EXAMINED = "Total number records examined"
 RETURNED = "Last Sequence Number returned to client"
 ACTIVATE = "Activate Sequence Number"
@@ -870,6 +888,18 @@ def restart_engine(cycle):
     event(cycle, "restart", f"engine back: {online.splitlines()[-1][:200]}")
 
 
+def nudge_log(cycle):
+    # A no-op update of one row of NUDGE_TABLE (see the top): the new captured change a stall
+    # that only holds back a quiet log's tail waits for. Raises when no row could be updated.
+    out = container_shell(NUDGE, 300)
+    found = out.split("__NUDGE=")[-1].strip()
+    if "__NUDGE=" not in out or found == "none" or "updated" not in out.lower():
+        event(cycle, "nudge", f"the no-op update of {NUDGE_TABLE} failed: {out[-600:]}")
+        event(0, "summary", f"run failed in cycle {cycle}: the no-op update failed")
+        raise RuntimeError(f"the no-op update of {NUDGE_TABLE} failed:\n{out[-2000:]}")
+    event(cycle, "nudge", f"updated {NUDGE_TABLE} row {found.splitlines()[0]} to itself")
+
+
 # COMMAND ----------
 # The cycle's steps.
 def save_result(cycle, verdict, first="", extra=False, final="", line="", details=()):
@@ -1049,17 +1079,17 @@ def pipeline_runs(cycle, workload_started):
     return final
 
 
-def extra_run(cycle):
+def extra_run(cycle, label="extra run"):
     # One more triggered update of each pipeline, to its end, sampling the server's CDC
     # sessions while bronze's runs (the stall check's evidence). An update that fails fails
     # the run. The bronze update and what the sample found.
-    event(cycle, "starting", "extra run: starting triggered update")
-    update_id = start_update(cycle, "extra run")
-    event(cycle, "started", f"extra run: started triggered update {update_id}")
-    cdc = watch_cdc(cycle, "extra run", update_id)
-    run_for(cycle, "extra run", update_id, UPDATE_CAP_SECONDS)
-    changes_run(cycle, "extra run")
-    silver_run(cycle, "extra run")
+    event(cycle, "starting", f"{label}: starting triggered update")
+    update_id = start_update(cycle, label)
+    event(cycle, "started", f"{label}: started triggered update {update_id}")
+    cdc = watch_cdc(cycle, label, update_id)
+    run_for(cycle, label, update_id, UPDATE_CAP_SECONDS)
+    changes_run(cycle, label)
+    silver_run(cycle, label)
     return update_id, cdc
 
 
@@ -1213,32 +1243,36 @@ for cycle in range(1, CYCLES + 1):
     stop_all()
     first, counts_ok, compared = compare_targets(cycle)
     final, extra, stall, restart, stuck = first, False, None, False, None
-    extra_id, stall_at = None, None
+    extra_id, stall_at, released_by = None, None, None
     if differ(counts_ok, compared):
-        # A stall the cycle's final update already shows restarts the engine before the
-        # extra run (see the top); the pipelines are stopped.
+        # A stall is met with the least that may release it (see the top); the pipelines
+        # are stopped.
         stall = stall_check(cycle, final_id, final_cdc, "the final run")
         if stall:
             stall_at = "final run"
-            if RESTART_ON_STALL:
-                restart = True
-                restarted.append(cycle)
-                restart_engine(cycle)
         found = f"counts differ: {first}" if compared is None else f"rows differ: {compared[0]}"
-        event(
-            cycle,
-            "counts",
-            found + "; one more triggered run" + (" after the engine restart" if restart else ""),
-        )
+        event(cycle, "counts", found + "; one more triggered run")
         extra = True
         extra_id, cdc = extra_run(cycle)
         stop_all()
         final, counts_ok, compared = compare_targets(cycle, "comparing counts after the extra run")
-        if differ(counts_ok, compared) and not stall:
-            stall = stall_check(cycle, extra_id, cdc)
+        if not differ(counts_ok, compared) and stall:
+            released_by = "the extra run"
+        elif differ(counts_ok, compared):
+            if not stall:
+                stall = stall_check(cycle, extra_id, cdc)
+                if stall:
+                    stall_at = "extra run"
             if stall:
-                stall_at = "extra run"
-                if RESTART_ON_STALL:
+                nudge_log(cycle)
+                extra_run(cycle, "no-op update run")
+                stop_all()
+                final, counts_ok, compared = compare_targets(
+                    cycle, "comparing counts after the no-op update"
+                )
+                if not differ(counts_ok, compared):
+                    released_by = f"a no-op update of {NUDGE_TABLE}"
+                elif RESTART_ON_STALL:
                     restart = True
                     restarted.append(cycle)
                     restart_engine(cycle)
@@ -1247,6 +1281,8 @@ for cycle in range(1, CYCLES + 1):
                     final, counts_ok, compared = compare_targets(
                         cycle, "comparing counts after the engine restart"
                     )
+                    if not differ(counts_ok, compared):
+                        released_by = "the engine restart"
     if compared is None:
         # Counts that differ: the data compare names the rows.
         event(cycle, "data", "comparing data")
@@ -1255,7 +1291,12 @@ for cycle in range(1, CYCLES + 1):
     if stall:
         details = [
             *details,
-            {"cdc_stall": stall, "found_in": stall_at, "engine_restarted": restart},
+            {
+                "cdc_stall": stall,
+                "found_in": stall_at,
+                "engine_restarted": restart,
+                "released_by": released_by,
+            },
         ]
     if not (counts_ok and data_ok) and not stall:
         # Tables bronze's last update ended where it started them while others read on
@@ -1264,8 +1305,6 @@ for cycle in range(1, CYCLES + 1):
     if stuck:
         details = [*details, {"stuck_reads": stuck}]
     resume = RESUME_RESULTS.get(cycle)
-    early_stall = stall_at == "final run"
-    early_restart = early_stall and restart
     if not (counts_ok and data_ok):
         verdict = "STUCK READS" if stuck else "MISMATCH"
     elif resume and resume.startswith("FAIL"):
@@ -1275,21 +1314,13 @@ for cycle in range(1, CYCLES + 1):
         verdict = "MATCH"
     message = (
         f"CYCLE {cycle} {verdict} | first count: {first}"
-        + (" | CDC stall in the final run: engine restarted" if early_restart else "")
-        + (
-            " | CDC stall in the final run (engine not restarted)"
-            if early_stall and not restart
-            else ""
-        )
         + (" | extra triggered run, then" if extra else "")
         + (
-            " | CDC stall: engine restarted, one more triggered run, then"
-            if restart and not early_restart
-            else ""
-        )
-        + (
-            " | CDC stall (engine not restarted)"
-            if stall and not restart and not early_stall
+            f" | CDC stall in the {stall_at}: "
+            + (f"released by {released_by}" if released_by else "not released")
+            + (" (engine restarted)" if restart else "")
+            + ", then"
+            if stall
             else ""
         )
         + (
