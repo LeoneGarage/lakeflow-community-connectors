@@ -42,7 +42,7 @@ from databricks.labs.community_connector.sources.informix.informix_registration 
 )
 
 
-class InformixBridge(Protocol):
+class InformixBridge(Protocol):  # pylint: disable=too-many-public-methods
     # Docstring: Injectable boundary around pure-Python SQLI metadata, snapshots, and CDC.
 
     def list_tables(self) -> list[dict[str, Any]]: ...
@@ -131,6 +131,8 @@ class InformixBridge(Protocol):
         ...
 
     def boundary_lsn(self) -> int: ...
+
+    def frontier_floor(self) -> int: ...
 
     def buffered_logging(self) -> bool: ...
 

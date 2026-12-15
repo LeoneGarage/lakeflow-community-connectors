@@ -45,6 +45,7 @@ PARTS = {
         "informix_scan_progress",
         "informix_index_scan",
         "informix_copy_judge",
+        "informix_snapshot_restart",
         "informix_unl",
         "informix_stream",
         "informix_schema_history",

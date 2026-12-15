@@ -858,7 +858,7 @@ physical table under its current pipeline/update scope. Upsert and delete reader
 use that boundary even when cancellation or retry left their predecessor
 generations different, then independently checkpoint the shared generation.
 
-A CDC poll ends when Informix's log reader goes idle for `cdc.timeout` seconds, which on a busy log can happen before it reaches the end. In a continuous pipeline an idle poll returns no rows and leaves the checkpoint unchanged. A triggered update reads until the log reader has passed the update's high-water boundary: a poll that goes idle short of it, with no transaction open, moves the checkpoint to where the log reader stopped, so the next read carries on from there instead of rescanning, and the update doesn't end early. Incomplete or open transactions never advance the checkpoint past their `BEGIN`. If the restart LSN predates the minimum retained logical log in `sysmaster:syslogs`, continuation fails and the table must be resnapshotted. Every CDC session validates its initial METADATA frame against a fresh catalog layout before decoding later records; another METADATA frame in that session fails immediately and requires a full refresh.
+A CDC poll ends when Informix's log reader goes idle for `cdc.timeout` seconds, which on a busy log can happen before it reaches the end. In a continuous pipeline an idle poll returns no rows and leaves the checkpoint unchanged. A triggered update reads until the log reader has passed the update's high-water boundary: a poll that goes idle short of it, with no transaction open, moves the checkpoint to where the log reader stopped, so the next read carries on from there instead of rescanning, and the update doesn't end early. Incomplete or open transactions never advance the checkpoint past their `BEGIN`. Informix CDC delivers only the transactions that begin at or after the position a session starts at, so the stream after a snapshot starts at or below the `BEGIN` of every transaction open when the snapshot's boundary was taken, read from `sysmaster:systxptab` (a snapshot fails if it can't be read): one begun before the boundary and committed after it reaches the stream, and what committed before the boundary is left to the snapshot. If the restart LSN predates the minimum retained logical log in `sysmaster:syslogs`, continuation fails and the table must be resnapshotted. Every CDC session validates its initial METADATA frame against a fresh catalog layout before decoding later records; another METADATA frame in that session fails immediately and requires a full refresh.
 
 ### Large transactions
 
@@ -2069,6 +2069,16 @@ it, so there would be a gap), as does one above the current LSN. You are respons
 the extract reflecting the table at the boundary (quiesce, or extract-then-ingest);
 the connector does not verify alignment, and producing the `.unl` files (via `UNLOAD`
 or HPL) is outside the connector's scope.
+
+A transaction open when the boundary is captured, begun before it and committed after
+it, is in neither the extract nor the CDC stream, which starts at the boundary: Informix
+CDC delivers only the transactions that begin at or after a session's start. A live
+snapshot starts its stream below every such transaction; an extract's boundary is yours,
+so make sure none is open when you capture it: quiesce writes, or check in the same
+transaction, after capturing the boundary and before the `UNLOAD`, that
+`sysmaster:systxptab` shows no transaction with `logbeg > 0` (one that commits before the
+check is in the extract). A boundary the connector pins itself, with neither
+`snapshot.boundary.lsn` nor a `_manifest.json`, restarts as a live snapshot's does.
 
 #### Reference recipe: extracting `.unl` files and their manifest
 

@@ -1105,7 +1105,8 @@ class _StagingMixin:
             # under the flow's own scope, and the last batch's pages waited for the
             # retention sweep.
             end["staged_scope"] = stage_scope
-        return end
+        # Below every transaction open at its boundary (informix_snapshot_restart).
+        return self._restarted_handover(end, table, stage_scope)
 
     def _incremental_datetime_chunk_exprs(
         self, table: Table, options: dict[str, str]
@@ -1249,7 +1250,7 @@ class _StagingMixin:
                 logged.update(
                     commit_lsn=lsn,
                     change_lsn=lsn,
-                    begin_lsn=lsn,
+                    begin_lsn=str(self._snapshot_restart(table, str(copy["exact"][0]), int(lsn))),
                     tx_id=None,
                     incremental={
                         **copy,
@@ -1326,16 +1327,8 @@ class _StagingMixin:
                 exact=[pipeline_scope, schema_id], chunks=0, windows=[seed], seed=seed
             )
         high_water = int(incremental["boundary_lsn"])
-        seed = _offset(
-            high_water,
-            high_water,
-            high_water,
-            None,
-            "stream",
-            table,
-            schema_id,
-            pipeline_scope,
-            incremental=incremental,
+        seed = self._handover_offset(
+            high_water, table, schema_id, pipeline_scope, incremental=incremental
         )
         # An empty table needs no chunks; behave as a plain stream from here. Not a copy that
         # follows the stream: its bound's window (-1) covers every key of an empty table, as

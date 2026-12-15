@@ -195,8 +195,12 @@ class _ScanProgressMixin:
                     else _SCAN_RESUME_SECONDS,
                 ):
                     why = "it was last written to too long ago"
-                elif self._bridge.minimum_lsn() > int(pointer["initial"]):
-                    # That update's capture began there, and its changes are read again.
+                elif self._bridge.minimum_lsn() > min(
+                    int(pointer["initial"]),
+                    self._snapshot_restart(table, recorded, int(pointer["boundary"])),
+                ):
+                    # That update's capture began there, and its changes are read again from
+                    # below every transaction open at the boundary (informix_snapshot_restart).
                     why = "the log it began in is no longer kept"
                 elif int(pointer["boundary"]) > self._bridge.current_lsn():
                     # Past the log's end: reinitialized since, its positions numbered anew.
@@ -253,9 +257,10 @@ class _ScanProgressMixin:
                     boundary < high_water
                     or head.get("keys") != list(keys)
                     or head.get("descending") != list(descending)
-                    # The changes since the snapshot LSN are read again: they must still be
-                    # there; and the log not reinitialized since, numbered anew below it.
-                    or self._bridge.minimum_lsn() > boundary
+                    # The changes since the snapshot LSN are read again, from its restart:
+                    # they must still be there; and the log not reinitialized since, numbered
+                    # anew below it.
+                    or self._bridge.minimum_lsn() > self._snapshot_restart(table, scope, boundary)
                     or boundary > self._bridge.current_lsn()
                 )
                 else self._recorded_scan_pages(directory)

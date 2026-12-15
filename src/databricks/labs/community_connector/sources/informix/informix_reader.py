@@ -1176,8 +1176,8 @@ class _ReaderMixin:
         except Exception:  # pylint: disable=broad-except
             return None
         lsn = int(end["commit_lsn"])
-        # _staged_snapshot_result pins every LSN of either end at the snapshot boundary.
-        if {int(end["begin_lsn"]), int(end["change_lsn"])} != {lsn}:
+        # _staged_snapshot_result pins either end at the boundary, a stream's restart below.
+        if int(end["change_lsn"]) != lsn:
             return None
         if end.get("tx_id") is not None:
             return None
@@ -1227,7 +1227,7 @@ class _ReaderMixin:
         except Exception:  # pylint: disable=broad-except
             return None
         lsn = int(end["commit_lsn"])
-        if {int(end["begin_lsn"]), int(end["change_lsn"])} != {lsn} or end.get("tx_id") is not None:
+        if int(end["change_lsn"]) != lsn or end.get("tx_id") is not None:
             return None
         scope, schema_id = str(end["pipeline_scope"]), str(end["schema_id"])
         with self._metadata_access():
@@ -1250,11 +1250,10 @@ class _ReaderMixin:
         # adds for the scan is the serve's to add again.
         start = {k: v for k, v in end_offset.items() if k not in ("scan_scope", "scan_schema")}
         start.update(
-            {
-                "phase": "snapshot",
-                "snapshot_lsn": str(lsn),
-                "snapshot": {"last_pk": [], "page_index": 0},
-            }
+            begin_lsn=str(lsn),
+            phase="snapshot",
+            snapshot_lsn=str(lsn),
+            snapshot={"last_pk": [], "page_index": 0},
         )
         return start
 

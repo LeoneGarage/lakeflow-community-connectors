@@ -687,16 +687,7 @@ class _ScanMixin:
                     table, options, pipeline_scope
                 )
             rows = self._serve_unl_snapshot(table, options, snapshot_lsn)
-            return rows, _offset(
-                snapshot_lsn,
-                snapshot_lsn,
-                snapshot_lsn,
-                None,
-                "stream",
-                table,
-                schema_id,
-                pipeline_scope,
-            )
+            return rows, self._handover_offset(snapshot_lsn, table, schema_id, pipeline_scope)
         else:
             consistent_snapshot = getattr(self._bridge, "consistent_snapshot", None)
             if not callable(consistent_snapshot):
@@ -897,6 +888,7 @@ class _ScanMixin:
                     scanned,
                     resume,
                     progress,
+                    pipeline_scope,
                 )
             # None when there is no index to page by, or the scan gave way to this read.
             index_scan = snapshot_lsn is not None
@@ -910,6 +902,8 @@ class _ScanMixin:
             if landed is not None:
                 # The limit counts the rows that land, so the bridge reads with none.
                 page_consumer = _filtered_pages(page_consumer, landed, max_rows)
+            # Sampled before the boundary consistent_snapshot takes and reads at.
+            restart = None if index_scan else self._frontier_restart()
             try:
                 snapshot_lsn, rows = (
                     (snapshot_lsn, [])
@@ -954,6 +948,8 @@ class _ScanMixin:
             if snapshot_lsn < high_water:
                 # 252: Consistent snapshot LSN {} precedes prepared LSN {} for '{}'
                 raise InformixError(_m(252, snapshot_lsn, high_water, table.exposed_name))
+            if not index_scan:
+                self._record_snapshot_restart(table, pipeline_scope, snapshot_lsn, restart)
             try:
                 # Retried on a drop: the bridge's own session sat idle while another read the
                 # pages, and a reset lost the whole staged snapshot.

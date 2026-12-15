@@ -121,6 +121,9 @@ from databricks.labs.community_connector.sources.informix.informix_scan_progress
 )
 from databricks.labs.community_connector.sources.informix.informix_schema import _SchemaMixin
 from databricks.labs.community_connector.sources.informix.informix_shards import _shared_cdc_mode
+from databricks.labs.community_connector.sources.informix.informix_snapshot_restart import (
+    _SnapshotRestartMixin,
+)
 from databricks.labs.community_connector.sources.informix.informix_staging import _StagingMixin
 from databricks.labs.community_connector.sources.informix.informix_stream import _StreamMixin
 from databricks.labs.community_connector.sources.informix.informix_transactions import (
@@ -164,6 +167,7 @@ class InformixLakeflowConnect(  # pylint: disable=too-many-ancestors
     _ScanProgressMixin,
     _IndexScanMixin,
     _CopyJudgeMixin,
+    _SnapshotRestartMixin,
     _UnlMixin,
     _StreamMixin,
     _SchemaMixin,

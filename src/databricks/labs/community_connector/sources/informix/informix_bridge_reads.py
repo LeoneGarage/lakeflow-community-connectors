@@ -11,6 +11,9 @@ from databricks.labs.community_connector.sources.informix.cdc_protocol import (
     cdc_routine,
     validate_snapshot_arity,
 )
+from databricks.labs.community_connector.sources.informix.informix_frontier import (
+    _sample_bridge_frontier,
+)
 from databricks.labs.community_connector.sources.informix.informix_host_sharing import (
     _expect_zero,
     _field,
@@ -265,6 +268,28 @@ class _BridgeReadMixin:
         self._ensure_connected()
         uniqid, used = self._current_log_position()
         return _log_lsn(uniqid, used, page_start=True)
+
+    @_serialized_sqli_operation
+    def frontier_floor(self) -> int:
+        # Docstring: A server-wide frontier sample's safe_lsn: at or below the BEGIN of every
+        # transaction still open after it (see FrontierSample). What a snapshot boundary is
+        # taken with, for the stream after the snapshot to restart from (informix_snapshot_
+        # restart); fails rather than guess, as a boundary taken without it loses a
+        # transaction open across it.
+
+        for _attempt in range(2):
+            # Once more on a failed sample, which ended the session (a SQL error does, and a
+            # dropped one is reset): a drop is one, a refused systxptab fails again.
+            self._ensure_connected()
+            sample = _sample_bridge_frontier(self)
+            if sample is not None:
+                return int(sample.safe_lsn)
+        # 524: Informix CDC could not read sysmaster:systxptab while taking a snapshot boundary,
+        # so it can't tell where the stream after the snapshot must restart: a transaction open
+        # across the boundary would be lost. The snapshot is taken again when the read is
+        # retried; if the connection user can't read sysmaster:systxptab, grant it SELECT on
+        # that table
+        raise InformixError(_m(524))
 
     def _current_log_position(self) -> tuple[int, int]:
         row = self.transport.execute(

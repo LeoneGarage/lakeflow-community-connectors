@@ -424,7 +424,7 @@ class _UnlMixin:
         lsn = int(end["commit_lsn"])
         if (
             end["phase"] != "stream"
-            or {int(end["begin_lsn"]), int(end["change_lsn"])} != {lsn}
+            or int(end["change_lsn"]) != lsn
             or end.get("tx_id") is not None
             or "incremental" in end
         ):
@@ -753,16 +753,7 @@ class _UnlMixin:
         if end_split >= total:
             # Last window (or empty extract): the snapshot is complete -> transition to the
             # stream phase at the boundary, an ordinary stream offset from here on.
-            end = _offset(
-                snapshot_lsn,
-                snapshot_lsn,
-                snapshot_lsn,
-                None,
-                "stream",
-                table,
-                schema_id,
-                pipeline_scope,
-            )
+            end = self._handover_offset(snapshot_lsn, table, schema_id, pipeline_scope)
             if expected_fingerprint is not None:
                 end["schema_fingerprint"] = expected_fingerprint
             return end, window_rows
@@ -1363,16 +1354,7 @@ class _UnlMixin:
         # phase="stream" so the next read goes straight to _read_stream. tx_id is None
         # and change_lsn equals commit_lsn because no transaction has been read yet --
         # the same shape the keyed snapshot-to-stream transition produces.
-        return rows, _offset(
-            boundary,
-            boundary,
-            boundary,
-            None,
-            "stream",
-            table,
-            schema_id,
-            pipeline_scope,
-        )
+        return rows, self._handover_offset(boundary, table, schema_id, pipeline_scope)
 
     def _read_snapshot_only(self, table: Table, options: dict[str, str]):
         _ensure_materializable(table, self._with_connection_scan(options))

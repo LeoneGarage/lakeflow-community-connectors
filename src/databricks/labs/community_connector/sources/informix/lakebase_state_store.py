@@ -1324,6 +1324,7 @@ WHERE target.namespace = %(namespace)s
   AND target.record_key LIKE activity.record->>'table_prefix' || '/%%'
   AND target.created_at < to_timestamp(%(cutoff_epoch)s)
   AND (target.record->>'scope' LIKE activity.record->>'pipeline_id' || '_@_%%'
+    OR target.record->>'snapshot_scope' LIKE activity.record->>'pipeline_id' || '_@_%%'
     OR target.record_key IN (
       activity.record->>'table_prefix' || '/delete-floor/' || (activity.record->>'pipeline_id'),
       activity.record->>'table_prefix' || '/own-start/' || (activity.record->>'pipeline_id')))

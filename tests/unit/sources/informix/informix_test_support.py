@@ -1419,16 +1419,20 @@ class LakeflowContractCase(unittest.TestCase):
         _drain_snapshots_inline(connector)
         return connector if shared_cdc else _read_cdc_directly(connector)
 
-    def _index_scan(self, source, page_size, table=None, options=None, pages=None, resumable=None):
+    def _index_scan(
+        self, source, page_size, table=None, options=None, pages=None, resumable=None, update=None
+    ):
         """Run snapshot.scan=index over ``source``: (snapshot LSN, staged rows, what the scan
         recorded for the stream, the connector). Pages go through the staging codec, as the
-        rows read back for a key in doubt do."""
+        rows read back for a key in doubt do. ``update`` names the update scope it runs in."""
         if table is None:
             raw = _table(primary_keys=())
             raw["columns"][0]["nullable"] = bool(getattr(source, "nulls", False))
             table = Table.parse(raw, "demo")
         options = options or {}
-        connector = self.connector(source, registration_scope=resumable or "test-pipeline")
+        connector = self.connector(
+            source, registration_scope=resumable or update or "test-pipeline"
+        )
         # ``pages`` carries the staged pages of an earlier attempt, for a scan that goes on
         # from its recorded progress (``resumable``, the name of its update).
         pages = {} if pages is None else pages
@@ -1473,6 +1477,7 @@ class LakeflowContractCase(unittest.TestCase):
             scan,
             resume,
             progress,
+            connector._pipeline_scope(),
         )
         staged = [row for index in sorted(pages) for row in pages[index]]
         return boundary, staged, scan, connector, table

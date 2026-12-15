@@ -622,6 +622,13 @@ def _resnapshot_range(start: Any, end: Any) -> bool:
 
     try:
         restart = int(start.get("begin_lsn") or start["commit_lsn"])
+        # Nor a snapshot's own hand-over, restarting below the boundary it goes on from
+        # (informix_snapshot_restart): a batch from it stays at that snapshot's boundary.
+        if start.get("tx_id") is None and (
+            [start.get("pipeline_scope"), start.get("schema_id"), int(start["commit_lsn"])]
+            == [end.get("pipeline_scope"), end.get("schema_id"), int(end["commit_lsn"])]
+        ):
+            return False
         return start.get("phase") == "stream" and restart < int(end["commit_lsn"])
     except (AttributeError, KeyError, TypeError, ValueError):
         return False

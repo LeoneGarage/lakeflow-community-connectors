@@ -4735,6 +4735,13 @@ def register_lakeflow_source(spark):
 
         try:
             restart = int(start.get("begin_lsn") or start["commit_lsn"])
+            # Nor a snapshot's own hand-over, restarting below the boundary it goes on from
+            # (informix_snapshot_restart): a batch from it stays at that snapshot's boundary.
+            if start.get("tx_id") is None and (
+                [start.get("pipeline_scope"), start.get("schema_id"), int(start["commit_lsn"])]
+                == [end.get("pipeline_scope"), end.get("schema_id"), int(end["commit_lsn"])]
+            ):
+                return False
             return start.get("phase") == "stream" and restart < int(end["commit_lsn"])
         except (AttributeError, KeyError, TypeError, ValueError):
             return False
@@ -5427,7 +5434,7 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/informix/informix_keys.py
     ########################################################
 
-    class InformixBridge(Protocol):
+    class InformixBridge(Protocol):  # pylint: disable=too-many-public-methods
         # Docstring: Injectable boundary around pure-Python SQLI metadata, snapshots, and CDC.
 
         def list_tables(self) -> list[dict[str, Any]]: ...
@@ -5516,6 +5523,8 @@ def register_lakeflow_source(spark):
             ...
 
         def boundary_lsn(self) -> int: ...
+
+        def frontier_floor(self) -> int: ...
 
         def buffered_logging(self) -> bool: ...
 
@@ -9510,6 +9519,7 @@ def register_lakeflow_source(spark):
       AND target.record_key LIKE activity.record->>'table_prefix' || '/%%'
       AND target.created_at < to_timestamp(%(cutoff_epoch)s)
       AND (target.record->>'scope' LIKE activity.record->>'pipeline_id' || '_@_%%'
+        OR target.record->>'snapshot_scope' LIKE activity.record->>'pipeline_id' || '_@_%%'
         OR target.record_key IN (
           activity.record->>'table_prefix' || '/delete-floor/' || (activity.record->>'pipeline_id'),
           activity.record->>'table_prefix' || '/own-start/' || (activity.record->>'pipeline_id')))
@@ -20883,6 +20893,28 @@ def register_lakeflow_source(spark):
             uniqid, used = self._current_log_position()
             return _log_lsn(uniqid, used, page_start=True)
 
+        @_serialized_sqli_operation
+        def frontier_floor(self) -> int:
+            # Docstring: A server-wide frontier sample's safe_lsn: at or below the BEGIN of every
+            # transaction still open after it (see FrontierSample). What a snapshot boundary is
+            # taken with, for the stream after the snapshot to restart from (informix_snapshot_
+            # restart); fails rather than guess, as a boundary taken without it loses a
+            # transaction open across it.
+
+            for _attempt in range(2):
+                # Once more on a failed sample, which ended the session (a SQL error does, and a
+                # dropped one is reset): a drop is one, a refused systxptab fails again.
+                self._ensure_connected()
+                sample = _sample_bridge_frontier(self)
+                if sample is not None:
+                    return int(sample.safe_lsn)
+            # 524: Informix CDC could not read sysmaster:systxptab while taking a snapshot boundary,
+            # so it can't tell where the stream after the snapshot must restart: a transaction open
+            # across the boundary would be lost. The snapshot is taken again when the read is
+            # retried; if the connection user can't read sysmaster:systxptab, grant it SELECT on
+            # that table
+            raise InformixError(_m(524))
+
         def _current_log_position(self) -> tuple[int, int]:
             row = self.transport.execute(
                 "SELECT uniqid, used FROM sysmaster:syslogs WHERE is_current = 1"
@@ -22910,6 +22942,7 @@ def register_lakeflow_source(spark):
             scan,
             resume=None,
             progress=None,
+            scope=None,
         ) -> int | None:
             # Docstring: Stage a keyless table by an index and record, in ``scan``, which of its
             # changes the stream must not replay; returns the snapshot LSN. Returns None, with
@@ -22946,8 +22979,17 @@ def register_lakeflow_source(spark):
 
             # A scan taken up again keeps its snapshot LSN: the stream starts there, and the
             # follower reads the table's changes from there once more.
+            # The follower reads, as the stream after the scan does, from below every transaction
+            # open at the boundary (informix_snapshot_restart): it commits after it, uncounted.
+            scope = scope or self._pipeline_scope()
+            restart = None if resume else self._frontier_restart()
             boundary = resume["boundary"] if resume else bridge.boundary_lsn()
-            start = last_commit = boundary
+            last_commit = boundary
+            start = (
+                self._snapshot_restart(table, scope, boundary)
+                if resume
+                else self._record_snapshot_restart(table, scope, boundary, restart)
+            )
             begin, noted = progress or (None, None)
             if begin is not None and not resume:
                 begin(boundary)  # pylint: disable=not-callable
@@ -24760,16 +24802,7 @@ def register_lakeflow_source(spark):
                         table, options, pipeline_scope
                     )
                 rows = self._serve_unl_snapshot(table, options, snapshot_lsn)
-                return rows, _offset(
-                    snapshot_lsn,
-                    snapshot_lsn,
-                    snapshot_lsn,
-                    None,
-                    "stream",
-                    table,
-                    schema_id,
-                    pipeline_scope,
-                )
+                return rows, self._handover_offset(snapshot_lsn, table, schema_id, pipeline_scope)
             else:
                 consistent_snapshot = getattr(self._bridge, "consistent_snapshot", None)
                 if not callable(consistent_snapshot):
@@ -24970,6 +25003,7 @@ def register_lakeflow_source(spark):
                         scanned,
                         resume,
                         progress,
+                        pipeline_scope,
                     )
                 # None when there is no index to page by, or the scan gave way to this read.
                 index_scan = snapshot_lsn is not None
@@ -24983,6 +25017,8 @@ def register_lakeflow_source(spark):
                 if landed is not None:
                     # The limit counts the rows that land, so the bridge reads with none.
                     page_consumer = _filtered_pages(page_consumer, landed, max_rows)
+                # Sampled before the boundary consistent_snapshot takes and reads at.
+                restart = None if index_scan else self._frontier_restart()
                 try:
                     snapshot_lsn, rows = (
                         (snapshot_lsn, [])
@@ -25027,6 +25063,8 @@ def register_lakeflow_source(spark):
                 if snapshot_lsn < high_water:
                     # 252: Consistent snapshot LSN {} precedes prepared LSN {} for '{}'
                     raise InformixError(_m(252, snapshot_lsn, high_water, table.exposed_name))
+                if not index_scan:
+                    self._record_snapshot_restart(table, pipeline_scope, snapshot_lsn, restart)
                 try:
                     # Retried on a drop: the bridge's own session sat idle while another read the
                     # pages, and a reset lost the whole staged snapshot.
@@ -26258,7 +26296,9 @@ def register_lakeflow_source(spark):
                     and kept.get("snapshot_scope") != pipeline_scope
                     and kept.get("table") == table.native_identity
                     and kept.get("fingerprint") == _schema_fingerprint(table)
+                    # A delete reader from it reads from its restart (informix_snapshot_restart).
                     and self._bridge.minimum_lsn()
+                    <= self._floor_restart(table, kept)
                     <= self._immutable_lsn(kept, "start_lsn", table.exposed_name)
                     <= snapshot_lsn
                 ):
@@ -26544,10 +26584,13 @@ def register_lakeflow_source(spark):
                             self._validate_schema_node_winner(schema_winner, node, table)
                         return value, str(node["id"])
                 if owner:
+                    # Where the stream from it restarts (informix_snapshot_restart).
+                    restart = self._frontier_restart()
                     value = self._bridge.prepare_initial_capture([table.native_identity])
                     self._bridge.validate_initial_lsn(
                         _capture_descriptor(table, _database_encoding(self.options)), value
                     )
+                    self._record_snapshot_restart(table, scope, value, restart)
                     self._publish_immutable_head(
                         namespace,
                         {
@@ -26716,6 +26759,188 @@ def register_lakeflow_source(spark):
                     value = hashlib.sha256(value.encode()).hexdigest()
                 safe.append(value)
             return "/".join(safe)
+
+
+    ########################################################
+    # src/databricks/labs/community_connector/sources/informix/informix_snapshot_restart.py
+    ########################################################
+
+    _RECORD_TYPE = "snapshot-restart"
+
+
+    class _SnapshotRestartMixin:
+        def _frontier_restart(self) -> int | None:
+            # Docstring: A frontier sample's safe_lsn taken now: at or below the BEGIN of every
+            # transaction open at a boundary taken after it. None for a bridge that takes none.
+
+            sample = getattr(self._bridge, "frontier_floor", None)
+            return None if sample is None else int(sample())
+
+        def _record_snapshot_restart(
+            self, table, scope: str, boundary: int, restart: int | None
+        ) -> int:
+            # Docstring: Record and return where the stream from a snapshot at ``boundary``,
+            # taken by ``scope``, restarts: ``restart``, a frontier sample taken before the
+            # boundary was. The first record wins: a sample covers every transaction open at
+            # any time after it, so an earlier one covers a later attempt's boundary too. The
+            # boundary itself where the bridge takes no samples.
+
+            if restart is None:
+                return int(boundary)
+            winner = self._publish_immutable_head(
+                self._snapshot_restart_namespace(table, scope, boundary),
+                {
+                    "boundary": str(boundary),
+                    "created_at": time.time(),
+                    "restart_lsn": str(min(int(restart), int(boundary))),
+                    "snapshot_scope": scope,
+                    "table": table.native_identity,
+                },
+                record_type=_RECORD_TYPE,
+            )
+            return self._checked_snapshot_restart(table, scope, boundary, winner)
+
+        def _snapshot_restart(self, table, scope: str, boundary: int) -> int:
+            # Docstring: Where the stream from ``scope``'s snapshot at ``boundary`` restarts: its
+            # recorded restart, or the boundary for a position no snapshot recorded one for.
+
+            cache = self.__dict__.setdefault("_snapshot_restarts", {})
+            key = (table.native_identity, scope, int(boundary))
+            if key not in cache:
+                record = self._read_immutable_head(
+                    self._snapshot_restart_namespace(table, scope, boundary)
+                )
+                cache[key] = (
+                    int(boundary)
+                    if record is None
+                    else self._checked_snapshot_restart(table, scope, boundary, record)
+                )
+            return cache[key]
+
+        def _snapshot_restart_namespace(self, table, scope: str, boundary: int) -> str:
+            return self._immutable_namespace(table, "snapshot-restarts", scope, str(int(boundary)))
+
+        def _checked_snapshot_restart(
+            self, table, scope: str, boundary: int, record: dict[str, Any]
+        ) -> int:
+            self._validate_immutable_record_header(record, _RECORD_TYPE, table.exposed_name)
+            restart = self._immutable_lsn(record, "restart_lsn", table.exposed_name)
+            if (
+                record.get("table") != table.native_identity
+                or record.get("snapshot_scope") != scope
+                or self._immutable_lsn(record, "boundary", table.exposed_name) != int(boundary)
+                or restart > int(boundary)
+            ):
+                # 523: Invalid snapshot restart record for '{}' at boundary {}
+                raise InformixError(_m(523, table.exposed_name, boundary))
+            self.__dict__.setdefault("_snapshot_restarts", {})[
+                (table.native_identity, scope, int(boundary))
+            ] = restart
+            return restart
+
+        def _handover_restart(self, table, lsn: int, *snapshot_scopes) -> int:
+            # Docstring: Where the stream from a snapshot at ``lsn`` restarts: the lowest restart
+            # any of ``snapshot_scopes``, the updates whose snapshot it may be, recorded there.
+
+            scopes = dict.fromkeys(filter(None, snapshot_scopes))
+            return min((self._snapshot_restart(table, each, lsn) for each in scopes), default=lsn)
+
+        def _handover_offset(
+            self, lsn: int, table, schema_id: str, scope: str, *snapshot_scopes, restart=None, **fields
+        ) -> dict[str, Any]:
+            # Docstring: The stream offset that goes on from a snapshot at ``lsn``: every LSN at
+            # it but the restart, ``restart`` or the one recorded under ``snapshot_scopes``
+            # (``scope`` by default).
+
+            if restart is None:
+                restart = self._handover_restart(table, lsn, *(snapshot_scopes or (scope,)))
+            restart = min(int(restart), int(lsn))
+            return _offset(lsn, lsn, restart, None, "stream", table, schema_id, scope, **fields)
+
+        def _seed_position(self, table, start, floor_state, restart_from, minimum: int):
+            # Docstring: Where a delete bootstrap starts and restarts, (lsn, schema_id,
+            # fingerprint, restart): at the upsert reader's ``start`` (lsn, schema_id,
+            # fingerprint) or at the snapshot floor ``floor_state`` (the same, or None), each
+            # restarting below every transaction open at its snapshot's boundary.
+
+            high_water = start[0]
+            scopes = (self._pipeline_scope(), (restart_from or {}).get("floor_seed"))
+            restart = self._handover_restart(table, high_water, *scopes)
+            if floor_state is None:
+                return (*start, restart)
+            floor = floor_state[0]
+            floor_restart = self._handover_restart(
+                table, floor, self._floor_snapshot_scope(table), *scopes
+            )
+            if floor < minimum:
+                # The floor has aged below the retained log, so the upsert channel-start
+                # is the only boundary left. Deletes committed between the two are gone
+                # from the source and cannot be replicated: say so, loudly, rather than
+                # bootstrapping ahead of them in silence.
+                # 200: Informix delete snapshot floor {} for '{}' precedes the minimum retained LSN
+                # {}; bootstrapping the delete channel at the upsert resume position {} instead, so
+                # deletes committed between the floor and it can no longer be replicated. Run a full
+                # refresh if the destination must match the source exactly
+                logging.getLogger(__name__).warning(
+                    _m(200, floor, table.exposed_name, minimum, high_water),
+                )
+                return (*start, restart)
+            if floor_restart < minimum:
+                # 525: Informix delete snapshot floor {} for '{}' restarts at {}, below the minimum
+                # retained LSN {}: a transaction open across its boundary is no longer in the log.
+                # Bootstrapping the delete channel at the upsert resume position {} instead, so that
+                # transaction's deletes, and those committed between the floor and it, can no longer
+                # be replicated. Run a full refresh if the destination must match the source exactly
+                logging.getLogger(__name__).warning(
+                    _m(525, floor, table.exposed_name, floor_restart, minimum, high_water)
+                )
+                return (*start, restart)
+            if floor < high_water:
+                # The range between them was never consumed by a delete checkpoint, so it
+                # is re-read from the floor. Visible in the event log because it can be
+                # long (days of log after a stalled bootstrap) and lowers the delete
+                # shard's shared restart under the sharded daemon.
+                # Under the floor's own schema, which the channel start's can descend from.
+                # 201: Informix delete channel for '{}' bootstraps at the snapshot floor {} rather
+                # than the upsert resume position {}: no delete checkpoint has consumed that range
+                # yet, so it is re-read (idempotent for the target)
+                logging.getLogger(__name__).info(
+                    _m(201, table.exposed_name, floor, high_water),
+                )
+                return (*floor_state, floor_restart)
+            # Above the start of an upsert reader gone on from the snapshot's hand-over, which
+            # restarts below the boundary, at or above the floor's restart: from the floor's
+            # commit, as the snapshot holds what committed before it, restarting below both.
+            if floor_restart <= high_water < floor:
+                return (*floor_state, min(restart, floor_restart))
+            if floor == high_water:
+                return (*start, min(restart, floor_restart))
+            # Below that, the upsert reader goes on from a checkpoint older than the snapshot (a
+            # table.migration seed, a full refresh's own start it was sent back from): from there.
+            return (*start, restart)
+
+        def _floor_restart(self, table, record: dict[str, Any]) -> int:
+            # Docstring: Where a delete reader from the snapshot floor ``record`` restarts.
+
+            floor = self._immutable_lsn(record, "start_lsn", table.exposed_name)
+            scope = record.get("snapshot_scope")
+            return self._snapshot_restart(table, scope, floor) if isinstance(scope, str) else floor
+
+        def _floor_snapshot_scope(self, table) -> str | None:
+            # Docstring: The update scope whose snapshot the pipeline's delete floor is.
+
+            return (self._floor_record(table) or {}).get("snapshot_scope")
+
+        def _restarted_handover(self, end: dict[str, Any], table, scope: str) -> dict[str, Any]:
+            # Docstring: ``end``, the offset a snapshot staged under ``scope`` ends on, restarting
+            # where the stream from its boundary does.
+
+            if end.get("commit_lsn") is None:
+                return end
+            restart = self._snapshot_restart(table, scope, int(end["commit_lsn"]))
+            if restart < int(end["begin_lsn"]):
+                end["begin_lsn"] = str(restart)
+            return end
 
 
     ########################################################
@@ -27054,7 +27279,7 @@ def register_lakeflow_source(spark):
             lsn = int(end["commit_lsn"])
             if (
                 end["phase"] != "stream"
-                or {int(end["begin_lsn"]), int(end["change_lsn"])} != {lsn}
+                or int(end["change_lsn"]) != lsn
                 or end.get("tx_id") is not None
                 or "incremental" in end
             ):
@@ -27383,16 +27608,7 @@ def register_lakeflow_source(spark):
             if end_split >= total:
                 # Last window (or empty extract): the snapshot is complete -> transition to the
                 # stream phase at the boundary, an ordinary stream offset from here on.
-                end = _offset(
-                    snapshot_lsn,
-                    snapshot_lsn,
-                    snapshot_lsn,
-                    None,
-                    "stream",
-                    table,
-                    schema_id,
-                    pipeline_scope,
-                )
+                end = self._handover_offset(snapshot_lsn, table, schema_id, pipeline_scope)
                 if expected_fingerprint is not None:
                     end["schema_fingerprint"] = expected_fingerprint
                 return end, window_rows
@@ -27993,16 +28209,7 @@ def register_lakeflow_source(spark):
             # phase="stream" so the next read goes straight to _read_stream. tx_id is None
             # and change_lsn equals commit_lsn because no transaction has been read yet --
             # the same shape the keyed snapshot-to-stream transition produces.
-            return rows, _offset(
-                boundary,
-                boundary,
-                boundary,
-                None,
-                "stream",
-                table,
-                schema_id,
-                pipeline_scope,
-            )
+            return rows, self._handover_offset(boundary, table, schema_id, pipeline_scope)
 
         def _read_snapshot_only(self, table: Table, options: dict[str, str]):
             _ensure_materializable(table, self._with_connection_scan(options))
@@ -30315,7 +30522,7 @@ def register_lakeflow_source(spark):
                 return floor
             schema_id = self._snapshot_schema_ids[(scope, table.identity)]
             return {
-                **_offset(high_water, high_water, high_water, None, "stream", table, schema_id, scope),
+                **self._handover_offset(high_water, table, schema_id, scope),
                 # The seed is this update's first offset for the flow: see _read_stream.
                 "update_fingerprint": _schema_fingerprint(table),
             }
@@ -30505,7 +30712,11 @@ def register_lakeflow_source(spark):
                 or not isinstance(schema_id, str)
                 or not re.fullmatch(r"[0-9a-f]{32}", schema_id)
                 or self._floor_predates_reset(record)
-                or not self._bridge.minimum_lsn() <= floor <= self._bridge.current_lsn()
+                # From its restart (informix_snapshot_restart), at or below the floor.
+                or not self._bridge.minimum_lsn()
+                <= self._floor_restart(table, record)
+                <= floor
+                <= self._bridge.current_lsn()
             )
             if unusable:
                 # Remembered by its update, so the reader's later tries wait for its upsert
@@ -30523,8 +30734,8 @@ def register_lakeflow_source(spark):
             # pipeline's last snapshot of the table
             logging.getLogger(__name__).info(_m(297, table.exposed_name, floor))
             return {
-                **_offset(
-                    floor, floor, floor, None, "stream", table, schema_id, self._pipeline_scope()
+                **self._handover_offset(
+                    floor, table, schema_id, self._pipeline_scope(), record["snapshot_scope"]
                 ),
                 "update_fingerprint": fingerprint,
                 "floor_seed": record["snapshot_scope"],
@@ -30609,7 +30820,7 @@ def register_lakeflow_source(spark):
             # took itself: its upsert reader had not published one yet
             logging.getLogger(__name__).info(_m(476, table.exposed_name, start))
             return {
-                **_offset(start, start, start, None, "stream", table, schema_id, scope),
+                **self._handover_offset(start, table, schema_id, scope),
                 "update_fingerprint": _schema_fingerprint(table),
                 "floor_seed": scope,
                 # The floor beside which it was taken, "" for none: a floor other than this one
@@ -30888,45 +31099,23 @@ def register_lakeflow_source(spark):
                         )
                     return iter(()), seed or self._resnapshot_retry_offset(table, bootstrap_offset)
                 floor_state = self._read_delete_snapshot_floor(table, schema_id, fingerprint)
-                floor = floor_state[0] if floor_state else None
-                bootstrap_lsn = high_water
-                if floor is not None and floor < minimum:
-                    # The floor has aged below the retained log, so the upsert channel-start
-                    # is the only boundary left. Deletes committed between the two are gone
-                    # from the source and cannot be replicated: say so, loudly, rather than
-                    # bootstrapping ahead of them in silence.
-                    # 200: Informix delete snapshot floor {} for '{}' precedes the minimum retained LSN
-                    # {}; bootstrapping the delete channel at the upsert resume position {} instead, so
-                    # deletes committed between the floor and it can no longer be replicated. Run a full
-                    # refresh if the destination must match the source exactly
-                    logging.getLogger(__name__).warning(
-                        _m(200, floor, table.exposed_name, minimum, high_water),
-                    )
-                elif floor is not None and floor < high_water:
-                    # The range between them was never consumed by a delete checkpoint, so it
-                    # is re-read from the floor. Visible in the event log because it can be
-                    # long (days of log after a stalled bootstrap) and lowers the delete
-                    # shard's shared restart under the sharded daemon.
-                    # Under the floor's own schema, which the channel start's can descend from.
-                    bootstrap_lsn, schema_id, fingerprint = floor_state
-                    # 201: Informix delete channel for '{}' bootstraps at the snapshot floor {} rather
-                    # than the upsert resume position {}: no delete checkpoint has consumed that range
-                    # yet, so it is re-read (idempotent for the target)
-                    logging.getLogger(__name__).info(
-                        _m(201, table.exposed_name, floor, high_water),
-                    )
+                # At the upsert reader's start or the floor, restarting below every transaction
+                # open at their snapshot's boundary (informix_snapshot_restart).
+                bootstrap_lsn, schema_id, fingerprint, restart = self._seed_position(
+                    table, (high_water, schema_id, fingerprint), floor_state, restart_from, minimum
+                )
                 if restart_from and bootstrap_lsn >= below:
                     return self._read_table_deletes_from(
                         table_name, position, table_options, snapshot_mode=snapshot_mode
                     )
-                if bootstrap_lsn < minimum:
+                if restart < minimum:
                     # 202: Informix delete bootstrap boundary {} for '{}' precedes the minimum retained
                     # LSN {}; the delete channel is waiting for a resnapshot
                     logging.getLogger(__name__).warning(
-                        _m(202, bootstrap_lsn, table.exposed_name, minimum),
+                        _m(202, restart, table.exposed_name, minimum),
                     )
                     return self._start_outside_log(
-                        table, restart_from, bootstrap_lsn, bootstrap_offset, minimum=minimum
+                        table, restart_from, restart, bootstrap_offset, minimum=minimum
                     )
                 current = self._bridge.current_lsn()
                 if (bootstrap_lsn >> 32) > (current >> 32):
@@ -30941,15 +31130,12 @@ def register_lakeflow_source(spark):
                     )
                 # The seed is this update's first offset for the flow: see _read_stream.
                 return iter(()), {
-                    **_offset(
+                    **self._handover_offset(
                         bootstrap_lsn,
-                        bootstrap_lsn,
-                        bootstrap_lsn,
-                        None,
-                        "stream",
                         self._bootstrap_seed_table(table, schema_id, fingerprint),
                         schema_id,
                         self._pipeline_scope(),
+                        restart=restart,
                     ),
                     "update_fingerprint": _schema_fingerprint(table),
                 }
@@ -30962,15 +31148,12 @@ def register_lakeflow_source(spark):
                     raise InformixError(_m(204, table.exposed_name))
                 table = self._refresh_table_schema(table, expected)
                 high_water = int(start_offset.get("snapshot_lsn", start_offset.get("commit_lsn", 0)))
-                start_offset = _offset(
+                start_offset = self._handover_offset(
                     high_water,
-                    high_water,
-                    high_water,
-                    None,
-                    "stream",
                     table,
                     str(snapshot_checkpoint["schema_id"]),
                     self._pipeline_scope(snapshot_checkpoint),
+                    self._offset_scopes(snapshot_checkpoint)[1],
                 )
             return self._read_stream(table, start_offset, table_options, deletes=True)
 
@@ -31328,16 +31511,7 @@ def register_lakeflow_source(spark):
                 pipeline_scope,
                 floor=not _replay_keeps_floor(table_options),
             )
-            return iter(()), _offset(
-                high_water,
-                high_water,
-                high_water,
-                None,
-                "stream",
-                table,
-                schema_id,
-                pipeline_scope,
-            )
+            return iter(()), self._handover_offset(high_water, table, schema_id, pipeline_scope)
 
         def _table_state_keys(self, table: Table) -> tuple[str, str]:
             # Docstring: Return the (connection, table) key pair that identifies a table's state.
@@ -33982,8 +34156,8 @@ def register_lakeflow_source(spark):
             except Exception:  # pylint: disable=broad-except
                 return None
             lsn = int(end["commit_lsn"])
-            # _staged_snapshot_result pins every LSN of either end at the snapshot boundary.
-            if {int(end["begin_lsn"]), int(end["change_lsn"])} != {lsn}:
+            # _staged_snapshot_result pins either end at the boundary, a stream's restart below.
+            if int(end["change_lsn"]) != lsn:
                 return None
             if end.get("tx_id") is not None:
                 return None
@@ -34033,7 +34207,7 @@ def register_lakeflow_source(spark):
             except Exception:  # pylint: disable=broad-except
                 return None
             lsn = int(end["commit_lsn"])
-            if {int(end["begin_lsn"]), int(end["change_lsn"])} != {lsn} or end.get("tx_id") is not None:
+            if int(end["change_lsn"]) != lsn or end.get("tx_id") is not None:
                 return None
             scope, schema_id = str(end["pipeline_scope"]), str(end["schema_id"])
             with self._metadata_access():
@@ -34056,11 +34230,10 @@ def register_lakeflow_source(spark):
             # adds for the scan is the serve's to add again.
             start = {k: v for k, v in end_offset.items() if k not in ("scan_scope", "scan_schema")}
             start.update(
-                {
-                    "phase": "snapshot",
-                    "snapshot_lsn": str(lsn),
-                    "snapshot": {"last_pk": [], "page_index": 0},
-                }
+                begin_lsn=str(lsn),
+                phase="snapshot",
+                snapshot_lsn=str(lsn),
+                snapshot={"last_pk": [], "page_index": 0},
             )
             return start
 
@@ -34470,8 +34643,12 @@ def register_lakeflow_source(spark):
                         else _SCAN_RESUME_SECONDS,
                     ):
                         why = "it was last written to too long ago"
-                    elif self._bridge.minimum_lsn() > int(pointer["initial"]):
-                        # That update's capture began there, and its changes are read again.
+                    elif self._bridge.minimum_lsn() > min(
+                        int(pointer["initial"]),
+                        self._snapshot_restart(table, recorded, int(pointer["boundary"])),
+                    ):
+                        # That update's capture began there, and its changes are read again from
+                        # below every transaction open at the boundary (informix_snapshot_restart).
                         why = "the log it began in is no longer kept"
                     elif int(pointer["boundary"]) > self._bridge.current_lsn():
                         # Past the log's end: reinitialized since, its positions numbered anew.
@@ -34528,9 +34705,10 @@ def register_lakeflow_source(spark):
                         boundary < high_water
                         or head.get("keys") != list(keys)
                         or head.get("descending") != list(descending)
-                        # The changes since the snapshot LSN are read again: they must still be
-                        # there; and the log not reinitialized since, numbered anew below it.
-                        or self._bridge.minimum_lsn() > boundary
+                        # The changes since the snapshot LSN are read again, from its restart:
+                        # they must still be there; and the log not reinitialized since, numbered
+                        # anew below it.
+                        or self._bridge.minimum_lsn() > self._snapshot_restart(table, scope, boundary)
                         or boundary > self._bridge.current_lsn()
                     )
                     else self._recorded_scan_pages(directory)
@@ -35730,7 +35908,8 @@ def register_lakeflow_source(spark):
                 # under the flow's own scope, and the last batch's pages waited for the
                 # retention sweep.
                 end["staged_scope"] = stage_scope
-            return end
+            # Below every transaction open at its boundary (informix_snapshot_restart).
+            return self._restarted_handover(end, table, stage_scope)
 
         def _incremental_datetime_chunk_exprs(
             self, table: Table, options: dict[str, str]
@@ -35874,7 +36053,7 @@ def register_lakeflow_source(spark):
                     logged.update(
                         commit_lsn=lsn,
                         change_lsn=lsn,
-                        begin_lsn=lsn,
+                        begin_lsn=str(self._snapshot_restart(table, str(copy["exact"][0]), int(lsn))),
                         tx_id=None,
                         incremental={
                             **copy,
@@ -35951,16 +36130,8 @@ def register_lakeflow_source(spark):
                     exact=[pipeline_scope, schema_id], chunks=0, windows=[seed], seed=seed
                 )
             high_water = int(incremental["boundary_lsn"])
-            seed = _offset(
-                high_water,
-                high_water,
-                high_water,
-                None,
-                "stream",
-                table,
-                schema_id,
-                pipeline_scope,
-                incremental=incremental,
+            seed = self._handover_offset(
+                high_water, table, schema_id, pipeline_scope, incremental=incremental
             )
             # An empty table needs no chunks; behave as a plain stream from here. Not a copy that
             # follows the stream: its bound's window (-1) covers every key of an empty table, as
@@ -37492,6 +37663,7 @@ def register_lakeflow_source(spark):
         _ScanProgressMixin,
         _IndexScanMixin,
         _CopyJudgeMixin,
+        _SnapshotRestartMixin,
         _UnlMixin,
         _StreamMixin,
         _SchemaMixin,

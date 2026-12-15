@@ -956,7 +956,9 @@ class _SchemaMixin(_SchemaHistoryMixin):
                 and kept.get("snapshot_scope") != pipeline_scope
                 and kept.get("table") == table.native_identity
                 and kept.get("fingerprint") == _schema_fingerprint(table)
+                # A delete reader from it reads from its restart (informix_snapshot_restart).
                 and self._bridge.minimum_lsn()
+                <= self._floor_restart(table, kept)
                 <= self._immutable_lsn(kept, "start_lsn", table.exposed_name)
                 <= snapshot_lsn
             ):
@@ -1242,10 +1244,13 @@ class _SchemaMixin(_SchemaHistoryMixin):
                         self._validate_schema_node_winner(schema_winner, node, table)
                     return value, str(node["id"])
             if owner:
+                # Where the stream from it restarts (informix_snapshot_restart).
+                restart = self._frontier_restart()
                 value = self._bridge.prepare_initial_capture([table.native_identity])
                 self._bridge.validate_initial_lsn(
                     _capture_descriptor(table, _database_encoding(self.options)), value
                 )
+                self._record_snapshot_restart(table, scope, value, restart)
                 self._publish_immutable_head(
                     namespace,
                     {

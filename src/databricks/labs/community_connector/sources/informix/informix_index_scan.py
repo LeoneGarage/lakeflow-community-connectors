@@ -109,6 +109,7 @@ class _IndexScanMixin:
         scan,
         resume=None,
         progress=None,
+        scope=None,
     ) -> int | None:
         # Docstring: Stage a keyless table by an index and record, in ``scan``, which of its
         # changes the stream must not replay; returns the snapshot LSN. Returns None, with
@@ -145,8 +146,17 @@ class _IndexScanMixin:
 
         # A scan taken up again keeps its snapshot LSN: the stream starts there, and the
         # follower reads the table's changes from there once more.
+        # The follower reads, as the stream after the scan does, from below every transaction
+        # open at the boundary (informix_snapshot_restart): it commits after it, uncounted.
+        scope = scope or self._pipeline_scope()
+        restart = None if resume else self._frontier_restart()
         boundary = resume["boundary"] if resume else bridge.boundary_lsn()
-        start = last_commit = boundary
+        last_commit = boundary
+        start = (
+            self._snapshot_restart(table, scope, boundary)
+            if resume
+            else self._record_snapshot_restart(table, scope, boundary, restart)
+        )
         begin, noted = progress or (None, None)
         if begin is not None and not resume:
             begin(boundary)  # pylint: disable=not-callable

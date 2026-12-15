@@ -75,7 +75,6 @@ from databricks.labs.community_connector.sources.informix.informix_transactions 
     _path_present,
 )
 from databricks.labs.community_connector.sources.informix.informix_unload import (
-    _offset,
     _table_from_schema_state,
 )
 from databricks.labs.community_connector.sources.informix.lakebase_state import read_state_record
@@ -261,7 +260,7 @@ class _DeleteChannelMixin:
             return floor
         schema_id = self._snapshot_schema_ids[(scope, table.identity)]
         return {
-            **_offset(high_water, high_water, high_water, None, "stream", table, schema_id, scope),
+            **self._handover_offset(high_water, table, schema_id, scope),
             # The seed is this update's first offset for the flow: see _read_stream.
             "update_fingerprint": _schema_fingerprint(table),
         }
@@ -451,7 +450,11 @@ class _DeleteChannelMixin:
             or not isinstance(schema_id, str)
             or not re.fullmatch(r"[0-9a-f]{32}", schema_id)
             or self._floor_predates_reset(record)
-            or not self._bridge.minimum_lsn() <= floor <= self._bridge.current_lsn()
+            # From its restart (informix_snapshot_restart), at or below the floor.
+            or not self._bridge.minimum_lsn()
+            <= self._floor_restart(table, record)
+            <= floor
+            <= self._bridge.current_lsn()
         )
         if unusable:
             # Remembered by its update, so the reader's later tries wait for its upsert
@@ -469,8 +472,8 @@ class _DeleteChannelMixin:
         # pipeline's last snapshot of the table
         logging.getLogger(__name__).info(_m(297, table.exposed_name, floor))
         return {
-            **_offset(
-                floor, floor, floor, None, "stream", table, schema_id, self._pipeline_scope()
+            **self._handover_offset(
+                floor, table, schema_id, self._pipeline_scope(), record["snapshot_scope"]
             ),
             "update_fingerprint": fingerprint,
             "floor_seed": record["snapshot_scope"],
@@ -555,7 +558,7 @@ class _DeleteChannelMixin:
         # took itself: its upsert reader had not published one yet
         logging.getLogger(__name__).info(_m(476, table.exposed_name, start))
         return {
-            **_offset(start, start, start, None, "stream", table, schema_id, scope),
+            **self._handover_offset(start, table, schema_id, scope),
             "update_fingerprint": _schema_fingerprint(table),
             "floor_seed": scope,
             # The floor beside which it was taken, "" for none: a floor other than this one
@@ -834,45 +837,23 @@ class _DeleteChannelMixin:
                     )
                 return iter(()), seed or self._resnapshot_retry_offset(table, bootstrap_offset)
             floor_state = self._read_delete_snapshot_floor(table, schema_id, fingerprint)
-            floor = floor_state[0] if floor_state else None
-            bootstrap_lsn = high_water
-            if floor is not None and floor < minimum:
-                # The floor has aged below the retained log, so the upsert channel-start
-                # is the only boundary left. Deletes committed between the two are gone
-                # from the source and cannot be replicated: say so, loudly, rather than
-                # bootstrapping ahead of them in silence.
-                # 200: Informix delete snapshot floor {} for '{}' precedes the minimum retained LSN
-                # {}; bootstrapping the delete channel at the upsert resume position {} instead, so
-                # deletes committed between the floor and it can no longer be replicated. Run a full
-                # refresh if the destination must match the source exactly
-                logging.getLogger(__name__).warning(
-                    _m(200, floor, table.exposed_name, minimum, high_water),
-                )
-            elif floor is not None and floor < high_water:
-                # The range between them was never consumed by a delete checkpoint, so it
-                # is re-read from the floor. Visible in the event log because it can be
-                # long (days of log after a stalled bootstrap) and lowers the delete
-                # shard's shared restart under the sharded daemon.
-                # Under the floor's own schema, which the channel start's can descend from.
-                bootstrap_lsn, schema_id, fingerprint = floor_state
-                # 201: Informix delete channel for '{}' bootstraps at the snapshot floor {} rather
-                # than the upsert resume position {}: no delete checkpoint has consumed that range
-                # yet, so it is re-read (idempotent for the target)
-                logging.getLogger(__name__).info(
-                    _m(201, table.exposed_name, floor, high_water),
-                )
+            # At the upsert reader's start or the floor, restarting below every transaction
+            # open at their snapshot's boundary (informix_snapshot_restart).
+            bootstrap_lsn, schema_id, fingerprint, restart = self._seed_position(
+                table, (high_water, schema_id, fingerprint), floor_state, restart_from, minimum
+            )
             if restart_from and bootstrap_lsn >= below:
                 return self._read_table_deletes_from(
                     table_name, position, table_options, snapshot_mode=snapshot_mode
                 )
-            if bootstrap_lsn < minimum:
+            if restart < minimum:
                 # 202: Informix delete bootstrap boundary {} for '{}' precedes the minimum retained
                 # LSN {}; the delete channel is waiting for a resnapshot
                 logging.getLogger(__name__).warning(
-                    _m(202, bootstrap_lsn, table.exposed_name, minimum),
+                    _m(202, restart, table.exposed_name, minimum),
                 )
                 return self._start_outside_log(
-                    table, restart_from, bootstrap_lsn, bootstrap_offset, minimum=minimum
+                    table, restart_from, restart, bootstrap_offset, minimum=minimum
                 )
             current = self._bridge.current_lsn()
             if (bootstrap_lsn >> 32) > (current >> 32):
@@ -887,15 +868,12 @@ class _DeleteChannelMixin:
                 )
             # The seed is this update's first offset for the flow: see _read_stream.
             return iter(()), {
-                **_offset(
+                **self._handover_offset(
                     bootstrap_lsn,
-                    bootstrap_lsn,
-                    bootstrap_lsn,
-                    None,
-                    "stream",
                     self._bootstrap_seed_table(table, schema_id, fingerprint),
                     schema_id,
                     self._pipeline_scope(),
+                    restart=restart,
                 ),
                 "update_fingerprint": _schema_fingerprint(table),
             }
@@ -908,15 +886,12 @@ class _DeleteChannelMixin:
                 raise InformixError(_m(204, table.exposed_name))
             table = self._refresh_table_schema(table, expected)
             high_water = int(start_offset.get("snapshot_lsn", start_offset.get("commit_lsn", 0)))
-            start_offset = _offset(
+            start_offset = self._handover_offset(
                 high_water,
-                high_water,
-                high_water,
-                None,
-                "stream",
                 table,
                 str(snapshot_checkpoint["schema_id"]),
                 self._pipeline_scope(snapshot_checkpoint),
+                self._offset_scopes(snapshot_checkpoint)[1],
             )
         return self._read_stream(table, start_offset, table_options, deletes=True)
 
@@ -1274,16 +1249,7 @@ class _DeleteChannelMixin:
             pipeline_scope,
             floor=not _replay_keeps_floor(table_options),
         )
-        return iter(()), _offset(
-            high_water,
-            high_water,
-            high_water,
-            None,
-            "stream",
-            table,
-            schema_id,
-            pipeline_scope,
-        )
+        return iter(()), self._handover_offset(high_water, table, schema_id, pipeline_scope)
 
     def _table_state_keys(self, table: Table) -> tuple[str, str]:
         # Docstring: Return the (connection, table) key pair that identifies a table's state.

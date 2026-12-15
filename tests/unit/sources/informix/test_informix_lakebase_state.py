@@ -1984,6 +1984,14 @@ class LakebaseProjectNamingTests(unittest.TestCase):
         for kind in ("delete-floor", "own-start"):
             self.assertIn(f"'/{kind}/' || (activity.record->>'pipeline_id')", sql)
 
+    def test_a_stale_pipelines_snapshot_restarts_go_with_it(self):
+        # A snapshot restart names its update as snapshot_scope, which outlives the update's
+        # cleanup: it went only once no pipeline read the table any more.
+        sql = lakebase_state._DELETE_STALE_PIPELINE_STATE
+        self.assertIn(
+            "target.record->>'snapshot_scope' LIKE activity.record->>'pipeline_id' || '_@_%%'", sql
+        )
+
     def test_an_unused_project_is_swept_with_the_admin_password_where_one_is_set(self):
         # Provisioning connects with lakebase.admin_password where one is set; the sweep
         # minted an OAuth token instead and gave it as that role's password, so where
