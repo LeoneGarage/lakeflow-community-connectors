@@ -61,10 +61,14 @@
 # shared CDC log reader can stop, and then no session gets anything, however many updates
 # run, until the engine restarts. Each bronze update that counts as after the workload
 # (above), the extra run's too, samples the server's CDC sessions while it runs, twice
-# CDC_SAMPLE_SECONDS apart. It
-# is a stall when that update wrote no rows although the targets differ, and in both samples
-# every activated session had returned nothing to its client: no session got anything from
-# the server's CDC reader. The cycle's final update is checked first, as soon as the targets
+# CDC_SAMPLE_SECONDS apart. It is a stall when that update wrote no rows although the
+# targets differ, and in both samples no activated session had returned anything past the
+# highest commit bronze holds: no session got anything new from the server's CDC reader.
+# Sessions may have returned records: one that starts below bronze's position (a restart
+# held back to where no transaction was open) returns what bronze already holds before it
+# reaches anything new. Seen 2026-12-15 with the concurrent workload: 11 of 12 sessions had
+# returned records, each up to the last commit bronze held for its tables, and the engine
+# restart delivered the rest. The cycle's final update is checked first, as soon as the targets
 # differ: a stall there restarts the engine before the extra run, which then reads what the
 # stall held back and whose compare gives the verdict. Otherwise the extra run's update is
 # checked once its targets still differ, as below. Seen on 2026-12-11 and 12-12: the reader
@@ -669,14 +673,29 @@ def activated(sample):
     return [s for s in sample.values() if s.get("State", "").startswith("ACTIVATED")]
 
 
-def reader_stopped(samples):
-    # True when the server's CDC reader gives no session anything: in both samples every
-    # activated session has returned nothing to its client, whatever count of records
-    # examined each reports (see the top). None when a sample has no activated session to
-    # judge by.
+def returned(session):
+    # The log position of the last record a session returned to its client (0 for none),
+    # or None when the sample doesn't say.
+    try:
+        return int(session.get(RETURNED), 16)
+    except (TypeError, ValueError):
+        return None
+
+
+def reader_stopped(samples, high_water):
+    # True when the server's CDC reader gave no session anything new: in both samples every
+    # activated session's last record returned to its client is at or below high_water, the
+    # highest commit bronze holds (none returned, 0x0, included), whatever count of records
+    # examined each reports (see the top). A session that starts below bronze's position
+    # returns what bronze already holds before it reaches anything new, so having returned
+    # records is no sign the reader is moving. None when a sample has no activated session
+    # to judge by or doesn't say what one returned.
     if len(samples) != 2 or not all(activated(sample) for sample in samples):
         return None
-    return all(s.get(RETURNED) == "0x0" for sample in samples for s in activated(sample))
+    positions = [returned(s) for sample in samples for s in activated(sample)]
+    if None in positions:
+        return None
+    return all(position <= high_water for position in positions)
 
 
 def watch_cdc(cycle, label, update_id):
@@ -695,9 +714,8 @@ def watch_cdc(cycle, label, update_id):
             except Exception as error:  # noqa: BLE001 - the stall check goes without it
                 event(cycle, "stall", f"{label}: could not sample the CDC sessions: {error}"[:500])
                 return None
-            stopped = reader_stopped(samples)
-            if stopped is not None:
-                return {"stopped": stopped, "samples": samples, "log": log}
+            if len(samples) == 2 and all(activated(sample) for sample in samples):
+                return {"samples": samples, "log": log}
         time.sleep(10)
     return None
 
@@ -710,6 +728,21 @@ def rows_written(update_id, p=None):
         f"WHERE origin.update_id = '{update_id}' AND event_type = 'flow_progress'"
     ).first()
     return int(row["n"])
+
+
+def bronze_high_water():
+    # The highest commit LSN bronze holds over every table's change log: what the server's
+    # CDC had delivered by the time an update that wrote nothing ended (see stall_check).
+    # None when a table can't be read.
+    parts = " UNION ALL ".join(
+        f"SELECT MAX(_informix_commit_lsn) c FROM {TARGET}.`{table}{BRONZE_SUFFIX}`"
+        for table in CC.TABLES
+    )
+    try:
+        row = spark.sql(f"SELECT MAX(c) c FROM ({parts})").first()
+    except Exception:  # noqa: BLE001 - the stall check goes without it
+        return None
+    return int(row["c"]) if row and row["c"] else 0
 
 
 def stall_check(cycle, update_id, cdc, label="the extra run"):
@@ -728,6 +761,15 @@ def stall_check(cycle, update_id, cdc, label="the extra run"):
             "found to sample while it ran",
         )
         return None
+    high_water = bronze_high_water()
+    if high_water is None:
+        event(
+            cycle,
+            "stall",
+            f"not established: {label} wrote no rows, but bronze's highest commit could not "
+            "be read to judge the CDC sessions by",
+        )
+        return None
     sessions = activated(cdc["samples"][0]) + activated(cdc["samples"][1])
     examined = {s.get(EXAMINED) for s in sessions}
     found = (
@@ -735,19 +777,22 @@ def stall_check(cycle, update_id, cdc, label="the extra run"):
         f"activated sessions {CDC_SAMPLE_SECONDS} s apart; {ACTIVATE.lower()} "
         f"{sorted({s.get(ACTIVATE) for s in sessions}, key=str)}, records examined "
         f"{sorted(examined, key=str)}, last returned "
-        f"{sorted({s.get(RETURNED) for s in sessions}, key=str)}; current log: {cdc['log']}"
+        f"{sorted({s.get(RETURNED) for s in sessions}, key=str)}; bronze's highest commit "
+        f"0x{high_water:x}; current log: {cdc['log']}"
     )[:1200]
-    if not cdc["stopped"]:
+    if not reader_stopped(cdc["samples"], high_water):
         event(
             cycle,
             "stall",
-            f"no stall: {label} wrote no rows, but a CDC session got records: {found}",
+            f"no stall: {label} wrote no rows, but a CDC session returned records past "
+            f"bronze's highest commit: {found}",
         )
         return None
     how = (
         "the server's CDC reader has stopped"
         if len(examined) == 1 and None not in examined
-        else "no CDC session got anything from the server (records examined differ)"
+        else "no CDC session got anything past bronze's highest commit (records examined "
+        "differ)"
     )
     event(cycle, "stall", f"CDC stall: {label} wrote no rows and {how}: {found}")
     return found
