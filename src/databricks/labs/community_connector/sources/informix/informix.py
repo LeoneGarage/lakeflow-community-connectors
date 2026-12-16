@@ -124,6 +124,7 @@ from databricks.labs.community_connector.sources.informix.informix_shards import
 from databricks.labs.community_connector.sources.informix.informix_snapshot_restart import (
     _SnapshotRestartMixin,
 )
+from databricks.labs.community_connector.sources.informix.informix_spill import _SpillMixin
 from databricks.labs.community_connector.sources.informix.informix_staging import _StagingMixin
 from databricks.labs.community_connector.sources.informix.informix_stream import _StreamMixin
 from databricks.labs.community_connector.sources.informix.informix_transactions import (
@@ -170,6 +171,7 @@ class InformixLakeflowConnect(  # pylint: disable=too-many-ancestors
     _SnapshotRestartMixin,
     _UnlMixin,
     _StreamMixin,
+    _SpillMixin,
     _SchemaMixin,
     LakeflowConnect,
     SupportsPartitionedStream,

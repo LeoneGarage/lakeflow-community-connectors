@@ -9,11 +9,13 @@ import time
 from typing import Any, Callable
 
 from databricks.labs.community_connector.sources.informix.cdc_protocol import (
+    DEFERRED_ROW,
     CdcFrameParser,
     CdcProtocolError,
     ColumnDescriptor,
     OpenTransactionRecords,
     cdc_routine,
+    decode_deferred,
     decode_frame,
     metadata_column_names,
 )
@@ -343,6 +345,13 @@ class PurePythonInformixBridge(
             # before.
             after = after if after is not None else getattr(self, "cdc_read_after", None)
             passed = after is None
+            # Such a poll leaves its changes' values undecoded until their COMMIT: one at or
+            # below ``after`` ends a transaction served already, which the poll drops whole,
+            # and decoding the values was most of what reading it again cost. By transaction,
+            # in the order they came; decoded at a COMMIT above ``after``, or as the poll
+            # ends with the transaction still open.
+            defer = after is not None
+            deferred: dict[int, list[dict[str, Any]]] = {}
             records = []
             budget_records = 0
             halted = False
@@ -355,6 +364,8 @@ class PurePythonInformixBridge(
             chunk_buffer = TransactionBuffer() if on_chunk is not None else None
             chunk_committed: list[Any] = []
             chunk_flushed_timeout = False
+            # Whether a chunk went to ``on_chunk``: then nothing reads this poll's records.
+            chunk_flushed = False
             open_transactions = OpenTransactionRecords()
             max_transaction_records = int(self.options.get("cdc.max.transaction.records", "100000"))
             max_poll_records = int(self.options.get("cdc.max.poll.records", "200000"))
@@ -388,6 +399,20 @@ class PurePythonInformixBridge(
             # metadata record describes, as reading each table at its record did.
             capture_catalog: dict[tuple[str, str], dict[str, Any]] | None = None
 
+            def _decode(record: dict[str, Any]) -> None:
+                # A change's values, decoded where they were left undecoded (decode_frame's
+                # defer_rows), with a failure named by its frame as decode_frame's is.
+                frame = (record.get(DEFERRED_ROW) or (None,))[0]
+                try:
+                    decode_deferred(record)
+                except CdcProtocolError as error:
+                    if isinstance(error.__cause__, UnicodeDecodeError):
+                        raise _cdc_text_error(frame, error, start_lsn) from error
+                    raise _stale_capture_label_error(frame, error, start_lsn) from error
+
+            if spill is not None:
+                spill.decode = _decode
+
             def _spill_open(tx_id: int) -> None:
                 # Its changes, and any DISCARD among them, go to the spill in order; its
                 # BEGIN stays here for the transaction buffer, with a SPILLING record per
@@ -395,6 +420,8 @@ class PurePythonInformixBridge(
                 # transaction IDs, so only what follows its latest BEGIN is its own: an
                 # earlier transaction with this ID stays as it was.
                 nonlocal retained_bytes
+                # Its changes go to the spill, which decodes those it keeps.
+                deferred.pop(tx_id, None)
                 begin = max(
                     (
                         index
@@ -412,8 +439,8 @@ class PurePythonInformixBridge(
                     for table, live in spill.start(tx_id, begin_lsn, own).items()
                 ]
                 records.extend(marks)
-                if chunk_buffer is not None and tx_id in chunk_buffer.open:
-                    open_tx = chunk_buffer.open[tx_id]
+                open_tx = None if chunk_buffer is None else chunk_buffer.transaction(tx_id)
+                if open_tx is not None:
                     open_tx.records.clear()
                     open_tx.pending_before = None
                     for mark in marks:
@@ -505,6 +532,8 @@ class PurePythonInformixBridge(
 
             def _flush_stream_chunk(is_timeout: bool) -> bool:
                 nonlocal budget_records, safe_restart, next_pending, chunk_flushed_timeout
+                nonlocal chunk_flushed
+                chunk_flushed = True
                 clock_ok = getattr(self, "_frontier_clock_ok", True)
                 safe_restart, next_pending = _resolve_safe_restart(
                     safe_restart,
@@ -568,7 +597,10 @@ class PurePythonInformixBridge(
                 for frame in parser.feed(chunk):
                     try:
                         record = decode_frame(
-                            frame, labels, null_byte=getattr(self, "_null_byte", "keep")
+                            frame,
+                            labels,
+                            null_byte=getattr(self, "_null_byte", "keep"),
+                            defer_rows=defer,
                         )
                     except CdcProtocolError as error:
                         if isinstance(error.__cause__, UnicodeDecodeError):
@@ -581,7 +613,11 @@ class PurePythonInformixBridge(
                         and record["op"] in _DATA_OPS
                         and spill.holds(int(record.get("tx_id") or 0))
                     ):
-                        size = len(frame) + _deep_size(record)
+                        # Not its values left undecoded: the frame is counted, and the layout
+                        # is every change's of the table (as ``seen``, it is not walked).
+                        size = len(frame) + _deep_size(
+                            record, {id(record[DEFERRED_ROW])} if DEFERRED_ROW in record else None
+                        )
                         retained_bytes += size
                         # A DISCARD goes with the changes when the transaction spills.
                         if record["op"] in _DATA_OPS or record["op"] == "DISCARD":
@@ -660,6 +696,8 @@ class PurePythonInformixBridge(
                         if "tx_id" in record:
                             tx_records[tx_id] = tx_records.get(tx_id, 0) + 1
                             tx_bytes[tx_id] = tx_bytes.get(tx_id, 0) + size
+                        if DEFERRED_ROW in record:
+                            deferred.setdefault(tx_id, []).append(record)
                         if chunk_buffer is not None and record["op"] != "COMMIT":
                             chunk_buffer.feed(record)
                     if record["op"] == "COMMIT":
@@ -683,6 +721,8 @@ class PurePythonInformixBridge(
                     if passed and record["op"] not in {"METADATA", "TIMEOUT"}:
                         budget_records += 1
                     if record["op"] == "BEGIN":
+                        # A new transaction under a reused ID: none of the last one's changes.
+                        deferred.pop(tx_id, None)
                         open_transactions.begin(tx_id)
                         held_bytes.pop(tx_id, None)
                         begins[tx_id] = int(record["lsn"])
@@ -696,7 +736,33 @@ class PurePythonInformixBridge(
                         open_transactions.discard(tx_id, int(record["lsn"]))
                         if spilling:
                             spill.discard(tx_id, int(record["lsn"]))
+                        if tx_id in deferred:
+                            # Taken back, they are never decoded: the transaction buffer drops
+                            # them, and what is left undecoded goes from the records.
+                            deferred[tx_id] = [
+                                item
+                                for item in deferred[tx_id]
+                                if int(item["lsn"]) < int(record["lsn"])
+                            ]
                     elif record["op"] in {"COMMIT", "ROLLBACK"}:
+                        pending = deferred.pop(tx_id, ())
+                        if record["op"] == "COMMIT" and (
+                            after is None or int(record["lsn"]) > after
+                        ):
+                            for item in pending:
+                                _decode(item)
+                            if pending and max_poll_bytes:
+                                # Counted as a decoded change is, and with its transaction, so
+                                # that compacting it takes them off again.
+                                added = sum(_deep_size(item["row"]) for item in pending)
+                                retained_bytes += added
+                                tx_bytes[tx_id] = tx_bytes.get(tx_id, 0) + added
+                            if pending and chunk_buffer is not None:
+                                chunk_buffer.resolve(tx_id)
+                        elif pending and chunk_buffer is not None:
+                            # Served already: it goes as a commit with no changes, which nothing
+                            # takes (read_after), their values never decoded.
+                            chunk_buffer.strip(tx_id)
                         open_transactions.finish(tx_id)
                         held_bytes.pop(tx_id, None)
                         begin = begins.pop(tx_id, None)
@@ -758,6 +824,23 @@ class PurePythonInformixBridge(
                     ):
                         if not _flush_stream_chunk(False):
                             halted = True
+            # The transactions still open: their changes are decoded, as they would have been
+            # as they came, for a caller that reads the poll's records. A shard's session that
+            # hands its transactions over (on_chunk), as it has or does below, takes only the
+            # tables of those still open (_note_open_state), and reads them again whole once
+            # they commit. What is left undecoded is changes of transactions served already,
+            # which go as compaction drops them.
+            handed_over = on_chunk is not None and (
+                chunk_flushed or (not chunk_flushed_timeout and (chunk_committed or timed_out))
+            )
+            for tx_id, pending in () if handed_over else deferred.items():
+                for item in pending:
+                    _decode(item)
+                if chunk_buffer is not None:
+                    chunk_buffer.resolve(tx_id)
+            deferred.clear()
+            if defer:
+                records[:] = [item for item in records if DEFERRED_ROW not in item]
             safe_restart, next_pending = _resolve_safe_restart(
                 safe_restart,
                 max_non_begin_lsn,

@@ -4,18 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import json
 import logging
-import math
-import os
 import secrets
 import time
-import types
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
-from databricks.labs.community_connector.sources.informix.informix_bridge import (
-    PurePythonInformixBridge,
-)
 from databricks.labs.community_connector.sources.informix.informix_copy_judge import (
     _channel_spilled_parts,
 )
@@ -50,13 +43,9 @@ from databricks.labs.community_connector.sources.informix.informix_offsets impor
     _with_backlog_streak,
 )
 from databricks.labs.community_connector.sources.informix.informix_options import (
-    _CDC_SPILL_LIST_SECONDS,
-    _CDC_SPILL_RECORD_TYPE,
     _CDC_SPILL_RECORDS_OPTION,
-    _CDC_SPILL_SCHEMA,
     _DAEMON_SLOT_MARKER_OPTION,
     _DEFAULT_CDC_MAX_RECORDS,
-    _DEFAULT_CDC_SPILL_RECORDS,
     _DEFAULT_CONNECTION_WAIT_TIMEOUT_SECONDS,
     _DEFAULT_MAX_CONCURRENT_CONNECTIONS,
     _DEFAULT_MAX_RECORDS_PER_BATCH,
@@ -65,7 +54,6 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _LAKEBASE_RECONNECT_BASE_SECONDS,
     _LAKEBASE_RECONNECT_MAX_RETRIES,
     _LAKEBASE_RECONNECT_MAX_SECONDS,
-    _PIPELINE_SCOPE,
     _REPLAY_CONNECTION_WAIT_BUDGET_OPTION,
     _REPLAY_UNBOUNDED_ROWS,
     _SHARED_CDC_BUFFER_OPTION,
@@ -84,7 +72,6 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
     _SNAPSHOT_SCAN_CURSOR,
     _SNAPSHOT_SCAN_KEYSET,
     _SNAPSHOT_SCAN_OPTION,
-    _SPILL_RUN_NAME,
     _T,
     InformixError,
     _m,
@@ -92,7 +79,6 @@ from databricks.labs.community_connector.sources.informix.informix_options impor
 from databricks.labs.community_connector.sources.informix.informix_registration import (
     ConnectionCapacityUnavailable,
     LogRetentionError,
-    SharedStateAccessUnavailable,
     Table,
 )
 from databricks.labs.community_connector.sources.informix.informix_shards import (
@@ -106,438 +92,19 @@ from databricks.labs.community_connector.sources.informix.informix_table_rows im
     _landing_records,
     _project_transaction,
 )
-from databricks.labs.community_connector.sources.informix.informix_transactions import (
-    CommittedTransaction,
-    _CdcSpill,
-    _is_path,
-    _spill_run_consumed,
-    _spill_scope,
-)
 from databricks.labs.community_connector.sources.informix.informix_unload import _offset
 from databricks.labs.community_connector.sources.informix.lakebase_state import (
     connection_lost_error_types,
-    delete_spill_run,
-    list_spill_runs,
-    merge_spill_run,
-    publish_state_record,
-    read_state_record,
-    reset_spill_runs,
 )
 from databricks.labs.community_connector.sources.informix.sqli_codec import (
     SqliProtocolError,
     reconnectable_error,
 )
 
-# Added to how long ago a read began where its spilled-run marks are checked against a
-# reset (_settle_spilled_runs).
-_SPILL_RESET_MARGIN_SECONDS = 10.0
-
 
 class _StreamMixin:
     # Docstring: The CDC stream: spills, shared sessions, snapshot drain workers and stream
     # batches.
-
-    def _cdc_spill(self, captures: Sequence[dict[str, Any]]) -> _CdcSpill | None:
-        # Docstring: The spill writer for one poll over ``captures``, or None when
-        # cdc.spill.records is 0. Pages go to the staging Volume under the pipeline's spill
-        # scope (see _spill_scope), in a "cdc-spill" stage the stale-stage sweep also clears.
-
-        threshold = int(self.options.get(_CDC_SPILL_RECORDS_OPTION, _DEFAULT_CDC_SPILL_RECORDS))
-        scope = _spill_scope(getattr(self, "_registration_scope", None))
-        if (
-            threshold <= 0
-            or not getattr(self, "_snapshot_staging_location", None)
-            # A reader without a scope can't name pages another process finds: it keeps
-            # every transaction in memory instead of failing the read.
-            or scope is None
-        ):
-            return None
-        natives = {str(c["logical_identity"]): str(c["identity"]) for c in captures}
-        # Each table's run is named by its own capture, so the upsert and delete channels,
-        # whose shards capture different sets of tables, name the same pages.
-        # And by string.null.byte, applied before a change is spilled: a restart under
-        # another one took up the pages of the first.
-        null_byte = _null_byte_mode(self.options)
-        layouts = {
-            str(c["logical_identity"]): hashlib.sha256(
-                json.dumps([c, null_byte], sort_keys=True, default=str).encode("utf-8")
-            ).hexdigest()[:12]
-            for c in captures
-        }
-        # Whether each run this poll writes is consumed already, asked once per run.
-        consumed: dict[str, bool] = {}
-
-        def write(native: str, name: str, run: str, page_index: int, records: list) -> None:
-            target = types.SimpleNamespace(
-                native_identity=native, exposed_name=name, primary_keys=()
-            )
-            self._maybe_sweep_stale_snapshot_stages(target)
-            if run not in consumed:
-                # A poll writes a run from its first page, whose first record is the
-                # table's first change in the transaction.
-                first = records[0]["lsn"] if page_index == 0 and records else None
-                consumed[run] = self._register_spill_run(native, scope, run, first)
-            if consumed[run]:
-                # Every channel has committed past this transaction, so no batch reads these
-                # pages: a poll that reads it again (a shard reading below it for another
-                # table) writes none.
-                return
-            # The upsert and delete channels read the same transaction under the same
-            # capture and scope, so they name the same pages with the same contents: a page
-            # the other channel has written already is kept, not encoded and written again.
-            # Both are written atomically, so one that exists is whole.
-            namespace = self._snapshot_stage_namespace_for(native, scope, _CDC_SPILL_SCHEMA)
-            page = f"page-{page_index:08d}"
-            try:
-                if _is_path(os.path.join(namespace, "runs", run, page, "data.json.gz")):
-                    return
-            except OSError:
-                # Written over REST, the page needs no mount, which only says whether it
-                # is there already: a dropped one failed the shard's poll. It is written
-                # again, with the same contents.
-                if self._staging_transport() is None:
-                    raise
-            self._publish_snapshot_stage_page(
-                target, scope, _CDC_SPILL_SCHEMA, run, page_index, records, None
-            )
-
-        def delete(native: str, run: str) -> None:
-            # A rolled-back transaction: its pages and its record go.
-            path = os.path.join(
-                self._snapshot_stage_namespace_for(native, scope, _CDC_SPILL_SCHEMA), "runs", run
-            )
-            # The removal's directory opens raise SharedStateAccessUnavailable once their
-            # retries of a denied or dropped Volume run out.
-            with contextlib.suppress(OSError, SharedStateAccessUnavailable):
-                PurePythonInformixBridge._remove_connection_slot_tree(path)
-            key = self._spill_run_key(native, scope, run)
-            self._spill_run_state(
-                run,
-                lambda: delete_spill_run(
-                    self._lakebase_connection(), self._lakebase_state_namespace(), key
-                ),
-            )
-
-        def commit(native: str, run: str, commit_lsn: int) -> None:
-            # The commit LSN finishes the run for each channel whose checkpoint reaches it.
-            record = {**self._spill_run_record(native, scope, run), "commit_lsn": str(commit_lsn)}
-            key = self._spill_run_key(native, scope, run)
-            merged = self._spill_run_state(
-                run,
-                lambda: merge_spill_run(
-                    self._lakebase_connection(), self._lakebase_state_namespace(), key, record
-                ),
-            )
-            if merged is not None and _spill_run_consumed(merged):
-                # The last channel finished the run while this poll wrote it (it asked at
-                # its first page), so the pages written since have no reader.
-                path = os.path.join(
-                    self._snapshot_stage_namespace_for(native, scope, _CDC_SPILL_SCHEMA),
-                    "runs",
-                    run,
-                )
-                self._snapshot_cleanup_executor().submit(self._delete_spill_pages, path, key)
-
-        return _CdcSpill(threshold, write, delete, layouts, scope, natives, commit)
-
-    def _reset_spilled_runs(self, table: Table, channels: list[str], start_lsn: int) -> None:
-        # Docstring: Before ``channels`` read the table again from ``start_lsn``: its spilled
-        # runs above it are not finished for them (see reset_spill_runs), so a poll writes
-        # their pages again.
-
-        scope = _spill_scope(getattr(self, "_registration_scope", None))
-        if scope is None or not getattr(self, "_snapshot_staging_location", None):
-            return
-        native = table.native_identity
-        self._state(
-            reset_spill_runs,
-            self._lakebase_state_namespace(),
-            "/".join((*self._table_state_keys_for(native), _CDC_SPILL_SCHEMA, scope)),
-            channels,
-            start_lsn,
-            operation="spilled-run reset",
-        )
-        # This process's own pending runs go with them, listed again at the next settlement.
-        for channel in channels:
-            self._spill_runs.pop((native, channel), None)
-            self._spill_runs_listed.pop((native, channel), None)
-
-    def _spill_run_key(self, native_identity: str, scope: str, run: str) -> str:
-        # Docstring: A run's Lakebase record key, under its table's state prefix so the
-        # table-state GC removes it with the table.
-
-        return "/".join(
-            (*self._table_state_keys_for(native_identity), _CDC_SPILL_SCHEMA, scope, run)
-        )
-
-    @staticmethod
-    def _spill_run_record(native_identity: str, scope: str, run: str) -> dict[str, Any]:
-        return {
-            "format_version": 1,
-            "table": native_identity,
-            "spill_scope": scope,
-            "run": run,
-            "begin_lsn": run.split("-")[1],
-            "done": {},
-        }
-
-    def _spill_run_state(self, run: str, thunk):
-        # Docstring: One Lakebase update of a run's record, or None when it fails.
-        #
-        # Best-effort: without the record the pages are written all the same, and only their
-        # cleanup falls to the retention sweep.
-
-        try:
-            return self._state_op_with_reconnect(thunk, operation="spilled-run record")
-        except Exception:  # pylint: disable=broad-except
-            # 429: Cannot update spilled CDC run {} in Lakebase; its pages are left for the
-            # retention sweep
-            logging.getLogger(__name__).warning(_m(429, run), exc_info=True)
-            return None
-
-    def _register_spill_run(self, native_identity: str, scope: str, run: str, first=None) -> bool:
-        # Docstring: Record a run a poll writes in Lakebase, with the LSN of its first change
-        # when known; report whether it is consumed.
-
-        record = self._spill_run_record(native_identity, scope, run)
-        if first is not None:
-            record["first_lsn"] = str(first)
-        key = self._spill_run_key(native_identity, scope, run)
-        elected = self._spill_run_state(
-            run,
-            lambda: publish_state_record(
-                self._lakebase_connection(),
-                self._lakebase_state_namespace(),
-                key,
-                record,
-                record_type=_CDC_SPILL_RECORD_TYPE,
-            ),
-        )
-        return elected is not None and _spill_run_consumed(elected)
-
-    def _note_spilled_runs(self, spilled, tx: CommittedTransaction, deletes: bool) -> None:
-        # Docstring: Remember the runs of a spilled transaction this channel serves, by commit.
-
-        channel = "delete" if deletes else "upsert"
-        for part in spilled:
-            runs = self._spill_runs.setdefault((str(part["native_identity"]), channel), {})
-            entry = (str(part["pipeline_scope"]), tx.begin_lsn, tx.commit_lsn, None)
-            runs[str(part["run"])] = entry
-
-    # pylint: disable-next=too-many-locals
-    def _settle_spilled_runs(
-        self, table: Table, checkpoint: dict, options, deletes: bool, current_lsn=None
-    ) -> None:
-        # Docstring: Mark the spilled runs this channel has committed past, in Lakebase, and
-        # delete the pages of each run whose last channel this is.
-        #
-        # Spark gives a reader only a start it has committed, and _recover never serves a
-        # transaction at or below it, so a run is finished for this channel once the start's
-        # commit LSN reaches its transaction's commit: the commit of a run this reader served,
-        # or the commit LSN a poll recorded at the COMMIT. The restart LSN proves nothing, past
-        # the BEGIN or the first change alike: Informix hands a channel a transaction whose
-        # BEGIN is below it when the first captured change came later, and a stream started at
-        # a snapshot or delete-bootstrap boundary restarts at the boundary while a shared shard
-        # reading from below it still hands over a transaction open across it. So a run no
-        # poll saw commit (an update stopped inside it) waits for a later COMMIT or ROLLBACK,
-        # or for its record to expire, unless its first change names a logical log ahead of
-        # the source's current one: the source reinitialized its log, and every checkpoint
-        # from before that fails (error 284). ``current_lsn`` samples that position, and is
-        # called only after a listing, so after every listed record existed: an earlier
-        # sample can name an older log than a live run's first change. A read served from a
-        # shard view passes none, since the view's position predates the read that published
-        # it, so there such a run waits for a direct read or its expiry. Runs are listed from
-        # Lakebase at the first read and every _CDC_SPILL_LIST_SECONDS, which also expires the
-        # table's old records of every pipeline, their stale pages with them, so a channel that
-        # read a transaction in memory finishes the other shard's run too. Not called on a replay,
-        # whose later polls start at positions Spark has not committed. The table's channels
-        # are the upsert one and, unless it is append-only, the delete one: the connector
-        # already serves one of each per table per pipeline.
-
-        scope = _spill_scope(getattr(self, "_registration_scope", None))
-        if scope is None or not getattr(self, "_snapshot_staging_location", None):
-            return
-        native = table.native_identity
-        channel = "delete" if deletes else "upsert"
-        pending = self._spill_runs.setdefault((native, channel), {})
-        now = time.monotonic()
-        due = now - self._spill_runs_listed.get((native, channel), -math.inf)
-        due = due >= _CDC_SPILL_LIST_SECONDS
-        if not due and not pending:
-            return
-        namespace = self._lakebase_state_namespace()
-        # Set while the sampler runs: it is an Informix query, so its errors (a lost capacity
-        # lease included) go to the read like any bridge call's, not to the Lakebase handler.
-        sampling = False
-        try:
-            if due:
-                prefix = "/".join((*self._table_state_keys_for(native), _CDC_SPILL_SCHEMA))
-                retention = self._snapshot_staging_retention_seconds
-                listed, expired = self._state(
-                    list_spill_runs,
-                    namespace,
-                    prefix,
-                    scope,
-                    channel,
-                    retention,
-                    operation="spilled-run listing",
-                )
-                self._spill_runs_listed[(native, channel)] = now
-                for record in expired:
-                    # Only a record of this table, with a scope and run of the shapes the
-                    # connector writes, names pages to delete.
-                    run_scope, run = str(record.get("spill_scope")), str(record.get("run"))
-                    if (
-                        record.get("table") == native
-                        and _PIPELINE_SCOPE.fullmatch(run_scope)
-                        and _SPILL_RUN_NAME.fullmatch(run)
-                    ):
-                        path = os.path.join(
-                            self._snapshot_stage_namespace_for(
-                                native, run_scope, _CDC_SPILL_SCHEMA
-                            ),
-                            "runs",
-                            run,
-                        )
-                        self._snapshot_cleanup_executor().submit(
-                            self._remove_stale_stage_run, path, time.time() - retention
-                        )
-                runs = {
-                    str(record["run"]): (
-                        scope,
-                        int(record["begin_lsn"]),
-                        int(record["commit_lsn"]) if record.get("commit_lsn") else None,
-                        int(record["first_lsn"]) if record.get("first_lsn") else None,
-                    )
-                    for record in listed
-                    if _SPILL_RUN_NAME.fullmatch(str(record.get("run")))
-                }
-                for run, entry in list(pending.items()):
-                    # A listed run gone since (rolled back, finished, expired) is dropped; a
-                    # served one keeps the commit it was served with.
-                    if entry[2] is None and run not in runs:
-                        del pending[run]
-                for run, entry in runs.items():
-                    if run not in pending or pending[run][2] is None:
-                        pending[run] = entry
-            commit = int(checkpoint["commit_lsn"])
-            log = None
-            if (
-                due
-                and current_lsn is not None
-                and any(entry[2] is None and entry[3] is not None for entry in pending.values())
-            ):
-                sampling = True
-                log = int(current_lsn()) >> 32
-                sampling = False
-            finished = [
-                (run, entry)
-                for run, entry in pending.items()
-                if (entry[2] is not None and entry[2] <= commit)
-                or (entry[2] is None and None not in (entry[3], log) and entry[3] >> 32 > log)
-            ]
-            if not finished:
-                return
-            required = (
-                ["upsert"] if self._append_only_table(table, options) else ["upsert", "delete"]
-            )
-            for run, (run_scope, _begin, commit_lsn, _first) in finished:
-                record = {
-                    **self._spill_run_record(native, run_scope, run),
-                    "done": {channel: True},
-                    "required": required,
-                }
-                if commit_lsn is not None:
-                    # The commit this channel knows, served or listed: the poll's own write
-                    # of it is best-effort, and a channel that never served the run (a
-                    # reader started since) finishes it by the record's commit alone.
-                    record["commit_lsn"] = str(commit_lsn)
-                key = self._spill_run_key(native, run_scope, run)
-                marked = self._state(
-                    self._merge_spill_mark,
-                    namespace,
-                    key,
-                    record,
-                    operation="spilled-run settlement",
-                )
-                del pending[run]
-                if _spill_run_consumed(marked):
-                    path = os.path.join(
-                        self._snapshot_stage_namespace_for(native, run_scope, _CDC_SPILL_SCHEMA),
-                        "runs",
-                        run,
-                    )
-                    self._snapshot_cleanup_executor().submit(self._delete_spill_pages, path, key)
-        except Exception:  # pylint: disable=broad-except
-            if sampling:
-                raise
-            # 430: Cannot update the spilled CDC runs of '{}' in Lakebase; trying again on the
-            # next batch
-            logging.getLogger(__name__).warning(_m(430, table.exposed_name), exc_info=True)
-
-    def _merge_spill_mark(self, connection, namespace: str, key: str, record: dict) -> dict:
-        # Docstring: merge_spill_run with the read's age taken as the statement goes out, on
-        # each attempt: taken once before the runs were marked, it went stale as they were (a
-        # slow mark, a reconnect's backoff) and told Lakebase the read began later than it
-        # did, so a reset since then no longer refused the mark.
-
-        return merge_spill_run(connection, namespace, key, record, self._spill_mark_since())
-
-    def _spill_mark_since(self) -> float:
-        # Docstring: How many seconds ago this read began, before it chose where to read from
-        # (_marks_read_start), plus a margin for the statement's own way to Lakebase.
-        #
-        # A channel taken off a run since (_reset_spilled_runs, a new snapshot below this
-        # read's checkpoint) is not marked done again from that checkpoint (_MERGE_SPILL_RUN).
-        # Read on from it, it put the mark back; the run's pages went once the other channel
-        # finished, and the read that started again below the run found none (221). A mark
-        # refused waits for a later read.
-
-        started = getattr(self._call_state(), "read_started", None)
-        elapsed = time.monotonic() - started if started is not None else 0.0
-        return _SPILL_RESET_MARGIN_SECONDS + elapsed
-
-    def _delete_spill_pages(self, path: str, key: str | None = None) -> None:
-        # Docstring: Delete a consumed run's pages, then the run once nothing else is in it.
-        #
-        # A candidate page another writer is still renaming into place keeps the run, for
-        # the retention sweep. With the run's record ``key``, each page goes only while the
-        # record still says every channel finished the run: queued on the cleanup pool
-        # behind other work, the delete ran after a reset had taken the run off a channel
-        # (_reset_spilled_runs) and a poll had found the pages there and written none, and
-        # the read of the run found none (221). A run that is not, or whose record can't be
-        # read, keeps its pages for the retention sweep. The record is read on a connection
-        # of the delete's own: the pool's thread is not the read's, and a psycopg connection
-        # can't be shared between threads.
-
-        try:
-            names = sorted(os.listdir(path))
-        except OSError:
-            return
-        connection, namespace = None, ""
-        try:
-            if key is not None:
-                state = getattr(self, "_lakebase_state", None)
-                if state is None:
-                    return
-                connection = state.connect()
-                namespace = self._lakebase_state_namespace()
-            for name in names:
-                if not name.startswith("page-"):
-                    continue
-                if connection is not None:
-                    record = read_state_record(connection, namespace, key)
-                    if record is None or not _spill_run_consumed(record):
-                        return
-                self._delete_snapshot_page(os.path.join(path, name))
-        except Exception:  # pylint: disable=broad-except
-            return
-        finally:
-            if connection is not None:
-                with contextlib.suppress(Exception):
-                    connection.close()
-        with contextlib.suppress(OSError):
-            os.rmdir(path)
 
     def _snapshot_read_with_reconnect(self, thunk, *, table: Table, operation: str):
         # Docstring: Run one snapshot page or key-bound read, retrying in place on a drop.

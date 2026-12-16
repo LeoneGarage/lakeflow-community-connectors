@@ -33,6 +33,9 @@ RECORD_TYPES = {
 }
 _OP_TYPES = {40, 41, 42, 43}
 CDC_ROUTINE_DATABASE = "syscdcv1"
+# Where decode_frame(defer_rows=True) leaves a change's frame and column layout, its values
+# not yet decoded: decode_deferred fills in "row" (and "nul") from it and removes it.
+DEFERRED_ROW = "_deferred_row"
 
 
 def cdc_routine(name: str) -> str:
@@ -178,7 +181,13 @@ def decode_frame(
     columns_by_label: dict[int, tuple[ColumnDescriptor, ...]],
     *,
     null_byte: str = "keep",
+    defer_rows: bool = False,
 ) -> dict:
+    # Docstring: One CDC record. With ``defer_rows`` a change's values are left undecoded
+    # (DEFERRED_ROW) for decode_deferred: a poll that reads again transactions it served
+    # already drops them whole at their COMMIT, and decoding their values was most of what
+    # reading them cost.
+
     if len(frame) < FIXED_HEADER:
         raise CdcProtocolError("truncated CDC fixed header")
     header_size, payload_size, reserved, kind = struct.unpack_from(">IIII", frame)
@@ -198,7 +207,7 @@ def decode_frame(
         columns = columns_by_label.get(label)
         if columns is None:
             raise CdcProtocolError(f"operation references unknown capture label {label}")
-        _operation_row(record, payload, columns, null_byte)
+        _operation_row(record, payload, columns, null_byte, frame if defer_rows else None)
     elif kind == 1:
         _require_header(header, 24, op)
         lsn, tx_id, timestamp, user_id = struct.unpack_from(">Qiqi", header)
@@ -229,6 +238,21 @@ def decode_frame(
     return record
 
 
+def decode_deferred(record: dict) -> dict:
+    # Docstring: Decode in place the values decode_frame(defer_rows=True) left in ``record``,
+    # as decode_frame would have, raising as it would; a record without any is left as it is.
+
+    deferred = record.get(DEFERRED_ROW)
+    if deferred is None:
+        return record
+    frame, columns, null_byte = deferred
+    header_size = struct.unpack_from(">I", frame)[0]
+    _operation_row(record, memoryview(frame)[header_size:], columns, null_byte)
+    # Only once decoded: a failure names the frame it failed on.
+    del record[DEFERRED_ROW]
+    return record
+
+
 def frame_log_file(frame: bytes) -> int | None:
     # Docstring: Return the logical log file a data frame's LSN names, when discoverable.
     #
@@ -247,12 +271,20 @@ def frame_log_file(frame: bytes) -> int | None:
 
 
 def _operation_row(
-    record: dict, payload: memoryview, columns: tuple[ColumnDescriptor, ...], null_byte: str
+    record: dict,
+    payload: memoryview,
+    columns: tuple[ColumnDescriptor, ...],
+    null_byte: str,
+    deferred_frame: bytes | None = None,
 ) -> None:
     # Docstring: Decode an operation's row into ``record``, with "nul" naming the columns
     # string.null.byte changed a value of: an index-ordered snapshot can't place the change
-    # by them, as the SQLI client tells its reads.
+    # by them, as the SQLI client tells its reads. Given its ``deferred_frame``, leave it for
+    # decode_deferred instead (decode_frame's defer_rows).
 
+    if deferred_frame is not None:
+        record[DEFERRED_ROW] = (deferred_frame, columns, null_byte)
+        return
     altered: list[str] = []
     record["row"] = decode_row(payload, columns, null_byte=null_byte, altered=altered)
     if altered:
@@ -798,6 +830,8 @@ __all__ = [
     "datetime_from_text",
     "apply_null_byte",
     "cdc_routine",
+    "DEFERRED_ROW",
+    "decode_deferred",
     "decode_frame",
     "decode_interval",
     "interval_layout",

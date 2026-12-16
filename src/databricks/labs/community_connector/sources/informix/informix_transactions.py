@@ -9,7 +9,6 @@ import errno
 import hashlib
 import hmac
 import ipaddress
-import json
 import logging
 import os
 import random
@@ -24,6 +23,7 @@ from typing import Any, Callable, Iterator
 
 from pyspark.sql.types import DecimalType, IntegerType, LongType, StringType
 
+from databricks.labs.community_connector.sources.informix.cdc_protocol import DEFERRED_ROW
 from databricks.labs.community_connector.sources.informix.informix_filters import (
     _INTEGER_RANKS,
     _INTEGER_RESULT_FUNCTIONS,
@@ -54,10 +54,8 @@ from databricks.labs.community_connector.sources.informix.informix_keys import (
     _variable_decimal_target,
 )
 from databricks.labs.community_connector.sources.informix.informix_options import (
-    _CDC_SPILL_PAGE_RECORDS,
     _DATA_OPS,
     _LSN_DECIMAL_WIDTH,
-    _PIPELINE_SCOPE,
     _UNLOAD_FLOAT_TYPES,
     COMMIT_LSN,
     COMMIT_TIME,
@@ -992,6 +990,31 @@ def _lsn(record: dict[str, Any]) -> int:
         raise InformixError(_m(343, record)) from error
 
 
+# An UPDATE paired before its images' values were decoded (Transaction.append): the two
+# images, merged once they are (_merged_update).
+_UPDATE_IMAGES = "_update_images"
+
+
+def _merged_update(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    # Docstring: An UPDATE's before- and after-image, merged into the one change it is.
+
+    merged = dict(after)
+    merged["op"] = "UPDATE"
+    merged["before"] = before.get("before", before.get("row"))
+    merged["after"] = after.get("after", after.get("row"))
+    # The merged record is sequenced at the after-image. Keep the before-image's
+    # own, strictly earlier, log position too: the append path's old-key
+    # tombstone for a key-changing UPDATE is sequenced there, so it never ties
+    # with the new key's after-image on the cursor.
+    merged["before_lsn"] = _lsn(before)
+    # The columns string.null.byte changed in either image (see decode_frame): the
+    # after-image's alone left a before-image's changed index value unseen.
+    nul = [*before.get("nul", ()), *after.get("nul", ())]
+    if nul:
+        merged["nul"] = nul
+    return merged
+
+
 @dataclass(eq=False, repr=False)
 class Transaction:
     tx_id: int
@@ -1036,22 +1059,17 @@ class Transaction:
                 raise InformixError(
                     _m(508, record.get("table"), self.tx_id, self.pending_before.get("table"))
                 )
-            merged = dict(record)
-            merged["op"] = "UPDATE"
-            merged["before"] = self.pending_before.get("before", self.pending_before.get("row"))
-            merged["after"] = record.get("after", record.get("row"))
-            # The merged record is sequenced at the after-image. Keep the before-image's
-            # own, strictly earlier, log position too: the append path's old-key
-            # tombstone for a key-changing UPDATE is sequenced there, so it never ties
-            # with the new key's after-image on the cursor.
-            merged["before_lsn"] = _lsn(self.pending_before)
-            # The columns string.null.byte changed in either image (see decode_frame): the
-            # after-image's alone left a before-image's changed index value unseen.
-            nul = [*self.pending_before.get("nul", ()), *record.get("nul", ())]
-            if nul:
-                merged["nul"] = nul
+            if DEFERRED_ROW in record or DEFERRED_ROW in self.pending_before:
+                # Their values not decoded yet (decode_frame's defer_rows): the images are
+                # paired once they are (TransactionBuffer.resolve). Until then the UPDATE
+                # holds its place, its table and its positions, as the merged one would.
+                held = {key: value for key, value in record.items() if key != DEFERRED_ROW}
+                held.update(op="UPDATE", before_lsn=_lsn(self.pending_before))
+                held[_UPDATE_IMAGES] = (self.pending_before, record)
+                self.records.append(held)
+            else:
+                self.records.append(_merged_update(self.pending_before, record))
             self.pending_before = None
-            self.records.append(merged)
             return
         if self.pending_before is not None:
             # A change between an UPDATE's images: the before-image would pair with a later
@@ -1122,7 +1140,9 @@ class TransactionBuffer:
         self.open: dict[int, Transaction] = {}
 
     def feed(self, raw: dict[str, Any]) -> CommittedTransaction | None:
-        record = _normalise_record(raw)
+        # A change whose values are not decoded yet is held as it is, so that decoding it in
+        # place (decode_deferred) reaches the change held here; resolve() copies it then.
+        record = raw if DEFERRED_ROW in raw else _normalise_record(raw)
         op = _operation(record)
         if op in {"TIMEOUT", "METADATA"}:
             return None
@@ -1177,29 +1197,37 @@ class TransactionBuffer:
             tx_id, tx.begin_lsn, end, restart, tuple(tx.records), commit_time, tuple(tx.spilled)
         )
 
+    def transaction(self, tx_id: int) -> Transaction | None:
+        # Docstring: The open transaction ``tx_id`` names as a CDC header carries it: signed,
+        # where feed keys it unsigned (_tx_id), so a high ID arrives negative.
 
-def _spill_scope(scope: Any) -> str | None:
-    # Docstring: The scope spilled pages are named under, or None without a valid scope.
-    #
-    # The pipeline's, not the update's: a later update reading a transaction again finds the
-    # pages and the Lakebase record an earlier one left, so a cancelled update leaves no copy
-    # behind. A scope outside a pipeline (random per registration) stays as it is.
+        return self.open.get(_strict_tx_id(tx_id, "CDC transaction ID"))
 
-    if not isinstance(scope, str) or _PIPELINE_SCOPE.fullmatch(scope) is None:
-        return None
-    pipeline, separator, _update = scope.partition("_@_")
-    return pipeline.replace("-", "") if separator else scope
+    def resolve(self, tx_id: int) -> None:
+        # Docstring: Once the values of an open transaction's changes are decoded
+        # (decode_frame's defer_rows, decode_deferred), pair its UPDATEs' images and copy its
+        # changes, as feed would have as they came.
 
+        tx = self.transaction(tx_id)
+        if tx is None:
+            return
+        tx.records = [
+            _merged_update(*map(_normalise_record, record[_UPDATE_IMAGES]))
+            if _UPDATE_IMAGES in record
+            else _normalise_record(record)
+            for record in tx.records
+        ]
+        if tx.pending_before is not None:
+            tx.pending_before = _normalise_record(tx.pending_before)
 
-def _spill_run(layout: str, begin: int, tx_id: int, record: dict[str, Any]) -> str:
-    # Docstring: A run's name: its table's capture layout, its transaction's BEGIN LSN and ID,
-    # and a digest of the table's first change in it. A reinitialized log reuses positions, so
-    # the digest keeps a later transaction from taking an earlier one's pages or record.
+    def strip(self, tx_id: int) -> None:
+        # Docstring: Drop an open transaction's changes, their values never decoded: it
+        # committed where the poll serves no one, at or below the commit it must read past.
 
-    first = json.dumps(
-        [record.get("lsn"), record.get("op"), record.get("row")], sort_keys=True, default=str
-    )
-    return f"{layout}-{begin}-{tx_id}-{hashlib.sha256(first.encode()).hexdigest()[:12]}"
+        tx = self.transaction(tx_id)
+        if tx is not None:
+            tx.records = []
+            tx.pending_before = None
 
 
 def _record_matches(record: dict[str, Any], table: Table) -> bool:
@@ -1234,170 +1262,6 @@ def _refuse_altered_changes(records, keys, table: "Table", options: dict[str, st
         # string.null.byte={} changes, so the read can't page on or look up the value
         # Informix holds; set snapshot.scan=cursor to read the table without paging on it
         raise InformixError(_m(486, table.exposed_name, ", ".join(altered), mode))
-
-
-def _spill_bytes(record: dict[str, Any]) -> int:
-    # Docstring: A change's weight on its page: wide text or byte columns end a page early,
-    # well inside the staged-page bound.
-
-    return 64 + sum(
-        len(value) if isinstance(value, (str, bytes, bytearray)) else 16
-        for value in (record.get("row") or {}).values()
-    )
-
-
-def _spill_run_consumed(record: dict[str, Any]) -> bool:
-    # Docstring: Whether every channel a run's record requires has committed past it.
-
-    required, done = record.get("required"), record.get("done") or {}
-    return isinstance(required, list) and bool(required) and all(done.get(c) for c in required)
-
-
-class _CdcSpill:
-    # Docstring: One poll's writer for open transactions that outgrow cdc.spill.records.
-    #
-    # Once an open transaction holds more changes than ``threshold``, those changes and
-    # every later one go to staged pages of up to _CDC_SPILL_PAGE_RECORDS, a run per table,
-    # instead of the poll's records. A page never ends between an UPDATE's before- and
-    # after-image, so each page shapes on its own. At COMMIT the transaction gets one
-    # SPILLED record per table naming its run, which the transaction buffer keeps in place
-    # of the changes; a ROLLBACK deletes the runs. A DISCARD (rollback to a savepoint) drops
-    # the changes it covers still in memory and records the LSN range for the pages, which
-    # readers skip. A table's run is named by its capture layout, the BEGIN LSN, the
-    # transaction and its first change (see _spill_run), so a poll that reads the
-    # transaction again, the other channel's, or a later update's, names the same pages.
-
-    def __init__(self, threshold, write, delete, layouts, scope, natives, commit=None) -> None:
-        self.threshold = threshold
-        self._write = write  # (native identity, table, run, page index, records)
-        self._delete = delete  # (native identity, run)
-        self._commit = commit  # (native identity, run, commit LSN), or None
-        self._layouts = layouts  # logical identity -> capture layout hash
-        self._scope = scope
-        self._natives = natives  # logical identity -> native identity
-        self._open: dict[int, tuple[int, dict[str, dict[str, Any]]]] = {}
-
-    def holds(self, tx_id: int) -> bool:
-        return tx_id in self._open
-
-    def start(self, tx_id: int, begin_lsn: int, records: list[dict[str, Any]]) -> dict[str, int]:
-        # Docstring: Start spilling a transaction with the changes it holds; return the tables
-        # with a change left, each at the earliest.
-
-        self._open[tx_id] = (begin_lsn, {})
-        # In order, a DISCARD where it came: a run's pages are its table's changes paged
-        # alike in every poll and channel that spills the transaction, wherever each began
-        # to, as the other channel's pages are kept, not written again. Rolled-back
-        # changes left out before paging gave one run two layouts, and a channel read the
-        # other's pages without the rollback (a run left with no change is deleted).
-        for record in records:
-            if record["op"] == "DISCARD":
-                self.discard(tx_id, int(record["lsn"]))
-            else:
-                self.add(record)
-        return {t: p["live"] for t, p in self._open[tx_id][1].items() if p["live"] is not None}
-
-    def add(self, record: dict[str, Any]) -> bool:
-        # Docstring: Add one change; return whether it is its table's earliest left, so its
-        # run's first or the first after rollbacks took back the rest.
-
-        tx_id = int(record.get("tx_id") or 0)
-        begin, parts = self._open[tx_id]
-        table = str(record.get("table") or "")
-        part = parts.get(table)
-        if part is None:
-            run = _spill_run(self._layouts.get(table, ""), begin, tx_id, record)
-            part = parts[table] = {
-                "run": run,
-                "pages": 0,
-                "rows": [],
-                "bytes": 0,
-                # The earliest change no rollback has taken back, or None.
-                "live": None,
-                "last": 0,
-                "discarded": [],
-                "ops": set(),
-            }
-        # A capture label is the table's place in one shard's capture list: the other
-        # channel's shard can list it elsewhere, and both write the same pages. A TRUNCATE's
-        # user_id is its label too: its header carries the label where a change's carries
-        # the user.
-        dropped = ("label", "capture_label", "user_id" if record["op"] == "TRUNCATE" else "")
-        part["rows"].append({key: value for key, value in record.items() if key not in dropped})
-        part["ops"].add(record["op"])
-        part["last"] = int(record["lsn"])
-        began = part["live"] is None
-        if began:
-            part["live"] = part["last"]
-        part["bytes"] += _spill_bytes(record)
-        if record["op"] != "BEFORE_UPDATE" and (
-            len(part["rows"]) >= _CDC_SPILL_PAGE_RECORDS or part["bytes"] >= 32 << 20
-        ):
-            self._flush(table, part)
-        return began
-
-    def _flush(self, table: str, part: dict[str, Any]) -> None:
-        native = self._natives.get(table, table)
-        self._write(native, table, part["run"], part["pages"], part["rows"])
-        part["pages"] += 1
-        part["rows"] = []
-        part["bytes"] = 0
-
-    def discard(self, tx_id: int, lsn: int) -> None:
-        for part in self._open[tx_id][1].values():
-            part["rows"] = [record for record in part["rows"] if int(record["lsn"]) < lsn]
-            # Of what is left: the taken back ended a page early, and named operations, a
-            # DELETE's, that a channel then read the pages for.
-            part["bytes"] = sum(map(_spill_bytes, part["rows"]))
-            if not part["pages"]:
-                part["ops"] = {record["op"] for record in part["rows"]}
-            if part["pages"] and part["last"] >= lsn:
-                part["discarded"].append([lsn, part["last"]])
-            # A rollback takes back everything from its savepoint on, and changes come in
-            # LSN order: one at or before the earliest left leaves none.
-            if part["live"] is not None and part["live"] >= lsn:
-                part["live"] = None
-
-    def drop(self, tx_id: int) -> None:
-        _begin, parts = self._open.pop(tx_id)
-        for table, part in parts.items():
-            if part["pages"]:
-                self._delete(self._natives.get(table, table), part["run"])
-
-    def finish(self, tx_id: int, commit_lsn: int | None = None) -> list[dict[str, Any]]:
-        # Docstring: The SPILLED records of a transaction at its COMMIT (``commit_lsn``), which
-        # each run's record also learns.
-
-        _begin, parts = self._open.pop(tx_id)
-        spilled = []
-        for table, part in parts.items():
-            native = self._natives.get(table, table)
-            if part["live"] is None:
-                # Rollbacks to savepoints took back every change of the run, in one or in
-                # several: named, a table with none failed an index-ordered scan's stream.
-                if part["pages"]:
-                    self._delete(native, part["run"])
-                continue
-            if part["rows"]:
-                self._flush(table, part)
-            if part["pages"]:
-                if self._commit is not None and commit_lsn is not None:
-                    self._commit(native, part["run"], commit_lsn)
-                spilled.append(
-                    {
-                        "op": "SPILLED",
-                        "tx_id": tx_id,
-                        "lsn": part["last"],
-                        "table": table,
-                        "native_identity": native,
-                        "pipeline_scope": self._scope,
-                        "run": part["run"],
-                        "pages": part["pages"],
-                        "discarded": part["discarded"],
-                        "ops": sorted(part["ops"]),
-                    }
-                )
-        return spilled
 
 
 def _before_lsn(record: dict[str, Any]) -> int:

@@ -14,6 +14,7 @@ import logging
 import os
 import pickle
 import random as random_module
+import struct
 import sys
 import threading
 import time
@@ -1378,6 +1379,39 @@ class OptionsContractTests(LakeflowContractCase):
         # A poll reading the transaction again names the same run and writes nothing.
         again, _, _ = self._spilled_run(connector, table, changes)
         self.assertEqual(again, part)
+        self.assertFalse(os.path.exists(run))
+        # Read again with its values left undecoded (decode_frame's defer_rows), it decodes
+        # only the first change, which names the run, and gives the same part.
+        columns = {1: (informix_module.ColumnDescriptor("id", "INTEGER"),)}
+        kinds = {"INSERT": 40, "DELETE": 41}
+        deferred = []
+        for change in changes:
+            header = struct.pack(">Qii", change["lsn"], 7, 1)
+            payload = struct.pack(">i", change["row"]["id"])
+            frame = struct.pack(">IIII", 16 + len(header), len(payload), 0, kinds[change["op"]])
+            record = informix_module.decode_frame(
+                frame + header + payload, columns, defer_rows=True
+            )
+            deferred.append({**record, "table": table.identity})
+        decoded = []
+
+        def decode(record):
+            if informix_module.DEFERRED_ROW in record:
+                decoded.append(record["lsn"])
+            informix_module.decode_deferred(record)
+
+        with mock.patch.object(informix_module, "_CDC_SPILL_PAGE_RECORDS", 2):
+            writer = connector._cdc_spill([informix_module._capture_descriptor(table)])
+            writer.decode = decode
+            commits = []
+            writer._commit = lambda *args: commits.append(args)
+            writer.start(7, 101, deferred)
+            (again,) = writer.finish(7, 110)
+        self.assertEqual(again, part)
+        self.assertEqual(decoded, [102])
+        # Its commit is recorded already: nothing is written to Lakebase again.
+        self.assertEqual(commits, [])
+        self.assertEqual([informix_module.DEFERRED_ROW in r for r in deferred], [False, True, True])
         self.assertFalse(os.path.exists(run))
 
     def test_a_spilled_run_record_naming_a_path_outside_its_run_deletes_nothing(self):
