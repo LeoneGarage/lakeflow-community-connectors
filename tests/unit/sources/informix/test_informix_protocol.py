@@ -2790,6 +2790,106 @@ class SqliClientCloseTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
 
+class ConnectFailureNoteTests(unittest.TestCase):
+    # A failed connect names the endpoint it was reaching: "Connection refused" or a TLS
+    # failure alone named nothing. As a note, so the error keeps its type for the retries.
+
+    @staticmethod
+    def _note(error):
+        notes = [n for n in getattr(error, "__notes__", ()) if n.startswith("Informix connection")]
+        return notes[-1] if notes else None
+
+    def test_a_refused_connect_names_the_endpoint_server_and_database(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        listener.close()  # nothing listens there now: the connect is refused
+        client = InformixSqliClient(
+            "127.0.0.1", port, "testdb", "u", "p", server_name="informix", tls=False
+        )
+        with self.assertRaises(ConnectionRefusedError) as raised:
+            client.connect()
+        self.assertEqual(
+            self._note(raised.exception),
+            f"Informix connection to 127.0.0.1:{port} failed "
+            "(server informix, database testdb, TLS off)",
+        )
+        self.assertTrue(_sqli.reconnectable_error(raised.exception))
+
+    def test_a_tls_handshake_with_a_plain_listener_says_tls_was_on(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+
+        def serve():
+            connection, _ = listener.accept()
+            with connection:
+                connection.sendall(b"not a TLS server\r\n\r\n" * 4)
+
+        server = threading.Thread(target=serve, daemon=True)
+        server.start()
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        client = InformixSqliClient(
+            "127.0.0.1",
+            port,
+            "testdb",
+            "u",
+            "p",
+            server_name="informix",
+            ssl_context=context,
+            connect_timeout=5,
+            login_timeout=5,
+        )
+        try:
+            with self.assertRaises(OSError) as raised:
+                client.connect()
+        finally:
+            server.join(5)
+            listener.close()
+        self.assertEqual(
+            self._note(raised.exception),
+            f"Informix connection to 127.0.0.1:{port} failed "
+            "(server informix, database testdb, TLS on)",
+        )
+
+    def test_a_connect_refused_after_a_redirect_names_both_endpoints(self):
+        client = InformixSqliClient(
+            "origin.example",
+            9088,
+            "db",
+            "u",
+            "p",
+            server_name="origin",
+            tls=False,
+            redirect_enabled=True,
+            redirect_allowlist=frozenset({("target.example", 9089)}),
+        )
+
+        def once(self, host, port, server, deadline, validated_address=None, context=None):
+            if validated_address is None:
+                raise SqliRedirect("redirect:x:srv:target.example:9089")
+            raise ConnectionRefusedError(111, "Connection refused")
+
+        with (
+            patch.object(InformixSqliClient, "_connect_once", once),
+            patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("8.8.8.8", 9089))]),
+            self.assertRaises(ConnectionRefusedError) as raised,
+        ):
+            client.connect()
+        self.assertEqual(
+            self._note(raised.exception),
+            "Informix connection to target.example:9089 failed (server srv, database db, "
+            "TLS off) after a redirect from origin.example:9088 (server origin)",
+        )
+
+    def test_an_ipv6_endpoint_is_named_in_brackets(self):
+        self.assertEqual(_sqli._endpoint_text("fd00::1", 9088), "[fd00::1]:9088")
+        self.assertEqual(_sqli._endpoint_text("db.example", 9089), "db.example:9089")
+
+
 class WireTextDecodeTests(unittest.TestCase):
     def test_wire_text_not_in_its_codeset_is_a_protocol_error(self):
         # A redirect's detail, a PAM challenge and a result's column names decoded bare:

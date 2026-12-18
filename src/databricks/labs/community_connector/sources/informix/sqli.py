@@ -197,6 +197,12 @@ _SKIPPED_QUERY_MESSAGES = {55: 8, 99: 6}
 _PAM_BANNER_LIMIT = 64
 
 
+def _endpoint_text(host: str, port: int) -> str:
+    # Docstring: ``host:port`` for an error, an IPv6 address in brackets.
+
+    return f"[{host}]:{port}" if ":" in str(host) else f"{host}:{port}"
+
+
 def _raise_failover(failures: list) -> None:
     # Docstring: Raise the failure of a redirect's addresses that stands for them all: a
     # protocol failure first, else the last; the others go into its notes.
@@ -256,8 +262,10 @@ class InformixSqliClient:
     # Whether a statement ran since the last COMMIT or ROLLBACK WORK: in an ANSI database it
     # opened a transaction, which keeps what it read locked (see the bridge's operations).
     uncommitted: bool = field(default=False, init=False, repr=False)
+    # Where connect() is reaching, as (host, port, server): the configured endpoint, or the
+    # one a redirect named. Its failure names it (_connect_failure_note).
+    _connecting: tuple[str, int, str] | None = field(default=None, init=False, repr=False)
 
-    # pylint: disable-next=too-many-statements
     def connect(self) -> "InformixSqliClient":
         if not self.server_name:
             raise SqliUnsupportedAuthentication(
@@ -276,6 +284,21 @@ class InformixSqliClient:
                 self._poison()
                 raise
         deadline = time.monotonic() + self.login_timeout
+        self._connecting = None
+        try:
+            return self._connect_hops(context, deadline)
+        except Exception as error:
+            # Where it was connecting: "Connection refused" or a TLS failure names nothing.
+            add_informix_exception_note(error, self._connect_failure_note())
+            raise
+
+    # pylint: disable-next=too-many-statements
+    def _connect_hops(
+        self, context: ssl.SSLContext | None, deadline: float
+    ) -> "InformixSqliClient":
+        # Docstring: Log in at the configured endpoint, following the redirects a connection
+        # manager sends, within ``deadline``.
+
         host, port, server = self.hostname, self.port, self.server_name
         visited: set[tuple[str, str, int]] = set()
         # By name as well: the first hop is recorded unresolved and the next resolved, so a
@@ -284,6 +307,7 @@ class InformixSqliClient:
         redirects = 0
         # pylint: disable-next=too-many-nested-blocks
         while True:
+            self._connecting = (host, port, server)
             self._reset_connection_state()
             redirected = redirects > 0
             if (server.casefold(), redirect_host_key(host), port) in named:
@@ -348,6 +372,22 @@ class InformixSqliClient:
                 # A KeyboardInterrupt or an async exception too: it kept the socket open.
                 self._poison()
                 raise
+
+    def _connect_failure_note(self) -> str:
+        # Docstring: The endpoint a failed connect was reaching, and the configured one when a
+        # redirect named another. No user or password.
+
+        host, port, server = self._connecting or (self.hostname, self.port, self.server_name)
+        note = (
+            f"Informix connection to {_endpoint_text(host, port)} failed (server {server}, "
+            f"database {self.database}, TLS {'on' if self.tls else 'off'})"
+        )
+        if (host, port, server) != (self.hostname, self.port, self.server_name):
+            note += (
+                f" after a redirect from {_endpoint_text(self.hostname, self.port)} "
+                f"(server {self.server_name})"
+            )
+        return note
 
     # pylint: disable-next=too-many-statements
     def _connect_once(
