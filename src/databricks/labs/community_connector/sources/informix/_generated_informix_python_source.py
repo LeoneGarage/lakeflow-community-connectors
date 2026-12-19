@@ -29287,10 +29287,69 @@ def register_lakeflow_source(spark):
     _PAM_BANNER_LIMIT = 64
 
 
-    def _endpoint_text(host: str, port: int) -> str:
+    def _endpoint_text(host: str, port: int | str) -> str:
         # Docstring: ``host:port`` for an error, an IPv6 address in brackets.
 
         return f"[{host}]:{port}" if ":" in str(host) else f"{host}:{port}"
+
+
+    # Databricks masks every value of a connection wherever it appears in a log or an error, so a
+    # note naming the endpoint read "[REDACTED]:[REDACTED]". A middle dot, which no hostname, port,
+    # server or database name holds, after a value's first character keeps it readable.
+    _UNMASK = "\u00b7"
+
+
+    def _unmasked(value: object) -> str:
+        text = str(value)
+        return text[:1] + _UNMASK + text[1:]
+
+
+    # The PySpark entry points a connect can run under, by their file, for the process its note
+    # names: a pipeline's driver reaching Informix while its planner process is refused was seen.
+    _PROCESS_ROLES = (
+        ("pyspark/sql/worker/create_data_source.py", "data source planner process"),
+        ("pyspark/sql/worker/plan_data_source_read.py", "read planner process"),
+        ("pyspark/sql/streaming/python_streaming_source_runner.py", "streaming source process"),
+        ("pyspark/sql/worker/data_source_pushdown_filters.py", "filter pushdown process"),
+        ("pyspark/worker.py", "executor worker process"),
+    )
+
+
+    def _process_role() -> str:
+        # Docstring: The PySpark process a call runs in, by the entry point on its stack.
+
+        files = []
+        frame = sys._getframe(1)  # pylint: disable=protected-access
+        while frame is not None:
+            files.append(frame.f_code.co_filename.replace("\\", "/"))
+            frame = frame.f_back
+        for suffix, role in _PROCESS_ROLES:
+            if any(name.endswith(suffix) for name in files):
+                return f"{role} (pid {os.getpid()})"
+        return f"process {os.getpid()}"
+
+
+    def _resolved_addresses_of(host: str, port: int) -> list[str] | None:
+        # Docstring: The addresses ``host`` resolves to, in order, or None when it does not.
+
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except (OSError, UnicodeError):
+            return None
+        return list(dict.fromkeys(str(info[4][0]) for info in infos))
+
+
+    def _route_source(address: str, port: int) -> str | None:
+        # Docstring: The local address the kernel routes to ``address`` from. A UDP socket's
+        # connect only picks the route: nothing is sent.
+
+        try:
+            family = socket.AF_INET6 if ":" in address else socket.AF_INET
+            with socket.socket(family, socket.SOCK_DGRAM) as probe:
+                probe.connect((address, port))
+                return str(probe.getsockname()[0])
+        except (OSError, ValueError):
+            return None
 
 
     def _raise_failover(failures: list) -> None:
@@ -29355,6 +29414,9 @@ def register_lakeflow_source(spark):
         # Where connect() is reaching, as (host, port, server): the configured endpoint, or the
         # one a redirect named. Its failure names it (_connect_failure_note).
         _connecting: tuple[str, int, str] | None = field(default=None, init=False, repr=False)
+        # What the hop's TCP connect did: the address it connected to, how long it took, and the
+        # peer and local addresses once connected (_connect_once, _connect_attempt_text).
+        _attempt: dict | None = field(default=None, init=False, repr=False)
 
         def connect(self) -> "InformixSqliClient":
             if not self.server_name:
@@ -29374,12 +29436,12 @@ def register_lakeflow_source(spark):
                     self._poison()
                     raise
             deadline = time.monotonic() + self.login_timeout
-            self._connecting = None
+            self._connecting = self._attempt = None
             try:
                 return self._connect_hops(context, deadline)
             except Exception as error:
                 # Where it was connecting: "Connection refused" or a TLS failure names nothing.
-                add_informix_exception_note(error, self._connect_failure_note())
+                add_informix_exception_note(error, self._connect_failure_note(error))
                 raise
 
         # pylint: disable-next=too-many-statements
@@ -29397,7 +29459,7 @@ def register_lakeflow_source(spark):
             redirects = 0
             # pylint: disable-next=too-many-nested-blocks
             while True:
-                self._connecting = (host, port, server)
+                self._connecting, self._attempt = (host, port, server), None
                 self._reset_connection_state()
                 redirected = redirects > 0
                 if (server.casefold(), redirect_host_key(host), port) in named:
@@ -29463,21 +29525,62 @@ def register_lakeflow_source(spark):
                     self._poison()
                     raise
 
-        def _connect_failure_note(self) -> str:
+        def _connect_failure_note(self, error: BaseException) -> str:
             # Docstring: The endpoint a failed connect was reaching, and the configured one when a
-            # redirect named another. No user or password.
+            # redirect named another; what its TCP connect did, and in which process. No user or
+            # password. Each value has a middle dot after its first character (_unmasked).
 
             host, port, server = self._connecting or (self.hostname, self.port, self.server_name)
             note = (
-                f"Informix connection to {_endpoint_text(host, port)} failed (server {server}, "
-                f"database {self.database}, TLS {'on' if self.tls else 'off'})"
+                f"Informix connection to {_endpoint_text(_unmasked(host), _unmasked(port))} failed "
+                f"(server {_unmasked(server)}, database {_unmasked(self.database)}, "
+                f"TLS {'on' if self.tls else 'off'})"
             )
             if (host, port, server) != (self.hostname, self.port, self.server_name):
-                note += (
-                    f" after a redirect from {_endpoint_text(self.hostname, self.port)} "
-                    f"(server {self.server_name})"
+                origin = _endpoint_text(_unmasked(self.hostname), _unmasked(self.port))
+                note += f" after a redirect from {origin} (server {_unmasked(self.server_name)})"
+            attempt = self._connect_attempt_text(error)
+            return (
+                f"{note}{': ' + attempt if attempt else ''}; in the {_process_role()}. "
+                f"{_UNMASK} follows each value's first character, as Databricks masks the "
+                "connection's values"
+            )
+
+        def _connect_attempt_text(self, error: BaseException) -> str:
+            # Docstring: What the failed hop's TCP connect did, as facts no connection value
+            # names: where the name resolved to, how soon it failed, and from which address.
+
+            attempt = self._attempt
+            if not attempt:
+                return ""
+            configured = {str(value) for value in (self.hostname, *(self._connecting or ())[:1])}
+
+            def shown(address: str) -> str:
+                # A host configured as an address is masked as any value is.
+                return _unmasked(address) if address in configured else address
+
+            took = f"{attempt.get('seconds', 0.0) * 1000:.1f} ms"
+            if "peer" in attempt:
+                # Connected: the failure came after, in TLS or in the login.
+                return (
+                    f"connected to {shown(attempt['peer'])} from {shown(attempt['local'])} "
+                    f"in {took}, then failed"
                 )
-            return note
+            target, port = attempt["target"], attempt["port"]
+            if isinstance(error, socket.gaierror):
+                return f"did not resolve ({took})"
+            resolved = _resolved_addresses_of(target, port) or []
+            parts = [f"resolved to {', '.join(map(shown, resolved))}"] if resolved != [target] else []
+            outcome = "failed"
+            if isinstance(error, ConnectionRefusedError):
+                outcome = "refused"
+            elif isinstance(error, TimeoutError):
+                outcome = "timed out"
+            parts.append(f"{outcome} after {took}")
+            source = _route_source(resolved[0], port) if resolved else None
+            if source:
+                parts.append(f"from {shown(source)}")
+            return ", ".join(parts)
 
         # pylint: disable-next=too-many-statements
         def _connect_once(
@@ -29496,9 +29599,19 @@ def register_lakeflow_source(spark):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise SqliUnsupportedAuthentication("Informix login deadline exceeded")
-            raw = socket.create_connection(
-                (validated_address or host, port), min(self.connect_timeout, remaining)
-            )
+            self._attempt = {"target": validated_address or host, "port": port}
+            started = time.monotonic()
+            try:
+                raw = socket.create_connection(
+                    (validated_address or host, port), min(self.connect_timeout, remaining)
+                )
+            finally:
+                self._attempt["seconds"] = time.monotonic() - started
+            # Where it connected, for a failure after it (_connect_attempt_text).
+            with contextlib.suppress(Exception):
+                peer, local = raw.getpeername(), raw.getsockname()
+                if isinstance(peer, tuple) and isinstance(local, tuple):
+                    self._attempt.update(peer=str(peer[0]), local=str(local[0]))
             # Tracks whatever socket must be closed on failure: the raw socket until a
             # TLS wrap replaces it, so a makefile failure after a successful handshake
             # closes the wrapped socket rather than leaking it.

@@ -2791,15 +2791,21 @@ class SqliClientCloseTests(unittest.TestCase):
 
 
 class ConnectFailureNoteTests(unittest.TestCase):
-    # A failed connect names the endpoint it was reaching: "Connection refused" or a TLS
-    # failure alone named nothing. As a note, so the error keeps its type for the retries.
+    # A failed connect names the endpoint it was reaching, with a middle dot after each value's
+    # first character (Databricks masks a connection's values), and what its TCP connect did.
+    # As a note, so the error keeps its type for the retries.
+
+    TAIL = (
+        r"; in the process \d+\. · follows each value's first character, as Databricks "
+        r"masks the connection's values$"
+    )
 
     @staticmethod
     def _note(error):
         notes = [n for n in getattr(error, "__notes__", ()) if n.startswith("Informix connection")]
         return notes[-1] if notes else None
 
-    def test_a_refused_connect_names_the_endpoint_server_and_database(self):
+    def test_a_refused_connect_names_the_endpoint_server_database_and_how_soon(self):
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -2809,14 +2815,16 @@ class ConnectFailureNoteTests(unittest.TestCase):
         )
         with self.assertRaises(ConnectionRefusedError) as raised:
             client.connect()
-        self.assertEqual(
+        dotted = f"{str(port)[0]}·{str(port)[1:]}"
+        self.assertRegex(
             self._note(raised.exception),
-            f"Informix connection to 127.0.0.1:{port} failed "
-            "(server informix, database testdb, TLS off)",
+            rf"^Informix connection to 1·27\.0\.0\.1:{dotted} failed \(server "
+            r"i·nformix, database t·estdb, TLS off\): refused after [0-9.]+ ms, "
+            r"from 1·27\.0\.0\.1" + self.TAIL,
         )
         self.assertTrue(_sqli.reconnectable_error(raised.exception))
 
-    def test_a_tls_handshake_with_a_plain_listener_says_tls_was_on(self):
+    def test_a_tls_handshake_with_a_plain_listener_says_it_connected_then_failed(self):
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
@@ -2849,11 +2857,41 @@ class ConnectFailureNoteTests(unittest.TestCase):
         finally:
             server.join(5)
             listener.close()
-        self.assertEqual(
+        self.assertRegex(
             self._note(raised.exception),
-            f"Informix connection to 127.0.0.1:{port} failed "
-            "(server informix, database testdb, TLS on)",
+            r"TLS on\): connected to 1·27\.0\.0\.1 from 1·27\.0\.0\.1 in [0-9.]+ ms, "
+            r"then failed" + self.TAIL,
         )
+
+    def test_a_refused_name_says_where_it_resolved_to(self):
+        client = InformixSqliClient(
+            "db.example", 9089, "testdb", "u", "p", server_name="informix", tls=False
+        )
+        resolved = [(2, 1, 6, "", ("10.0.0.5", 9089)), (2, 1, 6, "", ("10.0.0.6", 9089))]
+        with (
+            patch("socket.create_connection", side_effect=ConnectionRefusedError(111, "no")),
+            patch("socket.getaddrinfo", return_value=resolved),
+            patch.object(_sqli, "_route_source", return_value="172.16.0.12"),
+            self.assertRaises(ConnectionRefusedError) as raised,
+        ):
+            client.connect()
+        self.assertRegex(
+            self._note(raised.exception),
+            r"^Informix connection to d·b\.example:9·089 failed \(server i·nformix, "
+            r"database t·estdb, TLS off\): resolved to 10\.0\.0\.5, 10\.0\.0\.6, refused "
+            r"after [0-9.]+ ms, from 172\.16\.0\.12" + self.TAIL,
+        )
+
+    def test_a_name_that_does_not_resolve_says_so(self):
+        client = InformixSqliClient(
+            "db.example", 9089, "testdb", "u", "p", server_name="informix", tls=False
+        )
+        with (
+            patch("socket.create_connection", side_effect=socket.gaierror(-2, "unknown")),
+            self.assertRaises(socket.gaierror) as raised,
+        ):
+            client.connect()
+        self.assertRegex(self._note(raised.exception), r"TLS off\): did not resolve \([0-9.]+ ms\)")
 
     def test_a_connect_refused_after_a_redirect_names_both_endpoints(self):
         client = InformixSqliClient(
@@ -2879,15 +2917,35 @@ class ConnectFailureNoteTests(unittest.TestCase):
             self.assertRaises(ConnectionRefusedError) as raised,
         ):
             client.connect()
-        self.assertEqual(
+        self.assertRegex(
             self._note(raised.exception),
-            "Informix connection to target.example:9089 failed (server srv, database db, "
-            "TLS off) after a redirect from origin.example:9088 (server origin)",
+            r"^Informix connection to t·arget\.example:9·089 failed \(server s·rv, "
+            r"database d·b, TLS off\) after a redirect from o·rigin\.example:9·088 "
+            r"\(server o·rigin\)" + self.TAIL,
         )
 
-    def test_an_ipv6_endpoint_is_named_in_brackets(self):
+    def test_the_process_is_named_by_the_pyspark_entry_point_on_its_stack(self):
+        # The planner process Spark runs a data source's schema() in.
+        entry = compile(
+            "def main(role):\n    return role()\n",
+            "/env/site-packages/pyspark/sql/worker/create_data_source.py",
+            "exec",
+        )
+        scope = {}
+        exec(entry, scope)  # noqa: S102 - a code object compiled above, under a PySpark path
+        self.assertRegex(
+            scope["main"](_sqli._process_role), r"^data source planner process \(pid \d+\)$"
+        )
+        self.assertRegex(_sqli._process_role(), r"^process \d+$")
+
+    def test_values_get_a_middle_dot_after_their_first_character(self):
+        self.assertEqual(_sqli._unmasked("ic2nwhtstidb03"), "i·c2nwhtstidb03")
+        self.assertEqual(_sqli._unmasked(9089), "9·089")
         self.assertEqual(_sqli._endpoint_text("fd00::1", 9088), "[fd00::1]:9088")
-        self.assertEqual(_sqli._endpoint_text("db.example", 9089), "db.example:9089")
+        self.assertEqual(
+            _sqli._endpoint_text(_sqli._unmasked("fd00::1"), _sqli._unmasked(9088)),
+            "[f·d00::1]:9·088",
+        )
 
 
 class WireTextDecodeTests(unittest.TestCase):
