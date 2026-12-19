@@ -2796,8 +2796,8 @@ class ConnectFailureNoteTests(unittest.TestCase):
     # As a note, so the error keeps its type for the retries.
 
     TAIL = (
-        r"; in the process \d+\. · follows each value's first character, as Databricks "
-        r"masks the connection's values$"
+        r"; in the process \d+\. · follows each value's first character and stands for an "
+        r"IPv4 address's last dot, as Databricks masks the connection's values and addresses$"
     )
 
     @staticmethod
@@ -2818,9 +2818,9 @@ class ConnectFailureNoteTests(unittest.TestCase):
         dotted = f"{str(port)[0]}·{str(port)[1:]}"
         self.assertRegex(
             self._note(raised.exception),
-            rf"^Informix connection to 1·27\.0\.0\.1:{dotted} failed \(server "
+            rf"^Informix connection to 127\.0\.0·1:{dotted} failed \(server "
             r"i·nformix, database t·estdb, TLS off\): refused after [0-9.]+ ms, "
-            r"from 1·27\.0\.0\.1" + self.TAIL,
+            r"from 127\.0\.0·1" + self.TAIL,
         )
         self.assertTrue(_sqli.reconnectable_error(raised.exception))
 
@@ -2859,7 +2859,7 @@ class ConnectFailureNoteTests(unittest.TestCase):
             listener.close()
         self.assertRegex(
             self._note(raised.exception),
-            r"TLS on\): connected to 1·27\.0\.0\.1 from 1·27\.0\.0\.1 in [0-9.]+ ms, "
+            r"TLS on\): connected to 127\.0\.0·1 from 127\.0\.0·1 in [0-9.]+ ms, "
             r"then failed" + self.TAIL,
         )
 
@@ -2878,8 +2878,8 @@ class ConnectFailureNoteTests(unittest.TestCase):
         self.assertRegex(
             self._note(raised.exception),
             r"^Informix connection to d·b\.example:9·089 failed \(server i·nformix, "
-            r"database t·estdb, TLS off\): resolved to 10\.0\.0\.5, 10\.0\.0\.6, refused "
-            r"after [0-9.]+ ms, from 172\.16\.0\.12" + self.TAIL,
+            r"database t·estdb, TLS off\): resolved to 10\.0\.0·5, 10\.0\.0·6, refused "
+            r"after [0-9.]+ ms, from 172\.16\.0·12" + self.TAIL,
         )
 
     def test_a_name_that_does_not_resolve_says_so(self):
@@ -2941,6 +2941,8 @@ class ConnectFailureNoteTests(unittest.TestCase):
     def test_values_get_a_middle_dot_after_their_first_character(self):
         self.assertEqual(_sqli._unmasked("ic2nwhtstidb03"), "i·c2nwhtstidb03")
         self.assertEqual(_sqli._unmasked(9089), "9·089")
+        # An IPv4 address, whose last octet the error text zeroes, by its last dot.
+        self.assertEqual(_sqli._unmasked("172.18.17.108"), "172.18.17·108")
         self.assertEqual(_sqli._endpoint_text("fd00::1", 9088), "[fd00::1]:9088")
         self.assertEqual(
             _sqli._endpoint_text(_sqli._unmasked("fd00::1"), _sqli._unmasked(9088)),

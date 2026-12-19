@@ -29301,6 +29301,15 @@ def register_lakeflow_source(spark):
 
     def _unmasked(value: object) -> str:
         text = str(value)
+        try:
+            ipv4 = ipaddress.ip_address(text).version == 4
+        except ValueError:
+            ipv4 = False
+        if ipv4:
+            # An IPv4 address the error text also has its last octet zeroed in (172.18.17.108
+            # read 172.18.17.0): its last dot as the middle dot.
+            head, _, tail = text.rpartition(".")
+            return f"{head}{_UNMASK}{tail}"
         return text[:1] + _UNMASK + text[1:]
 
 
@@ -29542,8 +29551,8 @@ def register_lakeflow_source(spark):
             attempt = self._connect_attempt_text(error)
             return (
                 f"{note}{': ' + attempt if attempt else ''}; in the {_process_role()}. "
-                f"{_UNMASK} follows each value's first character, as Databricks masks the "
-                "connection's values"
+                f"{_UNMASK} follows each value's first character and stands for an IPv4 address's "
+                "last dot, as Databricks masks the connection's values and addresses"
             )
 
         def _connect_attempt_text(self, error: BaseException) -> str:
@@ -29556,8 +29565,9 @@ def register_lakeflow_source(spark):
             configured = {str(value) for value in (self.hostname, *(self._connecting or ())[:1])}
 
             def shown(address: str) -> str:
-                # A host configured as an address is masked as any value is.
-                return _unmasked(address) if address in configured else address
+                # A host configured as an address is masked as any value is, and every IPv4
+                # address has its last octet zeroed (_unmasked).
+                return _unmasked(address) if address in configured or "." in address else address
 
             took = f"{attempt.get('seconds', 0.0) * 1000:.1f} ms"
             if "peer" in attempt:
