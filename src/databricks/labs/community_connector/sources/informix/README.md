@@ -202,8 +202,8 @@ other.
 | `lakebase.database` | No | `databricks_postgres` | Postgres database holding the state tables. |
 | `lakebase.workspace.host` | No | resolved | Workspace host for Lakebase control-plane calls (project and endpoint provisioning). Normally resolved from the pipeline's driver credential, `DATABRICKS_HOST`, or the Databricks SDK; set it only when none of those is available. |
 | `lakebase.workspace.token` | No | resolved | Bearer token for those control-plane calls, resolved alongside `lakebase.workspace.host`. Set it only when the ambient credential cannot be resolved. |
-| `state.gc.retention.days` | No | `30` | Age in days after which unreferenced per-table state records (activity markers for pipelines that no longer read the table) become eligible for best-effort garbage collection; minimum `1`. |
-| `state.gc.interval.hours` | No | `24` | Minimum hours between garbage-collection sweeps for a table; must be `> 0` and shorter than `state.gc.retention.days`, or a sweep could remove a live table's state. A reader touches its activity marker at this interval, or a quarter of the retention if that is shorter. Also the interval of the connection-wide staging sweep (see `snapshot.staging.retention.days`). |
+| `state.gc.retention.days` | No | `30` | Age in days after which unreferenced per-table state records (activity markers for pipelines that no longer read the table) become eligible for best-effort garbage collection; minimum `1`. Also how long a connection identity can go unused before a reader of another identity in the same Lakebase project removes its state: the longer of the two connections' values; see [State left by a changed connection](#state-left-by-a-changed-connection). |
+| `state.gc.interval.hours` | No | `24` | Minimum hours between garbage-collection sweeps for a table; must be `> 0` and shorter than `state.gc.retention.days`, or a sweep could remove a live table's state. A reader touches its activity marker at this interval, or a quarter of the retention if that is shorter. Also the interval of the connection-wide staging sweep (see `snapshot.staging.retention.days`) and of the search for abandoned connection identities. |
 | `state.gc.drop.unused.projects` | No | `false` | No longer supported: set to `true`, the connection fails. Unused Lakebase projects are found and deleted by the [Lakebase project cleanup tool](#deleting-unused-lakebase-projects) instead. |
 | `connection.backlog.hint.enabled` | No | `true` | Whether readers publish and consume connection-backlog hints. A reader waiting for a connection slot cannot measure how far behind it is: reading the server log position requires a connection, which requires the very slot it is waiting for. A reader that already holds a slot therefore publishes the server log position into the `backlog_hints` table, and a waiter subtracts its own checkpoint from that value to estimate its backlog, then presses proportionally harder (a larger per-attempt acquisition budget) so scarce slots skew toward the readers furthest behind. Publication is one `INSERT ... ON CONFLICT DO UPDATE` that takes `GREATEST(existing, new)`, so a hint can never regress no matter which reader writes last or in what order. A waiter reads only rows updated within the last 45 seconds, so a stale hint is simply invisible rather than misleading. Purely advisory and fail-open: an absent, stale, malformed, or unreadable hint leaves acquisition behaving exactly as it does with hints disabled, so this can never affect correctness or fail a read. Note the published value is the **whole server's** log position, so it over-states the backlog of a low-traffic table (the log advances because other tables are written); it measures staleness rather than a row count and is therefore bucketed on a log scale into 8 ranks. Set to `false` to disable both halves of the protocol. |
 | `snapshot.incremental.blocking` | No | `true` | Whether the in-progress **incremental** snapshot reader phase (primary-key chunks interleaved with CDC, before the copy completes) blocks for a connection-capacity slot. Default `true`: it blocks the full `connection.wait.timeout.seconds` per attempt to patiently claim a slot, like the consistent snapshot, since bulk copying is latency-tolerant and benefits from pressing for a slot rather than yielding empty. Set `false` to treat the incremental reader phase as steady-state **stream** instead — it then uses the continuous miss-scaled yield budget and `capacity.retry.max.delay.seconds` inter-read backoff, freeing the worker between attempts at the cost of a slower copy under contention. Only affects **continuous** pipelines; a **triggered** flow always blocks fully. Once the incremental snapshot completes and the reader becomes pure CDC, this option no longer applies. |
@@ -2462,6 +2462,57 @@ python tests/unit/sources/informix/tools/lakebase_project_gc_test_tool.py --opti
   its databases holds connector state or can't be read.
 - A project another identity provisioned, whose state role this identity can't take,
   is left alone, and so is every project when the options set `lakebase.project.id`.
+
+### State left by a changed connection
+
+State is namespaced by the connection's identity: `hostname`, `port`, `server` and
+`database` for state records, CDC handoffs and staged files, and the first three for
+connection slots, waiters, the capacity limit and backlog hints. Change one of them and
+the connection reads under new namespaces in the same project, starting from nothing,
+while the old namespaces stay where they were.
+
+The connector removes them. Once per `state.gc.interval.hours`, one reader of each
+identity in the project looks for other identities that show no use within their
+retention, and removes up to 10 state namespaces and 10 slot namespaces at a time, in the
+background. An identity's retention is the longer of the searching reader's
+`state.gc.retention.days` and the one its own readers recorded with their last
+stale-state collection, so a connection with a short retention never takes another's state
+sooner than that connection keeps it itself.
+
+- A state namespace is in use while any of its records was written, a table of it read,
+  its stale-state collection run, or a CDC handoff parked within that retention. An unused
+  one first loses what it staged under the reader's own `snapshot.staging.location`: the
+  staging sweep removes each run and scan older than this retention and
+  `snapshot.staging.retention.days`, judging each again as it goes, then the directories
+  left empty. Its Lakebase rows go only once nothing of it is left there, because the rows
+  are what lets a later run find those files. Nothing is judged while the Volume doesn't
+  answer.
+- A slot namespace is in use while one of its slots was claimed, renewed or released, a
+  reader waited for one, a holder published its backlog hint, or a reader published its
+  capacity limit within the searching reader's retention. A reader that comes back under
+  it publishes its limit and seeds its slots again, a long-lived one at its first claim
+  that finds them gone.
+- Each delete first locks the namespace's rows, and leaves the namespace alone if another
+  transaction holds one. It then judges the namespace again, and each row as it goes, so a
+  reader back under the identity since the search keeps its state. A state delete during
+  which such a reader writes a new record is rolled back whole. The reader's own
+  namespaces are never removed.
+
+Things to know:
+
+- A connection whose pipelines run less often than its `state.gc.retention.days` can lose
+  its state to another connection in the same project between runs, and then needs a full
+  refresh. By default every database on one Informix server shares a project. Set
+  `state.gc.retention.days` on that connection above the longest gap between its runs; it
+  counts from its next stale-state collection.
+- Files staged under another location, one no remaining connection uses, aren't found.
+  Remove them by hand.
+- A reader outside a pipeline update marks no table read and runs no collection, so its
+  state shows use only through the records it writes, and the searching reader's retention
+  applies to it.
+- Slot rows of a namespace that never published a capacity limit, which only an older
+  connector stopped between seeding its slots and publishing the limit leaves, aren't
+  found.
 
 ## Operational guidance
 

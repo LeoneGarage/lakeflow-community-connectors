@@ -13,6 +13,7 @@ import fnmatch
 import hashlib
 import logging
 import math
+import os
 import secrets
 import threading
 import time
@@ -131,6 +132,7 @@ from databricks.labs.community_connector.sources.informix.informix_transactions 
     TransactionBuffer,
     _redirect_allowlist,
     _strict_lsn,
+    _unchanged_directories,
     _validated_volume_location,
 )
 from databricks.labs.community_connector.sources.informix.informix_unl import _UnlMixin
@@ -144,7 +146,10 @@ from databricks.labs.community_connector.sources.informix.informix_unload import
 )
 from databricks.labs.community_connector.sources.informix.lakebase_state import (
     collect_stale_table_state,
+    delete_abandoned_slot_namespace,
+    delete_abandoned_state_namespace,
     delete_obsolete_scoped_state_records,
+    find_abandoned_identities,
     publish_state_record,
     read_state_record,
     touch_table_activity,
@@ -157,6 +162,11 @@ from databricks.labs.community_connector.sources.informix.lakebase_workspace imp
     _STAGING_TOKEN_MIN_LIFETIME_SECONDS,
     WorkspaceFilesApi,
 )
+
+# The search for abandoned connection identities: its claim in the reader's own namespace,
+# and how many state and how many slot namespaces one collection takes at most.
+_ABANDONED_IDENTITY_GC_KEY = "state-gc/abandoned-identities"
+_ABANDONED_IDENTITY_LIMIT = 10
 
 
 class InformixLakeflowConnect(  # pylint: disable=too-many-ancestors
@@ -597,6 +607,7 @@ class InformixLakeflowConnect(  # pylint: disable=too-many-ancestors
         # At the interval, as documented: the touch's quarter-retention cadence is the state
         # sweep's need, not the staging sweep's, which keeps a retention of its own.
         self._maybe_sweep_connection_staging(interval_hours * 3600)
+        self._maybe_collect_abandoned_identities(retention_days, interval_hours)
 
     def _cleanup_previous_update_scopes(
         self, table: Table, checkpoint: dict[str, Any] | None = None
@@ -686,6 +697,128 @@ class InformixLakeflowConnect(  # pylint: disable=too-many-ancestors
             )
         )
         return hashlib.sha256(identity.encode()).hexdigest()[:24]
+
+    def _lakebase_slot_namespace(self) -> str:
+        # Docstring: The namespace of the bridge's slots, limit and hints (its
+        # _lakebase_namespace), from the same options.
+
+        identity = PurePythonInformixBridge._connection_identity_from(self.options)
+        return hashlib.sha256(identity.encode()).hexdigest()[:24]
+
+    def _maybe_collect_abandoned_identities(
+        self, retention_days: int, interval_hours: float
+    ) -> None:
+        # Docstring: Once per state GC interval, remove what connection identities no reader
+        # uses any more left in this Lakebase project.
+        #
+        # A connection whose hostname, port, server or database changed reads under new
+        # namespaces, and nothing swept the old ones again. Another identity's state namespace
+        # goes once nothing of it shows use within the retention, or the longer one its own
+        # readers recorded: what it staged under this connection's staging location first,
+        # then its rows. A slot namespace goes once no slot, waiter, limit or hint of it
+        # shows use. In the background, as the staging sweep.
+
+        try:
+            found = self._state(
+                find_abandoned_identities,
+                self._lakebase_state_namespace(),
+                self._lakebase_slot_namespace(),
+                _ABANDONED_IDENTITY_GC_KEY,
+                retention_days,
+                interval_hours,
+                _ABANDONED_IDENTITY_LIMIT,
+                operation="abandoned-identity search",
+            )
+        except Exception:  # pylint: disable=broad-except
+            # 526: Cannot look for abandoned connection identities in Lakebase; a later read
+            # tries again
+            logging.getLogger(__name__).warning(_m(526), exc_info=True)
+            return
+        if not found:
+            return  # another reader of the namespace took this interval's search
+        now_epoch, states, slots = found
+        if states or slots:
+            self._snapshot_cleanup_executor().submit(
+                self._collect_abandoned_identities,
+                now_epoch,
+                retention_days * 86400.0,
+                states,
+                slots,
+            )
+
+    def _collect_abandoned_identities(
+        self, now_epoch: float, retention_seconds: float, states: list, slots: list
+    ) -> None:
+        # Docstring: Delete abandoned slot namespaces' rows, then each abandoned state
+        # namespace's staged files and rows. On a Lakebase connection of its own: the pool's
+        # thread is not the reader's, and a psycopg connection can't be shared between threads.
+
+        state = getattr(self, "_lakebase_state", None)
+        if state is None:
+            return
+        removed, connection = 0, None
+        try:
+            connection = state.connect()
+            for namespace in slots:
+                removed += delete_abandoned_slot_namespace(
+                    connection, namespace, now_epoch - retention_seconds
+                )
+            for namespace, kept in states:
+                if self._abandoned_staging_cleared(namespace, kept):
+                    removed += delete_abandoned_state_namespace(
+                        connection, namespace, now_epoch, retention_seconds
+                    )
+        except Exception:  # pylint: disable=broad-except
+            # 527: Cannot remove the state of abandoned connection identities; a later
+            # collection tries again
+            logging.getLogger(__name__).warning(_m(527), exc_info=True)
+        finally:
+            if connection is not None:
+                with contextlib.suppress(Exception):
+                    connection.close()
+        if removed:
+            # 528: Removed {} Lakebase rows of abandoned connection identities
+            logging.getLogger(__name__).info(_m(528, removed))
+
+    def _abandoned_staging_cleared(self, namespace: str, retention_seconds: float) -> bool:
+        # Docstring: Remove what an abandoned state namespace staged under this connection's
+        # staging location older than its retention and the staging retention both; whether
+        # nothing is left there.
+        #
+        # Files go only by the staging sweep, each judged again as it goes, so a page a
+        # reader back under the identity stages meanwhile stays; then the directories left
+        # empty that were unchanged within the retention before the sweep: one made or
+        # changed since may be where such a reader is about to stage. The rows go only once
+        # nothing is left: they are what names the namespace, so with them gone no later
+        # collection would find its files. Nothing is judged while the Volume doesn't answer.
+        # A namespace not of the connector's form names no path of its own.
+
+        if len(namespace) != 24 or namespace.strip("0123456789abcdef"):
+            return False
+        location = self._snapshot_staging_location
+        if not location:
+            return True
+        parts = os.path.normpath(location).split(os.sep)
+        volume = os.path.join(os.sep, *parts[1:5]) if parts[1:2] == ["Volumes"] else location
+        root = os.path.normpath(os.path.join(location, namespace))
+        try:
+            os.lstat(volume)
+            staging_retention = self._snapshot_staging_retention_seconds
+            if staging_retention > 0:
+                retention = max(retention_seconds, staging_retention)
+                unchanged = _unchanged_directories(
+                    time.time() - retention, *(path for path, _, _ in os.walk(root, topdown=False))
+                )
+                self._sweep_connection_staging(root, retention)
+                for path in unchanged:  # deepest first
+                    with contextlib.suppress(OSError):  # not empty: kept, as those above it
+                        os.rmdir(path)
+            os.lstat(root)
+        except FileNotFoundError as error:
+            return error.filename == root
+        except OSError:
+            return False  # no answer from the mount: kept for the next collection
+        return False
 
     def _read_immutable_head(self, namespace: str) -> dict[str, object] | None:
         # Docstring: Return the elected record for a key, or None when unwritten.

@@ -600,6 +600,7 @@ def collect_stale_table_state(
                 "namespace": namespace,
                 "record_key": gc_record_key,
                 "gc_interval_seconds": gc_interval_hours * 3600,
+                "retention_seconds": retention_days * 86400.0,
             },
         )
         if cursor.fetchone() is None:
@@ -619,3 +620,315 @@ def collect_stale_table_state(
             deleted += len(cursor.fetchall())
     connection.commit()
     return deleted
+
+
+# --- abandoned connection identities ----------------------------------------
+#
+# A connection whose hostname, port, server or database changes reads under new namespaces,
+# and nothing swept its old ones again: the stale-state collection and the staging sweeps
+# reach only the namespace their reader uses. Another identity's namespace in the project
+# goes once nothing of it shows use within the retention.
+
+# The latest use a state row shows: its creation, or for the two rows readers update in
+# place, the table read (table-activity) or the collection run (state-gc). CASE, so no row's
+# JSON is cast as another type's. A staging sweep's claim counts by its creation: an update's
+# is a row of its own, and its next_run_at is 30 days on; the connection-wide one is taken
+# again with the state-gc claim, at the same interval.
+_STATE_ROW_SEEN = (
+    "GREATEST(extract(epoch FROM created_at)::double precision, CASE record_type"
+    " WHEN 'table-activity' THEN (record->>'last_used_at')::double precision"
+    " WHEN 'state-gc' THEN (record->>'last_run_at')::double precision END)"
+)
+
+# The retention a namespace's own readers keep it for, recorded with each collection they
+# run (_CLAIM_STATE_GC). A namespace is kept unused for the longer of that and the
+# collecting reader's: a connection with a shorter one never takes another's state sooner
+# than that one keeps it itself.
+_STATE_ROW_RETENTION = (
+    "CASE WHEN record_type = 'state-gc'"
+    " THEN (record->>'retention_seconds')::double precision END"
+)
+
+# Other state namespaces, the longest unused first: those of the connector's own form (a
+# Volume key too) with no row or parked CDC handoff used within their retention, and that
+# retention, which their staged files are judged by too.
+_ABANDONED_STATE_NAMESPACES = _sql(
+    f"""
+SELECT namespace, GREATEST(%(retention_seconds)s, COALESCE(MAX(kept), 0)) FROM (
+  SELECT namespace, MAX({_STATE_ROW_SEEN}) AS seen, MAX({_STATE_ROW_RETENTION}) AS kept
+  FROM state_records WHERE namespace <> %(namespace)s GROUP BY namespace
+  UNION ALL
+  SELECT namespace, MAX(extract(epoch FROM created_at))::double precision, NULL
+  FROM cdc_handoff WHERE namespace <> %(namespace)s GROUP BY namespace
+) AS identities
+WHERE namespace ~ '^[0-9a-f]{{24}}$'
+GROUP BY namespace
+HAVING MAX(seen) < %(now_epoch)s - GREATEST(%(retention_seconds)s, COALESCE(MAX(kept), 0))
+ORDER BY MAX(seen), namespace
+LIMIT %(limit)s
+"""
+)
+
+# Every existing row of a namespace, locked by the delete that follows in the transaction,
+# or the error 55P03 at once when another transaction holds one: a namespace written to now
+# is in use. Counted, so the rows don't travel.
+_LOCK_STATE_RECORDS = _sql(
+    """
+SELECT COUNT(*) FROM (
+  SELECT 1 FROM state_records WHERE namespace = %(namespace)s FOR UPDATE NOWAIT
+) AS locked
+"""
+)
+_LOCK_CDC_HANDOFFS = _sql(
+    """
+SELECT COUNT(*) FROM (
+  SELECT 1 FROM cdc_handoff WHERE namespace = %(namespace)s FOR UPDATE NOWAIT
+) AS locked
+"""
+)
+_LOCK_CONN_LIMITS = _sql(
+    """
+SELECT COUNT(*) FROM (
+  SELECT 1 FROM conn_limits WHERE namespace = %(namespace)s FOR UPDATE NOWAIT
+) AS locked
+"""
+)
+_LOCK_CONN_SLOTS = _sql(
+    """
+SELECT COUNT(*) FROM (
+  SELECT 1 FROM conn_slots WHERE namespace = %(namespace)s FOR UPDATE NOWAIT
+) AS locked
+"""
+)
+_LOCK_NOT_AVAILABLE = "55P03"
+
+# One namespace's rows, judged again in the statement that deletes them, after its rows were
+# locked: a reader back under the identity since the search keeps them. Each delete judges
+# its rows again too.
+_DELETE_ABANDONED_STATE = _sql(
+    f"""
+WITH kept AS (
+  SELECT %(now_epoch)s - GREATEST(%(retention_seconds)s, COALESCE(MAX({_STATE_ROW_RETENTION}), 0))
+    AS cutoff
+  FROM state_records WHERE namespace = %(namespace)s
+),
+abandoned AS (
+  SELECT NOT EXISTS (
+    SELECT 1 FROM state_records
+    WHERE namespace = %(namespace)s AND {_STATE_ROW_SEEN} >= (SELECT cutoff FROM kept)
+  ) AND NOT EXISTS (
+    SELECT 1 FROM cdc_handoff
+    WHERE namespace = %(namespace)s AND created_at >= to_timestamp((SELECT cutoff FROM kept))
+  ) AS gone
+),
+handoffs AS (
+  DELETE FROM cdc_handoff
+  WHERE namespace = %(namespace)s AND (SELECT gone FROM abandoned)
+    AND created_at < to_timestamp((SELECT cutoff FROM kept))
+  RETURNING 1
+),
+records AS (
+  DELETE FROM state_records
+  WHERE namespace = %(namespace)s AND (SELECT gone FROM abandoned)
+    AND {_STATE_ROW_SEEN} < (SELECT cutoff FROM kept)
+  RETURNING 1
+)
+SELECT (SELECT COUNT(*) FROM handoffs) + (SELECT COUNT(*) FROM records)
+"""
+)
+
+# Whether a namespace still holds a row: after its delete, one a reader back under it wrote
+# meanwhile, a new key, which no lock kept out.
+_STATE_NAMESPACE_LEFT = _sql(
+    """
+SELECT EXISTS (SELECT 1 FROM state_records WHERE namespace = %(namespace)s)
+  OR EXISTS (SELECT 1 FROM cdc_handoff WHERE namespace = %(namespace)s)
+"""
+)
+
+# A slot namespace is in use while a slot of it was claimed, renewed or released, a reader
+# waited for one, a holder published its backlog hint, or a bridge its limit since the cutoff.
+_SLOT_NAMESPACE_UNUSED = """limits.updated_at < to_timestamp(%(cutoff_epoch)s)
+  AND NOT EXISTS (
+    SELECT 1 FROM conn_slots AS slot WHERE slot.namespace = limits.namespace
+      AND slot.renewed_at >= to_timestamp(%(cutoff_epoch)s))
+  AND NOT EXISTS (
+    SELECT 1 FROM slot_waiters AS waiter WHERE waiter.namespace = limits.namespace
+      AND waiter.heartbeat_at >= to_timestamp(%(cutoff_epoch)s))
+  AND NOT EXISTS (
+    SELECT 1 FROM backlog_hints AS hint WHERE hint.namespace = limits.namespace
+      AND hint.updated_at >= to_timestamp(%(cutoff_epoch)s))"""
+
+# Other slot namespaces, by their limit row, which every bridge publishes before it seeds
+# its slots.
+_ABANDONED_SLOT_NAMESPACES = _sql(
+    f"""
+SELECT limits.namespace FROM conn_limits AS limits
+WHERE limits.namespace <> %(namespace)s
+  AND {_SLOT_NAMESPACE_UNUSED}
+ORDER BY limits.updated_at, limits.namespace
+LIMIT %(limit)s
+"""
+)
+
+# One slot namespace's rows, after its limit and slot rows were locked, the limit row first,
+# each judged again as it is deleted. A bridge publishes the limit before it seeds the slots
+# (_acquire_connection_slot): one publishing now waits on the lock and writes the row again
+# after the delete, then seeds slots of its own; a claim or heartbeat holding a slot row
+# leaves the namespace alone (55P03).
+_DELETE_ABANDONED_SLOTS = _sql(
+    f"""
+WITH released AS (
+  DELETE FROM conn_limits AS limits
+  WHERE limits.namespace = %(namespace)s
+    AND {_SLOT_NAMESPACE_UNUSED}
+  RETURNING limits.namespace
+),
+slots AS (
+  DELETE FROM conn_slots WHERE namespace IN (SELECT namespace FROM released)
+    AND (renewed_at IS NULL OR renewed_at < to_timestamp(%(cutoff_epoch)s))
+  RETURNING 1
+),
+progress AS (
+  DELETE FROM slot_progress WHERE namespace IN (SELECT namespace FROM released) RETURNING 1
+),
+waiters AS (
+  DELETE FROM slot_waiters WHERE namespace IN (SELECT namespace FROM released)
+    AND heartbeat_at < to_timestamp(%(cutoff_epoch)s)
+  RETURNING 1
+),
+cursors AS (
+  DELETE FROM slot_rr_cursor WHERE namespace IN (SELECT namespace FROM released) RETURNING 1
+),
+rotation AS (
+  DELETE FROM slot_rotation WHERE namespace IN (SELECT namespace FROM released) RETURNING 1
+),
+hints AS (
+  DELETE FROM backlog_hints WHERE namespace IN (SELECT namespace FROM released)
+    AND updated_at < to_timestamp(%(cutoff_epoch)s)
+  RETURNING 1
+)
+SELECT (SELECT COUNT(*) FROM released) + (SELECT COUNT(*) FROM slots)
+  + (SELECT COUNT(*) FROM progress) + (SELECT COUNT(*) FROM waiters)
+  + (SELECT COUNT(*) FROM cursors) + (SELECT COUNT(*) FROM rotation)
+  + (SELECT COUNT(*) FROM hints)
+"""
+)
+
+
+def find_abandoned_identities(
+    connection: Any,
+    namespace: str,
+    slot_namespace: str,
+    gc_record_key: str,
+    retention_days: int,
+    gc_interval_hours: float,
+    limit: int,
+) -> tuple[float, list[tuple[str, float]], list[str]] | None:
+    # Docstring: At most once per interval (under ``gc_record_key``): the time it ran, up to
+    # ``limit`` state namespaces other than ``namespace`` unused within their retention, each
+    # with that retention in seconds, and up to ``limit`` slot namespaces other than
+    # ``slot_namespace``. None when another reader of the namespace took the interval's claim.
+
+    retention_seconds = retention_days * 86400.0
+    with connection.cursor() as cursor:
+        cursor.execute(
+            _CLAIM_STATE_GC,
+            {
+                "namespace": namespace,
+                "record_key": gc_record_key,
+                "gc_interval_seconds": gc_interval_hours * 3600,
+                "retention_seconds": retention_seconds,
+            },
+        )
+        if cursor.fetchone() is None:
+            connection.commit()
+            return None
+        cursor.execute("SELECT extract(epoch FROM clock_timestamp())")
+        now_epoch = float(cursor.fetchone()[0])
+        cursor.execute(
+            _ABANDONED_STATE_NAMESPACES,
+            {
+                "namespace": namespace,
+                "now_epoch": now_epoch,
+                "retention_seconds": retention_seconds,
+                "limit": int(limit),
+            },
+        )
+        states = [(str(row[0]), float(row[1])) for row in cursor.fetchall()]
+        cursor.execute(
+            _ABANDONED_SLOT_NAMESPACES,
+            {
+                "namespace": slot_namespace,
+                "cutoff_epoch": now_epoch - retention_seconds,
+                "limit": int(limit),
+            },
+        )
+        slots = [str(row[0]) for row in cursor.fetchall()]
+    connection.commit()
+    return now_epoch, states, slots
+
+
+def _locked_namespace_rows(cursor: Any, statements: tuple[str, ...], namespace: str) -> bool:
+    # Docstring: Lock a namespace's rows by ``statements``; False when another transaction
+    # holds one of them (55P03), which the caller rolls back.
+
+    try:
+        for statement in statements:
+            cursor.execute(statement, {"namespace": namespace})
+            cursor.fetchone()
+    except Exception as error:  # pylint: disable=broad-except
+        code = getattr(error, "sqlstate", None) or getattr(error, "pgcode", None)
+        if code == _LOCK_NOT_AVAILABLE:
+            return False
+        raise
+    return True
+
+
+def delete_abandoned_state_namespace(
+    connection: Any, namespace: str, now_epoch: float, retention_seconds: float
+) -> int:
+    # Docstring: Delete a state namespace's records and CDC handoffs, unless any shows use
+    # within its retention (as of ``now_epoch``), a row of it is being written, or a reader
+    # wrote one while they went; how many rows went.
+
+    with connection.cursor() as cursor:
+        if not _locked_namespace_rows(cursor, (_LOCK_STATE_RECORDS, _LOCK_CDC_HANDOFFS), namespace):
+            connection.rollback()
+            return 0
+        cursor.execute(
+            _DELETE_ABANDONED_STATE,
+            {
+                "namespace": namespace,
+                "now_epoch": now_epoch,
+                "retention_seconds": retention_seconds,
+            },
+        )
+        row = cursor.fetchone()
+        deleted = int(row[0]) if row else 0
+        if deleted:
+            cursor.execute(_STATE_NAMESPACE_LEFT, {"namespace": namespace})
+            left = cursor.fetchone()
+            if left and left[0]:
+                # A reader back under the identity, whose rows it relies on would go.
+                connection.rollback()
+                return 0
+    connection.commit()
+    return deleted
+
+
+def delete_abandoned_slot_namespace(connection: Any, namespace: str, cutoff_epoch: float) -> int:
+    # Docstring: Delete a slot namespace's limit, slots, waiters, rotation and hints, unless
+    # any shows use since ``cutoff_epoch`` or a slot of it is being claimed; how many rows
+    # went.
+
+    with connection.cursor() as cursor:
+        if not _locked_namespace_rows(cursor, (_LOCK_CONN_LIMITS, _LOCK_CONN_SLOTS), namespace):
+            connection.rollback()
+            return 0
+        cursor.execute(
+            _DELETE_ABANDONED_SLOTS, {"namespace": namespace, "cutoff_epoch": cutoff_epoch}
+        )
+        row = cursor.fetchone()
+    connection.commit()
+    return int(row[0]) if row else 0

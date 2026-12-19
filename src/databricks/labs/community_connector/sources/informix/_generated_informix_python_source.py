@@ -9526,7 +9526,8 @@ def register_lakeflow_source(spark):
       jsonb_build_object(
         'format_version', 1,
         'last_run_at', extract(epoch FROM clock_timestamp()),
-        'next_run_at', extract(epoch FROM clock_timestamp()) + %(gc_interval_seconds)s
+        'next_run_at', extract(epoch FROM clock_timestamp()) + %(gc_interval_seconds)s,
+        'retention_seconds', %(retention_seconds)s::double precision
       ),
       'state-gc'
     )
@@ -10215,6 +10216,7 @@ def register_lakeflow_source(spark):
                     "namespace": namespace,
                     "record_key": gc_record_key,
                     "gc_interval_seconds": gc_interval_hours * 3600,
+                    "retention_seconds": retention_days * 86400.0,
                 },
             )
             if cursor.fetchone() is None:
@@ -10234,6 +10236,318 @@ def register_lakeflow_source(spark):
                 deleted += len(cursor.fetchall())
         connection.commit()
         return deleted
+
+
+    # --- abandoned connection identities ----------------------------------------
+    #
+    # A connection whose hostname, port, server or database changes reads under new namespaces,
+    # and nothing swept its old ones again: the stale-state collection and the staging sweeps
+    # reach only the namespace their reader uses. Another identity's namespace in the project
+    # goes once nothing of it shows use within the retention.
+
+    # The latest use a state row shows: its creation, or for the two rows readers update in
+    # place, the table read (table-activity) or the collection run (state-gc). CASE, so no row's
+    # JSON is cast as another type's. A staging sweep's claim counts by its creation: an update's
+    # is a row of its own, and its next_run_at is 30 days on; the connection-wide one is taken
+    # again with the state-gc claim, at the same interval.
+    _STATE_ROW_SEEN = (
+        "GREATEST(extract(epoch FROM created_at)::double precision, CASE record_type"
+        " WHEN 'table-activity' THEN (record->>'last_used_at')::double precision"
+        " WHEN 'state-gc' THEN (record->>'last_run_at')::double precision END)"
+    )
+
+    # The retention a namespace's own readers keep it for, recorded with each collection they
+    # run (_CLAIM_STATE_GC). A namespace is kept unused for the longer of that and the
+    # collecting reader's: a connection with a shorter one never takes another's state sooner
+    # than that one keeps it itself.
+    _STATE_ROW_RETENTION = (
+        "CASE WHEN record_type = 'state-gc'"
+        " THEN (record->>'retention_seconds')::double precision END"
+    )
+
+    # Other state namespaces, the longest unused first: those of the connector's own form (a
+    # Volume key too) with no row or parked CDC handoff used within their retention, and that
+    # retention, which their staged files are judged by too.
+    _ABANDONED_STATE_NAMESPACES = _sql(
+        f"""
+    SELECT namespace, GREATEST(%(retention_seconds)s, COALESCE(MAX(kept), 0)) FROM (
+      SELECT namespace, MAX({_STATE_ROW_SEEN}) AS seen, MAX({_STATE_ROW_RETENTION}) AS kept
+      FROM state_records WHERE namespace <> %(namespace)s GROUP BY namespace
+      UNION ALL
+      SELECT namespace, MAX(extract(epoch FROM created_at))::double precision, NULL
+      FROM cdc_handoff WHERE namespace <> %(namespace)s GROUP BY namespace
+    ) AS identities
+    WHERE namespace ~ '^[0-9a-f]{{24}}$'
+    GROUP BY namespace
+    HAVING MAX(seen) < %(now_epoch)s - GREATEST(%(retention_seconds)s, COALESCE(MAX(kept), 0))
+    ORDER BY MAX(seen), namespace
+    LIMIT %(limit)s
+    """
+    )
+
+    # Every existing row of a namespace, locked by the delete that follows in the transaction,
+    # or the error 55P03 at once when another transaction holds one: a namespace written to now
+    # is in use. Counted, so the rows don't travel.
+    _LOCK_STATE_RECORDS = _sql(
+        """
+    SELECT COUNT(*) FROM (
+      SELECT 1 FROM state_records WHERE namespace = %(namespace)s FOR UPDATE NOWAIT
+    ) AS locked
+    """
+    )
+    _LOCK_CDC_HANDOFFS = _sql(
+        """
+    SELECT COUNT(*) FROM (
+      SELECT 1 FROM cdc_handoff WHERE namespace = %(namespace)s FOR UPDATE NOWAIT
+    ) AS locked
+    """
+    )
+    _LOCK_CONN_LIMITS = _sql(
+        """
+    SELECT COUNT(*) FROM (
+      SELECT 1 FROM conn_limits WHERE namespace = %(namespace)s FOR UPDATE NOWAIT
+    ) AS locked
+    """
+    )
+    _LOCK_CONN_SLOTS = _sql(
+        """
+    SELECT COUNT(*) FROM (
+      SELECT 1 FROM conn_slots WHERE namespace = %(namespace)s FOR UPDATE NOWAIT
+    ) AS locked
+    """
+    )
+    _LOCK_NOT_AVAILABLE = "55P03"
+
+    # One namespace's rows, judged again in the statement that deletes them, after its rows were
+    # locked: a reader back under the identity since the search keeps them. Each delete judges
+    # its rows again too.
+    _DELETE_ABANDONED_STATE = _sql(
+        f"""
+    WITH kept AS (
+      SELECT %(now_epoch)s - GREATEST(%(retention_seconds)s, COALESCE(MAX({_STATE_ROW_RETENTION}), 0))
+        AS cutoff
+      FROM state_records WHERE namespace = %(namespace)s
+    ),
+    abandoned AS (
+      SELECT NOT EXISTS (
+        SELECT 1 FROM state_records
+        WHERE namespace = %(namespace)s AND {_STATE_ROW_SEEN} >= (SELECT cutoff FROM kept)
+      ) AND NOT EXISTS (
+        SELECT 1 FROM cdc_handoff
+        WHERE namespace = %(namespace)s AND created_at >= to_timestamp((SELECT cutoff FROM kept))
+      ) AS gone
+    ),
+    handoffs AS (
+      DELETE FROM cdc_handoff
+      WHERE namespace = %(namespace)s AND (SELECT gone FROM abandoned)
+        AND created_at < to_timestamp((SELECT cutoff FROM kept))
+      RETURNING 1
+    ),
+    records AS (
+      DELETE FROM state_records
+      WHERE namespace = %(namespace)s AND (SELECT gone FROM abandoned)
+        AND {_STATE_ROW_SEEN} < (SELECT cutoff FROM kept)
+      RETURNING 1
+    )
+    SELECT (SELECT COUNT(*) FROM handoffs) + (SELECT COUNT(*) FROM records)
+    """
+    )
+
+    # Whether a namespace still holds a row: after its delete, one a reader back under it wrote
+    # meanwhile, a new key, which no lock kept out.
+    _STATE_NAMESPACE_LEFT = _sql(
+        """
+    SELECT EXISTS (SELECT 1 FROM state_records WHERE namespace = %(namespace)s)
+      OR EXISTS (SELECT 1 FROM cdc_handoff WHERE namespace = %(namespace)s)
+    """
+    )
+
+    # A slot namespace is in use while a slot of it was claimed, renewed or released, a reader
+    # waited for one, a holder published its backlog hint, or a bridge its limit since the cutoff.
+    _SLOT_NAMESPACE_UNUSED = """limits.updated_at < to_timestamp(%(cutoff_epoch)s)
+      AND NOT EXISTS (
+        SELECT 1 FROM conn_slots AS slot WHERE slot.namespace = limits.namespace
+          AND slot.renewed_at >= to_timestamp(%(cutoff_epoch)s))
+      AND NOT EXISTS (
+        SELECT 1 FROM slot_waiters AS waiter WHERE waiter.namespace = limits.namespace
+          AND waiter.heartbeat_at >= to_timestamp(%(cutoff_epoch)s))
+      AND NOT EXISTS (
+        SELECT 1 FROM backlog_hints AS hint WHERE hint.namespace = limits.namespace
+          AND hint.updated_at >= to_timestamp(%(cutoff_epoch)s))"""
+
+    # Other slot namespaces, by their limit row, which every bridge publishes before it seeds
+    # its slots.
+    _ABANDONED_SLOT_NAMESPACES = _sql(
+        f"""
+    SELECT limits.namespace FROM conn_limits AS limits
+    WHERE limits.namespace <> %(namespace)s
+      AND {_SLOT_NAMESPACE_UNUSED}
+    ORDER BY limits.updated_at, limits.namespace
+    LIMIT %(limit)s
+    """
+    )
+
+    # One slot namespace's rows, after its limit and slot rows were locked, the limit row first,
+    # each judged again as it is deleted. A bridge publishes the limit before it seeds the slots
+    # (_acquire_connection_slot): one publishing now waits on the lock and writes the row again
+    # after the delete, then seeds slots of its own; a claim or heartbeat holding a slot row
+    # leaves the namespace alone (55P03).
+    _DELETE_ABANDONED_SLOTS = _sql(
+        f"""
+    WITH released AS (
+      DELETE FROM conn_limits AS limits
+      WHERE limits.namespace = %(namespace)s
+        AND {_SLOT_NAMESPACE_UNUSED}
+      RETURNING limits.namespace
+    ),
+    slots AS (
+      DELETE FROM conn_slots WHERE namespace IN (SELECT namespace FROM released)
+        AND (renewed_at IS NULL OR renewed_at < to_timestamp(%(cutoff_epoch)s))
+      RETURNING 1
+    ),
+    progress AS (
+      DELETE FROM slot_progress WHERE namespace IN (SELECT namespace FROM released) RETURNING 1
+    ),
+    waiters AS (
+      DELETE FROM slot_waiters WHERE namespace IN (SELECT namespace FROM released)
+        AND heartbeat_at < to_timestamp(%(cutoff_epoch)s)
+      RETURNING 1
+    ),
+    cursors AS (
+      DELETE FROM slot_rr_cursor WHERE namespace IN (SELECT namespace FROM released) RETURNING 1
+    ),
+    rotation AS (
+      DELETE FROM slot_rotation WHERE namespace IN (SELECT namespace FROM released) RETURNING 1
+    ),
+    hints AS (
+      DELETE FROM backlog_hints WHERE namespace IN (SELECT namespace FROM released)
+        AND updated_at < to_timestamp(%(cutoff_epoch)s)
+      RETURNING 1
+    )
+    SELECT (SELECT COUNT(*) FROM released) + (SELECT COUNT(*) FROM slots)
+      + (SELECT COUNT(*) FROM progress) + (SELECT COUNT(*) FROM waiters)
+      + (SELECT COUNT(*) FROM cursors) + (SELECT COUNT(*) FROM rotation)
+      + (SELECT COUNT(*) FROM hints)
+    """
+    )
+
+
+    def find_abandoned_identities(
+        connection: Any,
+        namespace: str,
+        slot_namespace: str,
+        gc_record_key: str,
+        retention_days: int,
+        gc_interval_hours: float,
+        limit: int,
+    ) -> tuple[float, list[tuple[str, float]], list[str]] | None:
+        # Docstring: At most once per interval (under ``gc_record_key``): the time it ran, up to
+        # ``limit`` state namespaces other than ``namespace`` unused within their retention, each
+        # with that retention in seconds, and up to ``limit`` slot namespaces other than
+        # ``slot_namespace``. None when another reader of the namespace took the interval's claim.
+
+        retention_seconds = retention_days * 86400.0
+        with connection.cursor() as cursor:
+            cursor.execute(
+                _CLAIM_STATE_GC,
+                {
+                    "namespace": namespace,
+                    "record_key": gc_record_key,
+                    "gc_interval_seconds": gc_interval_hours * 3600,
+                    "retention_seconds": retention_seconds,
+                },
+            )
+            if cursor.fetchone() is None:
+                connection.commit()
+                return None
+            cursor.execute("SELECT extract(epoch FROM clock_timestamp())")
+            now_epoch = float(cursor.fetchone()[0])
+            cursor.execute(
+                _ABANDONED_STATE_NAMESPACES,
+                {
+                    "namespace": namespace,
+                    "now_epoch": now_epoch,
+                    "retention_seconds": retention_seconds,
+                    "limit": int(limit),
+                },
+            )
+            states = [(str(row[0]), float(row[1])) for row in cursor.fetchall()]
+            cursor.execute(
+                _ABANDONED_SLOT_NAMESPACES,
+                {
+                    "namespace": slot_namespace,
+                    "cutoff_epoch": now_epoch - retention_seconds,
+                    "limit": int(limit),
+                },
+            )
+            slots = [str(row[0]) for row in cursor.fetchall()]
+        connection.commit()
+        return now_epoch, states, slots
+
+
+    def _locked_namespace_rows(cursor: Any, statements: tuple[str, ...], namespace: str) -> bool:
+        # Docstring: Lock a namespace's rows by ``statements``; False when another transaction
+        # holds one of them (55P03), which the caller rolls back.
+
+        try:
+            for statement in statements:
+                cursor.execute(statement, {"namespace": namespace})
+                cursor.fetchone()
+        except Exception as error:  # pylint: disable=broad-except
+            code = getattr(error, "sqlstate", None) or getattr(error, "pgcode", None)
+            if code == _LOCK_NOT_AVAILABLE:
+                return False
+            raise
+        return True
+
+
+    def delete_abandoned_state_namespace(
+        connection: Any, namespace: str, now_epoch: float, retention_seconds: float
+    ) -> int:
+        # Docstring: Delete a state namespace's records and CDC handoffs, unless any shows use
+        # within its retention (as of ``now_epoch``), a row of it is being written, or a reader
+        # wrote one while they went; how many rows went.
+
+        with connection.cursor() as cursor:
+            if not _locked_namespace_rows(cursor, (_LOCK_STATE_RECORDS, _LOCK_CDC_HANDOFFS), namespace):
+                connection.rollback()
+                return 0
+            cursor.execute(
+                _DELETE_ABANDONED_STATE,
+                {
+                    "namespace": namespace,
+                    "now_epoch": now_epoch,
+                    "retention_seconds": retention_seconds,
+                },
+            )
+            row = cursor.fetchone()
+            deleted = int(row[0]) if row else 0
+            if deleted:
+                cursor.execute(_STATE_NAMESPACE_LEFT, {"namespace": namespace})
+                left = cursor.fetchone()
+                if left and left[0]:
+                    # A reader back under the identity, whose rows it relies on would go.
+                    connection.rollback()
+                    return 0
+        connection.commit()
+        return deleted
+
+
+    def delete_abandoned_slot_namespace(connection: Any, namespace: str, cutoff_epoch: float) -> int:
+        # Docstring: Delete a slot namespace's limit, slots, waiters, rotation and hints, unless
+        # any shows use since ``cutoff_epoch`` or a slot of it is being claimed; how many rows
+        # went.
+
+        with connection.cursor() as cursor:
+            if not _locked_namespace_rows(cursor, (_LOCK_CONN_LIMITS, _LOCK_CONN_SLOTS), namespace):
+                connection.rollback()
+                return 0
+            cursor.execute(
+                _DELETE_ABANDONED_SLOTS, {"namespace": namespace, "cutoff_epoch": cutoff_epoch}
+            )
+            row = cursor.fetchone()
+        connection.commit()
+        return int(row[0]) if row else 0
 
 
     ########################################################
@@ -18179,7 +18493,19 @@ def register_lakeflow_source(spark):
                 return _SLOT_CLASS_CDC_DAEMON
             return _SLOT_CLASS_CONSUMER
 
-        # pylint: disable-next=too-many-statements
+        @staticmethod
+        def _seed_connection_limit(connection: Any, namespace: str, slot_count: int) -> None:
+            # Docstring: Publish a namespace's capacity limit, then seed its slots. The limit
+            # first: another identity's collection deletes an unused namespace's rows from its
+            # limit row on (delete_abandoned_slot_namespace), so the row written first keeps the
+            # slots seeded after it, and a delete it waited on is over before they are.
+
+            publish_connection_limit(
+                connection, namespace, slot_count, _CONNECTION_LIMIT_CONFIG_VERSION
+            )
+            seed_slots(connection, namespace, slot_count)
+
+        # pylint: disable-next=too-many-statements,too-many-locals
         def _acquire_connection_slot(self, budget_seconds: float | None = None) -> None:
             # Docstring: Claim a capacity slot from Postgres.
             #
@@ -18232,11 +18558,12 @@ def register_lakeflow_source(spark):
             # rows, and every claim found none free until its deadline.
             facts = getattr(self._lakebase(), "_facts", None) or {}
             seeded = (namespace, slot_count, facts.get("host"))
-            if getattr(self, "_seeded_connection_limit", None) != seeded:
-                seed_slots(connection, namespace, slot_count)
-                publish_connection_limit(
-                    connection, namespace, slot_count, _CONNECTION_LIMIT_CONFIG_VERSION
-                )
+            # A bridge that seeded before checks its limit row once, when its first pass finds
+            # no slot: unused for the retention, the namespace's rows can have gone since, and
+            # every pass found none until the deadline.
+            limit_checked = getattr(self, "_seeded_connection_limit", None) != seeded
+            if limit_checked:
+                self._seed_connection_limit(connection, namespace, slot_count)
                 self._seeded_connection_limit = seeded
             owner = secrets.token_hex(16)
             deadline = time.monotonic() + connection_wait_timeout
@@ -18329,6 +18656,11 @@ def register_lakeflow_source(spark):
                             self._release_connection_slot()
                             raise
                         return
+                    if not limit_checked:
+                        limit_checked = True
+                        if read_connection_limit(connection, namespace) is None:
+                            self._seed_connection_limit(connection, namespace, slot_count)
+                            continue
                     if liveness:
                         # Poll the turnover token: if any slot was claimed, or a drain holding one
                         # did work, since the last sweep the pool is busy and will free capacity,
@@ -38035,6 +38367,10 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/informix/informix.py
     ########################################################
 
+    _ABANDONED_IDENTITY_GC_KEY = "state-gc/abandoned-identities"
+    _ABANDONED_IDENTITY_LIMIT = 10
+
+
     class InformixLakeflowConnect(  # pylint: disable=too-many-ancestors
         _ReaderMixin,
         _PartitionMixin,
@@ -38473,6 +38809,7 @@ def register_lakeflow_source(spark):
             # At the interval, as documented: the touch's quarter-retention cadence is the state
             # sweep's need, not the staging sweep's, which keeps a retention of its own.
             self._maybe_sweep_connection_staging(interval_hours * 3600)
+            self._maybe_collect_abandoned_identities(retention_days, interval_hours)
 
         def _cleanup_previous_update_scopes(
             self, table: Table, checkpoint: dict[str, Any] | None = None
@@ -38562,6 +38899,128 @@ def register_lakeflow_source(spark):
                 )
             )
             return hashlib.sha256(identity.encode()).hexdigest()[:24]
+
+        def _lakebase_slot_namespace(self) -> str:
+            # Docstring: The namespace of the bridge's slots, limit and hints (its
+            # _lakebase_namespace), from the same options.
+
+            identity = PurePythonInformixBridge._connection_identity_from(self.options)
+            return hashlib.sha256(identity.encode()).hexdigest()[:24]
+
+        def _maybe_collect_abandoned_identities(
+            self, retention_days: int, interval_hours: float
+        ) -> None:
+            # Docstring: Once per state GC interval, remove what connection identities no reader
+            # uses any more left in this Lakebase project.
+            #
+            # A connection whose hostname, port, server or database changed reads under new
+            # namespaces, and nothing swept the old ones again. Another identity's state namespace
+            # goes once nothing of it shows use within the retention, or the longer one its own
+            # readers recorded: what it staged under this connection's staging location first,
+            # then its rows. A slot namespace goes once no slot, waiter, limit or hint of it
+            # shows use. In the background, as the staging sweep.
+
+            try:
+                found = self._state(
+                    find_abandoned_identities,
+                    self._lakebase_state_namespace(),
+                    self._lakebase_slot_namespace(),
+                    _ABANDONED_IDENTITY_GC_KEY,
+                    retention_days,
+                    interval_hours,
+                    _ABANDONED_IDENTITY_LIMIT,
+                    operation="abandoned-identity search",
+                )
+            except Exception:  # pylint: disable=broad-except
+                # 526: Cannot look for abandoned connection identities in Lakebase; a later read
+                # tries again
+                logging.getLogger(__name__).warning(_m(526), exc_info=True)
+                return
+            if not found:
+                return  # another reader of the namespace took this interval's search
+            now_epoch, states, slots = found
+            if states or slots:
+                self._snapshot_cleanup_executor().submit(
+                    self._collect_abandoned_identities,
+                    now_epoch,
+                    retention_days * 86400.0,
+                    states,
+                    slots,
+                )
+
+        def _collect_abandoned_identities(
+            self, now_epoch: float, retention_seconds: float, states: list, slots: list
+        ) -> None:
+            # Docstring: Delete abandoned slot namespaces' rows, then each abandoned state
+            # namespace's staged files and rows. On a Lakebase connection of its own: the pool's
+            # thread is not the reader's, and a psycopg connection can't be shared between threads.
+
+            state = getattr(self, "_lakebase_state", None)
+            if state is None:
+                return
+            removed, connection = 0, None
+            try:
+                connection = state.connect()
+                for namespace in slots:
+                    removed += delete_abandoned_slot_namespace(
+                        connection, namespace, now_epoch - retention_seconds
+                    )
+                for namespace, kept in states:
+                    if self._abandoned_staging_cleared(namespace, kept):
+                        removed += delete_abandoned_state_namespace(
+                            connection, namespace, now_epoch, retention_seconds
+                        )
+            except Exception:  # pylint: disable=broad-except
+                # 527: Cannot remove the state of abandoned connection identities; a later
+                # collection tries again
+                logging.getLogger(__name__).warning(_m(527), exc_info=True)
+            finally:
+                if connection is not None:
+                    with contextlib.suppress(Exception):
+                        connection.close()
+            if removed:
+                # 528: Removed {} Lakebase rows of abandoned connection identities
+                logging.getLogger(__name__).info(_m(528, removed))
+
+        def _abandoned_staging_cleared(self, namespace: str, retention_seconds: float) -> bool:
+            # Docstring: Remove what an abandoned state namespace staged under this connection's
+            # staging location older than its retention and the staging retention both; whether
+            # nothing is left there.
+            #
+            # Files go only by the staging sweep, each judged again as it goes, so a page a
+            # reader back under the identity stages meanwhile stays; then the directories left
+            # empty that were unchanged within the retention before the sweep: one made or
+            # changed since may be where such a reader is about to stage. The rows go only once
+            # nothing is left: they are what names the namespace, so with them gone no later
+            # collection would find its files. Nothing is judged while the Volume doesn't answer.
+            # A namespace not of the connector's form names no path of its own.
+
+            if len(namespace) != 24 or namespace.strip("0123456789abcdef"):
+                return False
+            location = self._snapshot_staging_location
+            if not location:
+                return True
+            parts = os.path.normpath(location).split(os.sep)
+            volume = os.path.join(os.sep, *parts[1:5]) if parts[1:2] == ["Volumes"] else location
+            root = os.path.normpath(os.path.join(location, namespace))
+            try:
+                os.lstat(volume)
+                staging_retention = self._snapshot_staging_retention_seconds
+                if staging_retention > 0:
+                    retention = max(retention_seconds, staging_retention)
+                    unchanged = _unchanged_directories(
+                        time.time() - retention, *(path for path, _, _ in os.walk(root, topdown=False))
+                    )
+                    self._sweep_connection_staging(root, retention)
+                    for path in unchanged:  # deepest first
+                        with contextlib.suppress(OSError):  # not empty: kept, as those above it
+                            os.rmdir(path)
+                os.lstat(root)
+            except FileNotFoundError as error:
+                return error.filename == root
+            except OSError:
+                return False  # no answer from the mount: kept for the next collection
+            return False
 
         def _read_immutable_head(self, namespace: str) -> dict[str, object] | None:
             # Docstring: Return the elected record for a key, or None when unwritten.

@@ -21,7 +21,9 @@ import hashlib
 import http.client
 import io
 import json
+import math
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -42,6 +44,11 @@ from informix_test_support import (  # noqa: E402
     _read_cdc_directly,
     informix_module,
 )
+
+
+class _LockNotAvailable(Exception):
+    # What the driver raises for FOR UPDATE NOWAIT on a row another transaction holds.
+    sqlstate = "55P03"
 
 
 class _FakeCursor:
@@ -85,6 +92,31 @@ class _FakeCursor:
         ):
             # DDL / the guarded waiter_class migration DO block: the fake always models
             # the column as present (see _enqueue_waiter), so the migration is a no-op here.
+            return
+        # Abandoned connection identities: ahead of the statements they share a table with.
+        if "FOR UPDATE NOWAIT" in text:
+            self._lock_namespace_rows(args, text)
+            return
+        if "AS identities" in text and "FROM state_records" in text:
+            self._abandoned_states(args)
+            return
+        if text.startswith("WITH kept AS"):
+            self._delete_abandoned_state(args)
+            return
+        if text.startswith("SELECT EXISTS (SELECT 1 FROM state_records WHERE namespace"):
+            with self._database.lock:
+                self._result = [
+                    (
+                        any(key[0] == args["namespace"] for key in self._database.records)
+                        or any(key[0] == args["namespace"] for key in self._database.handoff),
+                    )
+                ]
+            return
+        if text.startswith("SELECT limits.namespace FROM conn_limits AS limits"):
+            self._abandoned_slots(args)
+            return
+        if text.startswith("WITH released AS"):
+            self._delete_abandoned_slots(args)
             return
         if "INSERT INTO conn_slots" in text:
             self._seed_slots(args)
@@ -471,6 +503,7 @@ class _FakeCursor:
             self._database.handoff[key] = {
                 "offset_json": args["offset_json"],
                 "schema_fp": args["schema_fp"],
+                "created_at": self._database.now(),
             }
 
     def _get_handoff(self, args: dict) -> None:
@@ -492,6 +525,7 @@ class _FakeCursor:
             self._database.limits[args["namespace"]] = {
                 "max_connections": int(args["max_connections"]),
                 "version": int(args["version"]),
+                "updated_at": self._database.now(),
             }
 
     def _read_limit(self, args: dict) -> None:
@@ -692,6 +726,8 @@ class _FakeCursor:
             }
             raw = json.dumps(record)
             self._database.records[key] = raw
+            self._database.record_types.setdefault(key, "table-activity")
+            self._database.record_created.setdefault(key, now)
             self._result = [(raw,)]
 
     def _claim_state_gc(self, args: dict) -> None:
@@ -706,8 +742,12 @@ class _FakeCursor:
                 "last_run_at": now,
                 "next_run_at": now + float(args["gc_interval_seconds"]),
             }
+            if "retention_seconds" in args:
+                record["retention_seconds"] = float(args["retention_seconds"])
             raw = json.dumps(record)
             self._database.records[key] = raw
+            self._database.record_types.setdefault(key, "state-gc")
+            self._database.record_created.setdefault(key, now)
             self._result = [(raw,)]
 
     def _claim_staging_sweep(self, args: dict) -> None:
@@ -726,7 +766,149 @@ class _FakeCursor:
             )
             self._database.records[key] = raw
             self._database.record_types[key] = "staging-sweep"
+            self._database.record_created.setdefault(key, now)
             self._result = [(raw,)]
+
+    # -- abandoned connection identities ------------------------------------
+
+    _IN_PLACE_USE = {"table-activity": "last_used_at", "state-gc": "last_run_at"}
+
+    def _row_seen(self, key: tuple[str, str]) -> float:
+        # _STATE_ROW_SEEN of one record: its creation, or its in-place use by type.
+        seen = self._database.record_created.get(key, -math.inf)
+        field = self._IN_PLACE_USE.get(self._database.record_types.get(key))
+        value = json.loads(self._database.records[key]).get(field) if field else None
+        return max(seen, float(value)) if value is not None else seen
+
+    def _namespace_seen(self, namespace: str) -> float:
+        # The latest use any of a namespace's records or handoffs shows.
+        seen = [self._row_seen(key) for key in self._database.records if key[0] == namespace]
+        seen += [
+            row.get("created_at", math.inf)
+            for key, row in self._database.handoff.items()
+            if key[0] == namespace
+        ]
+        return max(seen, default=-math.inf)
+
+    def _namespace_kept(self, namespace: str, args: dict) -> float:
+        # _STATE_ROW_RETENTION: kept for the longer of the collector's retention and the one
+        # its own readers recorded with their collections.
+        recorded = [
+            float(json.loads(raw).get("retention_seconds") or 0)
+            for key, raw in self._database.records.items()
+            if key[0] == namespace and self._database.record_types.get(key) == "state-gc"
+        ]
+        return max([float(args["retention_seconds"]), *recorded])
+
+    def _namespace_cutoff(self, namespace: str, args: dict) -> float:
+        return float(args["now_epoch"]) - self._namespace_kept(namespace, args)
+
+    def _lock_namespace_rows(self, args: dict, text: str) -> None:
+        # FOR UPDATE NOWAIT: a namespace another transaction writes to is busy (55P03).
+        namespace = args["namespace"]
+        if namespace in self._database.busy_namespaces:
+            raise _LockNotAvailable(f"could not obtain lock on a row of {namespace}")
+        table = {
+            "FROM state_records": self._database.records,
+            "FROM cdc_handoff": self._database.handoff,
+            "FROM conn_limits": {(key,): row for key, row in self._database.limits.items()},
+            "FROM conn_slots": self._database.slots,
+        }
+        rows = next(rows for name, rows in table.items() if name in text)
+        with self._database.lock:
+            self._result = [(sum(1 for key in rows if key[0] == namespace),)]
+
+    def _abandoned_states(self, args: dict) -> None:
+        with self._database.lock:
+            namespaces = {key[0] for key in self._database.records}
+            namespaces |= {key[0] for key in self._database.handoff}
+            found = sorted(
+                (self._namespace_seen(namespace), namespace)
+                for namespace in namespaces
+                if namespace != args["namespace"]
+                and re.fullmatch("[0-9a-f]{24}", namespace)
+                and self._namespace_seen(namespace) < self._namespace_cutoff(namespace, args)
+            )
+            self._result = [
+                (namespace, self._namespace_kept(namespace, args))
+                for _, namespace in found[: int(args["limit"])]
+            ]
+
+    def _delete_abandoned_state(self, args: dict) -> None:
+        namespace = args["namespace"]
+        with self._database.lock:
+            cutoff = self._namespace_cutoff(namespace, args)
+            if self._namespace_seen(namespace) >= cutoff:
+                self._result = [(0,)]
+                return
+            records = [
+                key
+                for key in self._database.records
+                if key[0] == namespace and self._row_seen(key) < cutoff
+            ]
+            handoffs = [
+                key
+                for key, row in self._database.handoff.items()
+                if key[0] == namespace and row.get("created_at", math.inf) < cutoff
+            ]
+            for key in records:
+                self._forget_record(key)
+            for key in handoffs:
+                del self._database.handoff[key]
+        self._result = [(len(records) + len(handoffs),)]
+
+    def _slot_namespace_unused(self, namespace: str, cutoff: float) -> bool:
+        # _SLOT_NAMESPACE_UNUSED: its limit row, and no slot, waiter or hint, used since.
+        limit = self._database.limits.get(namespace)
+        if limit is None or limit.get("updated_at", math.inf) >= cutoff:
+            return False
+        renewed = [
+            row["renewed_at"]
+            for key, row in self._database.slots.items()
+            if key[0] == namespace and row["renewed_at"] is not None
+        ]
+        waited = [
+            row["heartbeat_at"]
+            for key, row in self._database.waiters.items()
+            if key[0] == namespace
+        ]
+        hinted = [
+            row["updated_at"] for key, row in self._database.hints.items() if key[0] == namespace
+        ]
+        return all(moment < cutoff for moment in (*renewed, *waited, *hinted))
+
+    def _abandoned_slots(self, args: dict) -> None:
+        cutoff = float(args["cutoff_epoch"])
+        with self._database.lock:
+            found = sorted(
+                (row.get("updated_at", math.inf), namespace)
+                for namespace, row in self._database.limits.items()
+                if namespace != args["namespace"] and self._slot_namespace_unused(namespace, cutoff)
+            )
+        self._result = [(namespace,) for _, namespace in found[: int(args["limit"])]]
+
+    def _delete_abandoned_slots(self, args: dict) -> None:
+        namespace = args["namespace"]
+        with self._database.lock:
+            if not self._slot_namespace_unused(namespace, float(args["cutoff_epoch"])):
+                self._result = [(0,)]
+                return
+            del self._database.limits[namespace]
+            removed = 1
+            cutoff = float(args["cutoff_epoch"])
+            # Each with the statement's own guard: a row used since the judgment stays.
+            for table, used in (
+                (self._database.slots, lambda row: (row["renewed_at"] or -math.inf) >= cutoff),
+                (self._database.progress, lambda row: False),
+                (self._database.waiters, lambda row: row["heartbeat_at"] >= cutoff),
+                (self._database.rr_cursor, lambda row: False),
+                (self._database.hints, lambda row: row["updated_at"] >= cutoff),
+            ):
+                keys = [key for key, row in table.items() if key[0] == namespace and not used(row)]
+                for key in keys:
+                    del table[key]
+                removed += len(keys)
+        self._result = [(removed,)]
 
     def _select_record(self, args: dict) -> None:
         key = (args["namespace"], args["record_key"])
@@ -757,6 +939,8 @@ class _FakeDatabase:
         self.record_created: dict[tuple[str, str], float] = {}
         # Checkpoint-handoff tokens, keyed (namespace, table_key, channel).
         self.handoff: dict[tuple[str, str, int], dict] = {}
+        # Namespaces another transaction holds a row of: locking them FOR UPDATE NOWAIT fails.
+        self.busy_namespaces: set[str] = set()
         # Postgres roles, so password provisioning and validation are testable
         # without a live endpoint.
         self.roles: dict[str, dict] = {}

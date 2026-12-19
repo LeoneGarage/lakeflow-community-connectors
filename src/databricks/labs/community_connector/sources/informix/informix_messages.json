@@ -524,5 +524,8 @@ null,
 "Informix CDC option cdc.unbuffered.commits is set, but sysmaster:sysdatabases does not show database {} with unbuffered logging ({}); CDC restart positions keep the log-buffer margin",
 "Invalid snapshot restart record for '{}' at boundary {}",
 "Informix CDC could not read sysmaster:systxptab while taking a snapshot boundary, so it can't tell where the stream after the snapshot must restart: a transaction open across the boundary would be lost. The snapshot is taken again when the read is retried; if the connection user can't read sysmaster:systxptab, grant it SELECT on that table",
-"Informix delete snapshot floor {} for '{}' restarts at {}, below the minimum retained LSN {}: a transaction open across its boundary is no longer in the log. Bootstrapping the delete channel at the upsert resume position {} instead, so that transaction's deletes, and those committed between the floor and it, can no longer be replicated. Run a full refresh if the destination must match the source exactly"
+"Informix delete snapshot floor {} for '{}' restarts at {}, below the minimum retained LSN {}: a transaction open across its boundary is no longer in the log. Bootstrapping the delete channel at the upsert resume position {} instead, so that transaction's deletes, and those committed between the floor and it, can no longer be replicated. Run a full refresh if the destination must match the source exactly",
+"Cannot look for abandoned connection identities in Lakebase; a later read tries again",
+"Cannot remove the state of abandoned connection identities; a later collection tries again",
+"Removed {} Lakebase rows of abandoned connection identities"
 ]

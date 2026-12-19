@@ -1297,7 +1297,8 @@ VALUES (
   jsonb_build_object(
     'format_version', 1,
     'last_run_at', extract(epoch FROM clock_timestamp()),
-    'next_run_at', extract(epoch FROM clock_timestamp()) + %(gc_interval_seconds)s
+    'next_run_at', extract(epoch FROM clock_timestamp()) + %(gc_interval_seconds)s,
+    'retention_seconds', %(retention_seconds)s::double precision
   ),
   'state-gc'
 )

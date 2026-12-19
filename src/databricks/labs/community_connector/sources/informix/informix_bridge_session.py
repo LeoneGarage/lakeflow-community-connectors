@@ -78,6 +78,7 @@ from databricks.labs.community_connector.sources.informix.lakebase_state_store i
     publish_backlog_hint,
     publish_connection_limit,
     read_backlog_hints,
+    read_connection_limit,
     release_slot,
 )
 from databricks.labs.community_connector.sources.informix.lakebase_workspace import seed_slots
@@ -610,7 +611,19 @@ class _BridgeSessionMixin:
             return _SLOT_CLASS_CDC_DAEMON
         return _SLOT_CLASS_CONSUMER
 
-    # pylint: disable-next=too-many-statements
+    @staticmethod
+    def _seed_connection_limit(connection: Any, namespace: str, slot_count: int) -> None:
+        # Docstring: Publish a namespace's capacity limit, then seed its slots. The limit
+        # first: another identity's collection deletes an unused namespace's rows from its
+        # limit row on (delete_abandoned_slot_namespace), so the row written first keeps the
+        # slots seeded after it, and a delete it waited on is over before they are.
+
+        publish_connection_limit(
+            connection, namespace, slot_count, _CONNECTION_LIMIT_CONFIG_VERSION
+        )
+        seed_slots(connection, namespace, slot_count)
+
+    # pylint: disable-next=too-many-statements,too-many-locals
     def _acquire_connection_slot(self, budget_seconds: float | None = None) -> None:
         # Docstring: Claim a capacity slot from Postgres.
         #
@@ -663,11 +676,12 @@ class _BridgeSessionMixin:
         # rows, and every claim found none free until its deadline.
         facts = getattr(self._lakebase(), "_facts", None) or {}
         seeded = (namespace, slot_count, facts.get("host"))
-        if getattr(self, "_seeded_connection_limit", None) != seeded:
-            seed_slots(connection, namespace, slot_count)
-            publish_connection_limit(
-                connection, namespace, slot_count, _CONNECTION_LIMIT_CONFIG_VERSION
-            )
+        # A bridge that seeded before checks its limit row once, when its first pass finds
+        # no slot: unused for the retention, the namespace's rows can have gone since, and
+        # every pass found none until the deadline.
+        limit_checked = getattr(self, "_seeded_connection_limit", None) != seeded
+        if limit_checked:
+            self._seed_connection_limit(connection, namespace, slot_count)
             self._seeded_connection_limit = seeded
         owner = secrets.token_hex(16)
         deadline = time.monotonic() + connection_wait_timeout
@@ -760,6 +774,11 @@ class _BridgeSessionMixin:
                         self._release_connection_slot()
                         raise
                     return
+                if not limit_checked:
+                    limit_checked = True
+                    if read_connection_limit(connection, namespace) is None:
+                        self._seed_connection_limit(connection, namespace, slot_count)
+                        continue
                 if liveness:
                     # Poll the turnover token: if any slot was claimed, or a drain holding one
                     # did work, since the last sweep the pool is busy and will free capacity,
