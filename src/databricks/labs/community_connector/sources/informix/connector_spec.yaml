@@ -212,7 +212,12 @@ connection:
         not use. Service rotates across requester classes -- consumer reads, the CDC
         shard daemon, and the snapshot drain -- so a burst of consumer
         bootstrap/fallback tickets can't crowd out the few CDC-daemon tickets by
-        sheer count.
+        sheer count. Catalog lookups (table registration, each flow's schema at
+        startup, reader setup) take no slot, so a pipeline's startup isn't queued
+        behind running reads; instead each host lets at most this many of them be
+        connected at once per endpoint, through lock files in the temp directory
+        released with the session or when its process ends, and a lookup whose
+        connect is refused tries again up to 3 times, waiting about 1, 2 and 4 s.
 
     - name: snapshot.reader.threads
       type: string

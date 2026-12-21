@@ -527,5 +527,8 @@ null,
 "Informix delete snapshot floor {} for '{}' restarts at {}, below the minimum retained LSN {}: a transaction open across its boundary is no longer in the log. Bootstrapping the delete channel at the upsert resume position {} instead, so that transaction's deletes, and those committed between the floor and it, can no longer be replicated. Run a full refresh if the destination must match the source exactly",
 "Cannot look for abandoned connection identities in Lakebase; a later read tries again",
 "Cannot remove the state of abandoned connection identities; a later collection tries again",
-"Removed {} Lakebase rows of abandoned connection identities"
+"Removed {} Lakebase rows of abandoned connection identities",
+"Timed out after {:g} seconds waiting for one of this host's {} Informix connections for catalog lookups: other lookups held them all. Raise connection.wait.timeout.seconds or max.concurrent.connections",
+"Cannot keep this host's Informix catalog-lookup permits; the lookups' connections on this host are not capped",
+"The connect was refused on each of {} attempts over {:.1f} s"
 ]
