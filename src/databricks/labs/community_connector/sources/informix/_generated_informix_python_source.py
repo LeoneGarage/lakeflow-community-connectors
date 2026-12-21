@@ -17971,55 +17971,6 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/informix/informix_bridge_session.py
     ########################################################
 
-    try:
-        import fcntl
-    except ImportError:  # no flock: catalog lookups go uncapped (_take_lookup_permit)
-        fcntl = None  # type: ignore[assignment]
-
-    # A catalog lookup's connect refused is tried this many times more, the wait doubling from
-    # about this many seconds (_connect_lookup_transport).
-    _LOOKUP_REFUSED_RETRIES = 3
-    _LOOKUP_REFUSED_BACKOFF_SECONDS = 1.0
-    # How long a lookup waiting for one of the host's permits sleeps between looks.
-    _LOOKUP_PERMIT_POLL_SECONDS = (0.1, 0.4)
-    # Whether this process said already that it can't cap its lookups.
-    _LOOKUP_PERMITS_UNAVAILABLE: list[bool] = []
-
-
-    def _lookup_permit_directory() -> str:
-        # Docstring: The directory of this host's catalog-lookup permits, made if it is missing:
-        # this user's alone, as the CDC host-sharing endpoints' is.
-
-        directory = os.path.join(tempfile.gettempdir(), f"informix-connect-permits-{os.getuid()}")
-        os.makedirs(directory, mode=0o700, exist_ok=True)
-        info = os.lstat(directory)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            # 143: {} is not a directory only this user can access
-            raise PermissionError(_m(143, directory))
-        return directory
-
-
-    def _free_lookup_permit(directory: str, key: str, count: int) -> int | None:
-        # Docstring: A descriptor holding one of the endpoint's ``count`` permits, or None when
-        # every one is held. A permit is an exclusive flock on its file, which its process
-        # loses as it ends, however it ends. Looked at in a random order, so the waiters don't
-        # all try the first.
-
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-        for index in random.sample(range(count), count):
-            descriptor = os.open(os.path.join(directory, f"{key}.{index}.lock"), flags, 0o600)
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                os.close(descriptor)
-                continue
-            except BaseException:
-                os.close(descriptor)
-                raise
-            return descriptor
-        return None
-
-
     def _acquire_unless(lock, wait: float, superseded: Callable[[], bool]) -> bool | None:
         # Docstring: Take ``lock`` within ``wait`` seconds, in steps: True once taken, False once
         # the wait ran out, None once ``superseded``.
@@ -18091,17 +18042,9 @@ def register_lakeflow_source(spark):
                 # failing keeps it too, for the retry: release_connection frees it in the end.
                 held = getattr(self, "_lakebase_slot", None) is not None
                 if not bypass_capacity and not held:
-                    # A lookup's permit left from a session reset in place: a read on the
-                    # bridge holds its slot alone.
-                    self._give_back_lookup_permit()
                     self._claim_connection_slot()
-                elif not held:
-                    self._take_lookup_permit()
                 try:
-                    if bypass_capacity and not held:
-                        self._connect_lookup_transport()
-                    else:
-                        self._connect_transport()
+                    self._connect_transport()
                     if _transport_closed(self.transport):
                         # A setup command the server ended the session after (SQ_EXIT): a lost
                         # connection, not one ready.
@@ -18128,81 +18071,6 @@ def register_lakeflow_source(spark):
                         )
                         self._settle_released_lease_loss()
                     raise
-
-        def _take_lookup_permit(self) -> None:
-            # Docstring: Hold one of this host's max.concurrent.connections permits for a catalog
-            # lookup's session, until the session is given back (_release_connection_slot).
-            #
-            # Lookups take no Lakebase slot, so a pipeline's startup is never queued behind
-            # running reads; with nothing in their place, every flow's schema lookup connected
-            # at once, three connections a table, and a path that turns a burst away refused
-            # them all. The permits are kept per endpoint, as the slots are. One kept across a
-            # reconnect in place is the session's still. Without flock or a directory to keep
-            # them in, the lookups go uncapped rather than fail. Held as a file, which closes,
-            # and so gives the permit back, with a bridge dropped unreleased.
-
-            if self.__dict__.get("_lookup_permit") is not None or fcntl is None:
-                return
-            count = int(
-                self.options.get("max.concurrent.connections", str(_DEFAULT_MAX_CONCURRENT_CONNECTIONS))
-            )
-            timeout = float(
-                self.options.get(
-                    "connection.wait.timeout.seconds", str(_DEFAULT_CONNECTION_WAIT_TIMEOUT_SECONDS)
-                )
-            )
-            key = hashlib.sha256(self._connection_identity().encode()).hexdigest()[:24]
-            deadline = time.monotonic() + timeout
-            try:
-                directory = _lookup_permit_directory()
-                while True:
-                    descriptor = _free_lookup_permit(directory, key, count)
-                    if descriptor is not None:
-                        self._lookup_permit = os.fdopen(descriptor, "r+b", buffering=0)
-                        return
-                    if time.monotonic() >= deadline:
-                        # 529: Timed out after {:g} seconds waiting for one of this host's {}
-                        # Informix connections for catalog lookups: other lookups held them all.
-                        # Raise connection.wait.timeout.seconds or max.concurrent.connections
-                        raise ConnectionCapacityUnavailable(_m(529, timeout, count))
-                    pause = random.uniform(*_LOOKUP_PERMIT_POLL_SECONDS)
-                    time.sleep(min(pause, max(0.0, deadline - time.monotonic())))
-            except OSError:
-                if not _LOOKUP_PERMITS_UNAVAILABLE:
-                    _LOOKUP_PERMITS_UNAVAILABLE.append(True)
-                    # 530: Cannot keep this host's Informix catalog-lookup permits; the lookups'
-                    # connections on this host are not capped
-                    logging.getLogger(__name__).warning(_m(530), exc_info=True)
-
-        def _give_back_lookup_permit(self) -> None:
-            permit = self.__dict__.pop("_lookup_permit", None)
-            if permit is not None:
-                with contextlib.suppress(OSError):
-                    permit.close()
-
-        def _connect_lookup_transport(self) -> None:
-            # Docstring: Connect a catalog lookup's session, trying a refused connect again
-            # (_LOOKUP_REFUSED_RETRIES, the wait doubling, jittered), the permit held, so a
-            # path that turned a burst away takes it once the burst has passed. Only refused:
-            # a timeout, TLS, login or name failure fails as before.
-
-            started = time.monotonic()
-            for attempt in range(_LOOKUP_REFUSED_RETRIES + 1):
-                try:
-                    self._connect_transport()
-                    return
-                except ConnectionRefusedError as error:
-                    if attempt == _LOOKUP_REFUSED_RETRIES:
-                        # 531: The connect was refused on each of {} attempts over {:.1f} s
-                        add_informix_exception_note(
-                            error, _m(531, attempt + 1, time.monotonic() - started)
-                        )
-                        raise
-                    close = getattr(self.transport, "close", None)
-                    if callable(close):
-                        with contextlib.suppress(Exception):
-                            close()
-                    time.sleep(_LOOKUP_REFUSED_BACKOFF_SECONDS * 2**attempt * random.uniform(0.5, 1.5))
 
         def _claim_connection_slot(self) -> None:
             # Docstring: Claim a connection slot for _ensure_connected, within the read's wait.
@@ -18980,10 +18848,8 @@ def register_lakeflow_source(spark):
             #
             # ``release=False`` only lets the lease go here: a poisoned one, which another
             # reader reclaimed (its release is a no-op, by the epoch guard) or which renewals
-            # could no longer reach (it expires within a heartbeat). A catalog lookup's permit
-            # goes here too: wherever a session is given back, its slot or its permit is.
+            # could no longer reach (it expires within a heartbeat).
 
-            self._give_back_lookup_permit()
             slot = getattr(self, "_lakebase_slot", None)
             # Stop the heartbeat before releasing, and clear the handles first so a
             # re-entrant release cannot signal the same thread twice. Without this the
